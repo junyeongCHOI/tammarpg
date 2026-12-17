@@ -96,9 +96,9 @@ export function byteaArray(values: readonly Buffer[], spare?: Buffer): Buffer {
 }
 
 /** Hash original snapshots directly, independent of compression boundaries. */
-export function bodyDigests(sources: readonly Buffer[], count: number): Buffer {
+export function bodyDigests(sources: readonly Buffer[], count: number, spare?: Buffer): Buffer {
   if (!Number.isInteger(count) || count < 1 || count > 1000) throw new RangeError('Expected 1..1000 bodies');
-  const data = byteaBuffer(count, count * 32);
+  const data = byteaBuffer(count, count * 32, spare);
   let pos = HEADER;
   for (const source of sources) {
     const n = source.readInt32BE(12);
@@ -249,11 +249,19 @@ export interface ScheduledBlock extends Block {
   eventId(index: number): string | null;
 }
 
+// Fill a fixed-width UUID synchronously. The returned string owns its bytes.
+const uuidText = Buffer.from('00000000-0000-0000-0000-000000000000');
+const hexChars = Buffer.from('0123456789abcdef');
+
 export function readId(body: Buffer, offset = 0): string {
-  if (body.length - offset < 16) throw new Error('Missing buffered event ID');
-  const hex = body.toString('hex', offset, offset + 16);
-  return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16)
-    + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
+  if (!Number.isInteger(offset) || offset < 0 || body.length - offset < 16) throw new Error('Missing buffered event ID');
+  for (let i = 0; i < 16; i++) {
+    const byte = body[offset + i];
+    const start = uuidOffsets[i];
+    uuidText[start] = hexChars[byte >> 4];
+    uuidText[start + 1] = hexChars[byte & 15];
+  }
+  return uuidText.toString('latin1');
 }
 
 export function decodeScheduledBlock(

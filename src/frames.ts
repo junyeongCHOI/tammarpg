@@ -22,6 +22,7 @@ export class EventFrames {
   private readonly frame: FrameCodec;
   private bulkScratch?: Buffer;
   private sendScratch?: Buffer;
+  private digestScratch?: Buffer;
 
   constructor(private readonly codec: PayloadCodec, options: CompressionOptions) {
     this.frame = new FrameCodec({ ...options, maxBytes: FRAME_LIMIT });
@@ -29,7 +30,14 @@ export class EventFrames {
 
   releaseScratch(): void {
     this.bulkScratch = undefined;
+    this.digestScratch = undefined;
     this.sendScratch = undefined;
+  }
+
+  private digests(bodies: Buffer[], count: number): Buffer {
+    const spare = this.digestScratch;
+    this.digestScratch = undefined;
+    return bodyDigests(bodies, count, spare);
   }
 
   async publishAutomaticFrames(batches: Batch[], submit: Submit): Promise<boolean | undefined> {
@@ -43,7 +51,7 @@ export class EventFrames {
       compressed.push(part);
     }
     // Hash each original body so retries can use different frame boundaries.
-    const digests = bodyDigests(batches.map(b => b.bodies), ids.length);
+    const digests = this.digests(batches.map(b => b.bodies), ids.length);
     return this.submitFrames(batches[0], uuidArray(ids), digests, compressed, submit);
   }
 
@@ -70,6 +78,7 @@ export class EventFrames {
       if (!Array.isArray(result) || result.length !== 1 || typeof result[0] !== 'boolean') {
         throw new Error('Invalid frame insert result');
       }
+      if (digests.buffer.byteLength <= BULK_SCRATCH_LIMIT) this.digestScratch = digests;
       return result[0];
     } catch (error) {
       // Only TP001 confirms rollback. The caller can retry at the original boundaries.
@@ -120,7 +129,7 @@ export class EventFrames {
         (!b.dates || b.dates.every(date => date?.getTime() === at?.getTime()))) {
       const packed = this.pack(b.bodies, count);
       if (packed) {
-        digests = bodyDigests([b.bodies], count);
+        digests = this.digests([b.bodies], count);
         const inserted = await this.submitFrames(b, ids, digests, packed, submit);
         if (inserted !== undefined) return inserted;
       }

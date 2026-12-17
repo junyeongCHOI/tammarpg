@@ -7,7 +7,7 @@ with `psql -X -v ON_ERROR_STOP=1 -f sql/install.sql`.
 
 ```toml
 [dependencies]
-tammarpg = { git = "https://github.com/junyeongCHOI/tammarpg.git" }
+tammarpg = { git = "https://github.com/junyeongCHOI/tammarpg.git", tag = "v1.2.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -85,8 +85,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Enable `with_auto_batch(AutoBatchOptions::default())?` to group concurrent
 `publish_event`, `enqueue`, `put_one` and `send_at` calls. Each call resolves
-after its own insert result is known. Set `max_items` to 512 to combine more
-matching events in a shared frame request. Use `flush` for accepted sends and
+after its own insert result is known. The default `max_items` is 64.
+Up to eight matching full frames can share one PostgreSQL transaction within
+the byte limit. Set a larger `max_items` to collect more events before sending.
+Use `flush` for accepted sends and
 `close` to stop background pollers and wait for pending handlers and
 publications.
 

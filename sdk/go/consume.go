@@ -45,11 +45,11 @@ func (q *Queue) ConsumeEvents(ctx context.Context, lane int64, group string, max
 		return nil, err
 	}
 	if max == 1 {
-		release, err := q.acquireSingle(ctx, lane, group)
+		gate, err := q.singles.acquire(ctx, lane, group)
 		if err != nil {
 			return nil, err
 		}
-		defer release()
+		defer q.singles.release(gate)
 	}
 	worker := pgtype.Text{String: options.Worker, Valid: options.Worker != ""}
 	if worker.Valid {
@@ -58,7 +58,7 @@ func (q *Queue) ConsumeEvents(ctx context.Context, lane int64, group string, max
 		}
 	}
 	if q.codec.mode == Raw {
-		return q.consumeEvents(ctx, "SELECT w.*,NULL::bigint,NULL::int,NULL::bytea,NULL::uuid[] FROM tammarpg.consume_events($1,$2,$3,$4,$5) w", lane, group, max, options.Scheduled, worker)
+		return q.consumeEvents(ctx, "SELECT * FROM tammarpg.consume_events($1,$2,$3,$4,$5)", lane, group, max, options.Scheduled, worker)
 	}
 	if !q.legacyReader.Load() {
 		events, err := q.consumeEvents(ctx, "SELECT * FROM tammarpg.consume_event_frames($1,$2,$3,$4,$5)", lane, group, max, options.Scheduled, worker)
@@ -84,9 +84,13 @@ func (q *Queue) consumeEvents(ctx context.Context, sql string, lane int64, group
 	var index pgtype.Int4
 	var packed []byte
 	var members []UUID
+	dest := []any{&id, &item.Type, &item.Payload, &item.Receipt, &item.Attempt,
+		&item.ScheduledAt, &item.ExpiresAt, &item.AckDueAt, &frameID, &index, &packed, &members}
+	if q.codec.mode == Raw {
+		dest = dest[:8]
+	}
 	for rows.Next() {
-		if err := rows.Scan(&id, &item.Type, &item.Payload, &item.Receipt, &item.Attempt,
-			&item.ScheduledAt, &item.ExpiresAt, &item.AckDueAt, &frameID, &index, &packed, &members); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		if events == nil {
@@ -221,11 +225,11 @@ func (frames receivedFrames) fill(codec *PayloadCodec, set func(int, []byte)) er
 }
 
 func (q *Queue) AckEvent(ctx context.Context, lane int64, group string, receipt UUID) (bool, error) {
-	release, err := q.acquireSingle(ctx, lane, group)
+	gate, err := q.singles.acquire(ctx, lane, group)
 	if err != nil {
 		return false, err
 	}
-	defer release()
+	defer q.singles.release(gate)
 	n, err := q.count(ctx, "SELECT tammarpg.ack_events($1,$2,ARRAY[$3::uuid])", lane, group, receipt)
 	return n == 1, err
 }

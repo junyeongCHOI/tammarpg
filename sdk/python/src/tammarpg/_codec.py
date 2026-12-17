@@ -152,16 +152,11 @@ class Codec:
             overhead = ENVELOPE_OVERHEAD + max(self.savings, 36 * count + 1)
             if size > FRAME_LIMIT or size < max(self.threshold, overhead):
                 return None
-            raw = bytearray(size)
-            _ARRAY.pack_into(raw, 0, *_ARRAY_HEADER, count, 1)
-            pos = _ARRAY.size
+            parts = [_ARRAY.pack(*_ARRAY_HEADER, count, 1)]
             for body in part:
-                _U32.pack_into(raw, pos, len(body))
-                pos += 4
-                raw[pos:pos + len(body)] = body
-                pos += len(body)
-            packed = writer.compress(raw)
-            del raw
+                parts.append(_U32.pack(len(body)))
+                parts.append(body)
+            packed = writer.compress(b"".join(parts))
             if len(packed) + overhead > size:
                 return None
             frames.append(_envelope(1, size, packed))

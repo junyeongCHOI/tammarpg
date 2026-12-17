@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -46,11 +47,11 @@ func (q *Queue) PublishEvent(ctx context.Context, lane int64, event Event, ttl t
 
 func (q *Queue) publishOne(ctx context.Context, lane int64, event Event, ttl time.Duration) (bool, error) {
 	if q.pipeline == nil {
-		release, err := q.acquireSingle(ctx, lane, "")
+		gate, err := q.singles.acquire(ctx, lane, "")
 		if err != nil {
 			return false, err
 		}
-		defer release()
+		defer q.singles.release(gate)
 	}
 	body, changed := q.codec.encode(event.Payload)
 	var added bool
@@ -209,9 +210,13 @@ func eventDigests(events []Event) [][]byte {
 	return digests
 }
 
+var frameScratch = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+
 func (c *PayloadCodec) packFrames(events []Event) [][]byte {
+	buf := frameScratch.Get().(*[32 << 10]byte)
+	defer frameScratch.Put(buf)
 	frames := make([][]byte, 0, (len(events)+frameMembers-1)/frameMembers)
-	var scratch []byte
+	scratch := buf[:0]
 	for start := 0; start < len(events); {
 		end := min(start+frameMembers, len(events))
 		if len(events)-end == 1 {

@@ -16,45 +16,61 @@ type gateKey struct {
 	group string
 }
 type singleGate struct {
+	key   gateKey
 	slots chan struct{}
 	refs  int
 }
 type singleLimiter struct {
 	sync.Mutex
 	gates map[gateKey]*singleGate
+	idle  *singleGate
 	limit int
 }
 
 // Bound competing single-row operations without retaining idle lanes.
-func (q *Queue) acquireSingle(ctx context.Context, lane int64, group string) (func(), error) {
-	l := &q.singles
+func (l *singleLimiter) acquire(ctx context.Context, lane int64, group string) (*singleGate, error) {
 	if l.limit == 0 {
-		return func() {}, nil
+		return nil, nil
 	}
-	k := gateKey{lane, group}
+	key := gateKey{lane, group}
 	l.Lock()
-	g := l.gates[k]
-	if g == nil {
-		g = &singleGate{slots: make(chan struct{}, l.limit)}
-		l.gates[k] = g
-	}
-	g.refs++
-	l.Unlock()
-	drop := func() {
-		l.Lock()
-		g.refs--
-		if g.refs == 0 {
-			delete(l.gates, k)
+	gate := l.gates[key]
+	if gate == nil {
+		gate = l.idle
+		l.idle = nil
+		if gate == nil {
+			gate = &singleGate{slots: make(chan struct{}, l.limit)}
 		}
-		l.Unlock()
+		gate.key = key
+		l.gates[key] = gate
 	}
+	gate.refs++
+	l.Unlock()
 	select {
 	case <-ctx.Done():
-		drop()
+		l.drop(gate)
 		return nil, ctx.Err()
-	case g.slots <- struct{}{}:
-		return func() { <-g.slots; drop() }, nil
+	case gate.slots <- struct{}{}:
+		return gate, nil
 	}
+}
+
+func (l *singleLimiter) release(gate *singleGate) {
+	if gate != nil {
+		<-gate.slots
+		l.drop(gate)
+	}
+}
+
+func (l *singleLimiter) drop(gate *singleGate) {
+	l.Lock()
+	gate.refs--
+	if gate.refs == 0 {
+		delete(l.gates, gate.key)
+		gate.key = gateKey{}
+		l.idle = gate
+	}
+	l.Unlock()
 }
 
 type publication struct {

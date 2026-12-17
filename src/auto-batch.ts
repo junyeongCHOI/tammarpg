@@ -118,7 +118,9 @@ export class AutoBatcher {
     }
     if (!bucket) {
       // Many lanes accept only one small publication per timer window.
-      const bodies = Buffer.allocUnsafe(Math.max(HEADER + length + 4, Math.min(this.bytes + HEADER, INITIAL_BYTES)));
+      const spare = this.spares.at(-1);
+      const bodies = spare && spare.length >= HEADER + length + 4 ? this.spares.pop()!
+        : Buffer.allocUnsafe(Math.max(HEADER + length + 4, Math.min(this.bytes + HEADER, INITIAL_BYTES)));
       bodies.writeInt32BE(1, 0);
       bodies.writeInt32BE(0, 4);
       bodies.writeInt32BE(kind === 'text' ? 25 : 17, 8);

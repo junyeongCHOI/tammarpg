@@ -1,7 +1,7 @@
 {
   "name": "tammarpg",
-  "version": "1.0.0",
-  "description": "PostgreSQL job queue for Node.js, TypeScript and Bun. Run background jobs with scheduling, retries, consumer groups and rate limits. No Redis required.",
+  "version": "1.2.0",
+  "description": "PostgreSQL job queue for Node.js, TypeScript and Bun. Schedule background jobs, retry failures and share rate limits across queues using SQL.",
   "keywords": [
     "postgresql",
     "postgres",
@@ -12,7 +12,11 @@
     "consumer-groups",
     "typescript",
     "nodejs",
-    "bun"
+    "bun",
+    "postgresql-queue",
+    "task-queue",
+    "rate-limiting",
+    "plpgsql"
   ],
   "homepage": "https://github.com/junyeongCHOI/tammarpg#readme",
   "private": true,
@@ -45,7 +49,10 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepare": "npm run build",
-    "build:native": "node-gyp rebuild --directory native"
+    "build:native": "node-gyp rebuild --directory native",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:bun": "bun test test/*.test.mjs",
+    "test:interop": "sh test/interop/run.sh"
   },
   "dependencies": {
     "pg": "8.22.0",

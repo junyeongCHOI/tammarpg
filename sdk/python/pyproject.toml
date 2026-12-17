@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tammarpg"
-version = "1.0.0"
+version = "1.2.0"
 description = "PostgreSQL job queue for Python and asyncio with scheduling, retries, consumer groups and shared rate limits"
 keywords = ["postgresql", "job-queue", "background-jobs", "message-queue", "asyncio", "asyncpg"]
 readme = "README.md"

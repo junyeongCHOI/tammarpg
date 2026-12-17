@@ -50,7 +50,7 @@ const (
 type PayloadCodec struct {
 	mode                    CompressionMode
 	threshold, savings, max int
-	encoder                 func() *zstd.Encoder
+	encoder, frameEncoder   func() *zstd.Encoder
 }
 
 const maxBody = (1 << 30) - 1 - wireOverhead
@@ -72,24 +72,41 @@ func NewPayloadCodec(opts CompressionOptions) (*PayloadCodec, error) {
 	if c.mode > Raw || opts.Level < 1 || opts.Level > 9 || c.max < 1 || c.max > maxBody || c.threshold < 0 || c.threshold > maxBody || c.savings < 0 || c.savings > maxBody {
 		return nil, errors.New("invalid compression mode, level or byte limit")
 	}
-	c.encoder = encoders[zstd.EncoderLevelFromZstd(opts.Level)]
+	level := zstd.EncoderLevelFromZstd(opts.Level)
+	c.encoder = encoders[level]
+	c.frameEncoder = c.encoder
+	if frameEncoder := frameEncoders[level]; frameEncoder != nil {
+		c.frameEncoder = frameEncoder
+	}
 	return c, nil
 }
 
 // Codec instances share lazy, concurrency-safe Zstandard workspaces by level.
-var encoders = func() map[zstd.EncoderLevel]func() *zstd.Encoder {
-	enc := make(map[zstd.EncoderLevel]func() *zstd.Encoder)
-	for level := zstd.SpeedFastest; level <= zstd.SpeedBestCompression; level++ {
-		enc[level] = sync.OnceValue(func() *zstd.Encoder {
-			z, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(level), zstd.WithEncoderCRC(true), zstd.WithSingleSegment(true), zstd.WithLowerEncoderMem(true), zstd.WithWindowSize(128<<10))
-			if err != nil {
-				panic(err)
-			}
-			return z
-		})
-	}
-	return enc
-}()
+var encoders = map[zstd.EncoderLevel]func() *zstd.Encoder{
+	zstd.SpeedFastest:           newEncoder(zstd.SpeedFastest, false),
+	zstd.SpeedDefault:           newEncoder(zstd.SpeedDefault, false),
+	zstd.SpeedBetterCompression: newEncoder(zstd.SpeedBetterCompression, true),
+	zstd.SpeedBestCompression:   newEncoder(zstd.SpeedBestCompression, true),
+}
+
+// Shared frames can save space even when payload bytes have few repeated
+// sequences. Retain the existing encoding for individually compressed values.
+var frameEncoders = map[zstd.EncoderLevel]func() *zstd.Encoder{
+	zstd.SpeedFastest: newEncoder(zstd.SpeedFastest, true),
+	zstd.SpeedDefault: newEncoder(zstd.SpeedDefault, true),
+}
+
+func newEncoder(level zstd.EncoderLevel, literals bool) func() *zstd.Encoder {
+	return sync.OnceValue(func() *zstd.Encoder {
+		z, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(level),
+			zstd.WithEncoderCRC(true), zstd.WithSingleSegment(true), zstd.WithLowerEncoderMem(true),
+			zstd.WithWindowSize(128<<10), zstd.WithAllLitEntropyCompression(literals))
+		if err != nil {
+			panic(err)
+		}
+		return z
+	})
+}
 
 var decoder = sync.OnceValue(func() *zstd.Decoder {
 	c, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true),
@@ -203,10 +220,14 @@ func seal(wire []byte, kind byte, originalSize int) []byte {
 }
 
 func (c *PayloadCodec) compress(body []byte, savings int) []byte {
+	return c.compressWith(body, savings, c.encoder)
+}
+
+func (c *PayloadCodec) compressWith(body []byte, savings int, encoder func() *zstd.Encoder) []byte {
 	if len(body) < c.threshold || len(body) <= wireOverhead+savings {
 		return nil
 	}
-	wire := c.encoder().EncodeAll(body, make([]byte, wireHeader, 128))
+	wire := encoder().EncodeAll(body, make([]byte, wireHeader, 128))
 	if len(wire)+4+savings > len(body) {
 		return nil
 	}
@@ -363,5 +384,5 @@ func (c *PayloadCodec) encodeFrame(events []Event, scratch []byte) (wire, spare 
 		raw = binary.BigEndian.AppendUint32(raw, uint32(len(event.Payload)))
 		raw = append(raw, event.Payload...)
 	}
-	return c.compress(raw, max(c.savings, 36*len(events)+1)), scratch
+	return c.compressWith(raw, max(c.savings, 36*len(events)+1), c.frameEncoder), scratch
 }

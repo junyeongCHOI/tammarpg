@@ -138,18 +138,18 @@ export function frameReceiptStarts(receipts: readonly string[]): string[] | unde
   if (!Array.isArray(receipts) || receipts.length === 0 || receipts.length > 1000 || receipts.length % 64 ||
       receipts[Symbol.iterator] !== Array.prototype[Symbol.iterator]) return;
   const starts: string[] = [];
-  const prefixes = new Set<string>();
+  const prefixes = receipts.length > 64 ? new Set<string>() : undefined;
   for (let i = 0; i < receipts.length; i += 64) {
     const first = receipts[i];
     if (typeof first !== 'string' || first[14] !== '8' || first.length !== 36) return;
     const prefix = first.slice(0, 33);
-    if (prefixes.has(prefix)) return;
+    if (prefixes?.has(prefix)) return;
     for (let j = 0; j < 64; j++) {
       const receipt = j === 0 ? first : receipts[i + j];
       if (typeof receipt !== 'string' || receipt.length !== 36 ||
           !receipt.startsWith(prefix) || !receipt.endsWith(frameReceiptSuffixes[j])) return;
     }
-    prefixes.add(prefix);
+    prefixes?.add(prefix);
     starts.push(first);
   }
   return starts;
@@ -183,7 +183,8 @@ export function eventBatch(lane: LaneId, events: readonly EventToPublish[], ttl:
   for (let i = 0; i < length; i++) {
     const event = events[i];
     ids[i] = event.eventId;
-    types[i] = eventType(event.type);
+    const type = event.type;
+    types[i] = i > 0 && type === types[i - 1] ? type : eventType(type);
     payloads[i] = event.payload;
     codec?.checkSize(payloads[i]);
     if (event.scheduledAt != null) {

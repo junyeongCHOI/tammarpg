@@ -1,0 +1,13 @@
+[package]
+name = "tammarpg-interop"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "tammarpg-interop"
+path = "interop.rs"
+
+[dependencies]
+tammarpg = { path = "../../sdk/rust" }
+tokio = { version = "1", features = ["macros", "rt", "time"] }

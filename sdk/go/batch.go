@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -41,6 +42,7 @@ type bucket struct {
 	size, charge int
 	ids          map[UUID]struct{}
 	timer        *time.Timer
+	checking     bool
 	done         chan struct{}
 	mask         []bool
 	err          error
@@ -136,8 +138,10 @@ func (b *batcher) push(ctx context.Context, kind sendKind, lane int64, ttl time.
 		}
 		group.ids[event.ID] = struct{}{}
 	}
-	// The caller can return early on cancellation, so snapshot borrowed bytes.
-	event.Payload = bytes.Clone(event.Payload)
+	// A canceled caller may reuse its payload before the write finishes.
+	if ctx.Done() != nil {
+		event.Payload = bytes.Clone(event.Payload)
+	}
 	group.events = append(group.events, event)
 	if kind == textSend {
 		group.texts = append(group.texts, text)
@@ -146,25 +150,28 @@ func (b *batcher) push(ctx context.Context, kind sendKind, lane int64, ttl time.
 	group.size += size
 	b.count++
 	b.charge += charge
-	// Dispatch a full frame on the next scheduler turn so a burst can share
-	// one SQL call. An explicit MaxItems always wins.
 	combine := b.combineFrames && kind == eventSend
 	limit := b.MaxItems
 	if combine {
 		limit = frameMembers * 8
 	}
-	if group.size >= b.MaxBytes || len(group.events) == limit {
+	switch {
+	case group.size >= b.MaxBytes || len(group.events) == limit:
 		b.dispatch(group)
-	} else if combine && len(group.events) == frameMembers {
-		group.timer.Reset(0)
-	} else if index == 0 {
-		group.timer = time.AfterFunc(b.MaxWait, func() {
-			b.mu.Lock()
-			if b.pending[key] == group {
-				b.dispatch(group)
-			}
-			b.mu.Unlock()
-		})
+	case index == 0:
+		group.timer = time.AfterFunc(b.MaxWait, func() { b.commitPending(group, false) })
+	case combine && len(group.events)%frameMembers == 0 && !group.checking:
+		// Let waiting submissions share the write without splitting a frame.
+		// The original timer still bounds the wait for a partial frame.
+		group.checking = true
+		if b.count > frameMembers {
+			go func() {
+				runtime.Gosched()
+				b.commitPending(group, true)
+			}()
+		} else {
+			go b.commitPending(group, true)
+		}
 	}
 	b.mu.Unlock()
 	select {
@@ -178,28 +185,47 @@ func (b *batcher) push(ctx context.Context, kind sendKind, lane int64, ttl time.
 	}
 }
 
-// Caller holds mu. One completion wakes all callers in the batch.
+func (b *batcher) commitPending(group *bucket, fullFramesOnly bool) {
+	b.mu.Lock()
+	group.checking = false
+	if b.pending[group.bucketKey] != group || fullFramesOnly && len(group.events)%frameMembers != 0 {
+		b.mu.Unlock()
+		return
+	}
+	b.take(group)
+	b.mu.Unlock()
+	b.write(group)
+}
+
+// Caller holds mu.
 func (b *batcher) dispatch(group *bucket) {
+	b.take(group)
+	go b.write(group)
+}
+
+// Caller holds mu.
+func (b *batcher) take(group *bucket) {
 	delete(b.pending, group.bucketKey)
 	if group.timer != nil {
 		group.timer.Stop()
 	}
 	group.ids = nil
 	b.active[group] = struct{}{}
-	go func() {
-		err := group.commit(b.q)
-		if err == nil && len(group.mask) != len(group.events) {
-			err = errors.New("invalid publication mask")
-		}
-		b.mu.Lock()
-		b.count -= len(group.events)
-		b.charge -= group.charge
-		delete(b.active, group)
-		group.err = err
-		group.events, group.texts = nil, nil
-		close(group.done)
-		b.mu.Unlock()
-	}()
+}
+
+func (b *batcher) write(group *bucket) {
+	err := group.commit(b.q)
+	if err == nil && len(group.mask) != len(group.events) {
+		err = errors.New("invalid publication mask")
+	}
+	b.mu.Lock()
+	b.count -= len(group.events)
+	b.charge -= group.charge
+	delete(b.active, group)
+	group.err = err
+	group.events, group.texts = nil, nil
+	close(group.done)
+	b.mu.Unlock()
 }
 
 type submissions []*bucket

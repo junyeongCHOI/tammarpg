@@ -46,8 +46,9 @@ def _frame_starts(receipts: tuple[UUID, ...]) -> list[UUID] | None:
         base = first.int & ~0xFFF
         if first.version != 8 or base in seen:
             return None
-        if any(receipts[pos + i].int != base + i + 1 for i in range(64)):
-            return None
+        for expected, receipt in enumerate(receipts[pos:pos + 64], start=base + 1):
+            if receipt.int != expected:
+                return None
         seen.add(base)
         starts.append(first)
     return starts
@@ -181,7 +182,7 @@ class Queue(SingleQueue, BlockQueue, TextQueue):
     async def _commit(self, key: Key, bucket: Bucket) -> bool | Sequence[bool]:
         kind, lane, ttl, _, _ = key
         if kind == "event":
-            events = tuple(cast(Event, item[1]) for item in bucket.items)
+            events = cast(tuple[Event, ...], tuple(item[1] for item in bucket.items))
             result = await self._publish(lane, events, ttl, mask=True)
             return cast(bool | Sequence[bool], result)
         ids, wires, dates = zip(*bucket.items)
@@ -354,18 +355,23 @@ class Queue(SingleQueue, BlockQueue, TextQueue):
         bodies = [event.payload for event in batch]
         dates = [scheduled_utc(event.scheduled_at) for event in batch]
         bind_size = _BIND_HEADERS
+        previous_type: object = object()
+        type_size = 0
         for kind, body in zip(types, bodies):
             self._codec.check(body)
-            if len(kind) > 128:
-                raise ValueError("event type exceeds 128 characters")
-            bind_size += _BIND_PER_EVENT + len(kind.encode("utf-8")) + len(body)
+            if kind is not previous_type:
+                if len(kind) > 128:
+                    raise ValueError("event type exceeds 128 characters")
+                type_size = len(kind.encode("utf-8"))
+                previous_type = kind
+            bind_size += _BIND_PER_EVENT + type_size + len(body)
             if body.startswith(MAGIC):
                 bind_size += ENVELOPE_OVERHEAD
             if bind_size > _BIND_LIMIT:
                 raise ValueError("event batch exceeds the PostgreSQL bind limit. Split it into smaller batches.")
 
         signatures = None
-        if count > 1 and all(kind == types[0] for kind in types) and all(at == dates[0] for at in dates):
+        if count > 1 and types.count(types[0]) == count and dates.count(dates[0]) == count:
             frames = self._codec.pack(bodies)
             if frames is not None:
                 signatures = [sha256(body).digest() for body in bodies]
@@ -424,7 +430,9 @@ class Queue(SingleQueue, BlockQueue, TextQueue):
         return payloads
 
     def _deliveries(self, rows: list[asyncpg.Record]) -> list[DeliveredEvent]:
-        if rows and len(rows[0]) == 12 and rows[0][11] is not None:
+        if not rows:
+            return []
+        if len(rows[0]) == 12 and rows[0][11] is not None:
             events: list[DeliveredEvent] = []
             for row in rows:
                 _, kind, _, first, attempt, scheduled, expires, due, _, _, wire, ids = row

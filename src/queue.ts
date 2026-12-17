@@ -371,7 +371,7 @@ export class Queue {
   async publishEvents(lane: LaneId, events: readonly EventToPublish[], ttlMs?: number): Promise<number> {
     if (this.#closing) throw new Error('Queue closed');
     // A bulk call owns its snapshot until the driver and any retries finish.
-    const spare = events.length > 64 ? this.#bulkBodies : undefined;
+    const spare = events.length > 1 ? this.#bulkBodies : undefined;
     if (spare) this.#bulkBodies = undefined;
     const batch = eventBatch(lane, events, ttl(ttlMs), this.#encoder, spare);
     if (!this.#encoder) return this.scalar('tammarpg_publish_events',
@@ -383,7 +383,7 @@ export class Queue {
       ? this.#singles.run(String(lane), () => this.commitBatch(batch))
       : this.commitBatch(batch);
     const published = sent.then(mask => {
-      if (batch.ids.length > 64 && batch.bodies.buffer.byteLength <= 256 * 1024 && !this.#closing) {
+      if (batch.ids.length > 1 && batch.bodies.buffer.byteLength <= 256 * 1024 && !this.#closing) {
         this.#bulkBodies = spare && spare.length >= batch.bodies.length ? spare : batch.bodies;
       }
       if (typeof mask === 'boolean') return mask ? batch.ids.length : 0;

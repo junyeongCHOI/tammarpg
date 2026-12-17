@@ -2,11 +2,12 @@ use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnord
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::wire::{Interval, MAX_BATCH_PAYLOAD};
+use crate::wire::{FRAME_COUNT, Interval, MAX_BATCH_PAYLOAD};
 use crate::*;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AutoBatchOptions {
+    /// Item limit for one batch. At 64, compatible full shared frames can share a request.
     pub max_items: usize,
     pub max_wait: Duration,
     pub max_bytes: usize,
@@ -83,11 +84,11 @@ impl Input<'_> {
         }
     }
 
-    fn snapshot(self, route: Option<&(Arc<str>, Option<DateTime<Utc>>)>) -> Body {
+    fn snapshot(self, event_type: Option<Arc<str>>) -> Body {
         match self {
             Self::Event(event) => Body::Event(
                 Bytes::copy_from_slice(event.payload),
-                route.map_or_else(|| event.event_type.into(), |(kind, _)| kind.clone()),
+                event_type.expect("cached event type"),
                 event.scheduled_at,
             ),
             Self::Text(text) => Body::Text(text.into()),
@@ -161,18 +162,34 @@ struct Budget {
     count: usize,
     bytes: usize,
     closed: bool,
+    recent_event_type: Option<Arc<str>>,
+}
+
+impl Budget {
+    fn event_type(&mut self, name: &str) -> Arc<str> {
+        if let Some(recent) = &self.recent_event_type
+            && recent.as_ref() == name
+        {
+            return recent.clone();
+        }
+        let recent: Arc<str> = name.into();
+        self.recent_event_type = Some(recent.clone());
+        recent
+    }
 }
 
 struct Permit {
     budget: Arc<Mutex<Budget>>,
-    bytes: usize,
+    bytes: Option<usize>,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut budget = self.budget.lock().expect("writer budget poisoned");
-        budget.count -= 1;
-        budget.bytes -= self.bytes;
+        if let Some(bytes) = self.bytes {
+            let mut budget = self.budget.lock().expect("writer budget poisoned");
+            budget.count -= 1;
+            budget.bytes -= bytes;
+        }
     }
 }
 
@@ -236,24 +253,6 @@ impl Batcher {
         } else {
             size + 24 + extra
         };
-        let route = match &input {
-            Input::Event(event) if queue.compression == Compression::Shared => {
-                Some((Arc::from(event.event_type), event.scheduled_at))
-            }
-            _ => None,
-        };
-        let key = Key {
-            kind,
-            lane,
-            ttl,
-            mode: queue.compression,
-            codec: queue.codec_options,
-            pipeline: queue
-                .producers
-                .as_ref()
-                .map_or(0, |pool| Arc::as_ptr(pool) as usize),
-            route,
-        };
         let (reply, result) = oneshot::channel();
         let accepted = {
             let mut budget = self.0.budget.lock().expect("writer budget poisoned");
@@ -272,7 +271,29 @@ impl Batcher {
             }
             budget.count += 1;
             budget.bytes += bytes;
-            let body = input.snapshot(key.route.as_ref());
+            let event_type = match &input {
+                Input::Event(event) => Some(budget.event_type(event.event_type)),
+                _ => None,
+            };
+            let route = match &input {
+                Input::Event(event) if queue.compression == Compression::Shared => {
+                    event_type.clone().map(|name| (name, event.scheduled_at))
+                }
+                _ => None,
+            };
+            let key = Key {
+                kind,
+                lane,
+                ttl,
+                mode: queue.compression,
+                codec: queue.codec_options,
+                pipeline: queue
+                    .producers
+                    .as_ref()
+                    .map_or(0, |pool| Arc::as_ptr(pool) as usize),
+                route,
+            };
+            let body = input.snapshot(event_type);
             self.0.tx.send(Command::Push(
                 key,
                 Pending {
@@ -282,7 +303,7 @@ impl Batcher {
                     producers: queue.producers.clone(),
                     budget: Permit {
                         budget: self.0.budget.clone(),
-                        bytes,
+                        bytes: Some(bytes),
                     },
                 },
             ))
@@ -342,18 +363,47 @@ struct Bucket {
 }
 
 const DEFAULT_IN_FLIGHT: usize = 4;
+const MAX_FRAME_REQUEST: usize = 8 * FRAME_COUNT;
 
 enum Position {
     Waiting(Key),
     Sending,
 }
 
-type Completed = (Kind, Bucket, BatchResult<Vec<bool>>);
+type Outcomes = BatchResult<Vec<bool>>;
+
+struct Completed {
+    kind: Kind,
+    entries: Vec<Pending>,
+    result: Outcomes,
+    fallback: Option<FrameFallback>,
+}
+
+struct FrameFallback {
+    queue: Queue,
+    key: Key,
+    remaining: std::vec::IntoIter<Pending>,
+}
+
+impl FrameFallback {
+    async fn next(mut self) -> Completed {
+        let entries: Vec<_> = self.remaining.by_ref().take(FRAME_COUNT).collect();
+        debug_assert_eq!(entries.len(), FRAME_COUNT);
+        let result = send_checked(&self.queue, &self.key, &entries).await;
+        Completed {
+            kind: self.key.kind,
+            entries,
+            result,
+            fallback: (self.remaining.len() != 0).then_some(self),
+        }
+    }
+}
 
 struct Driver {
     queue: Queue,
     options: AutoBatchOptions,
     buckets: HashMap<Key, Bucket>,
+    sealed: Option<(Key, Bucket)>,
     pending: HashMap<(Kind, Uuid), Position>,
     sending: FuturesUnordered<BoxFuture<'static, Completed>>,
     first_error: Option<Arc<Error>>,
@@ -365,6 +415,7 @@ impl Driver {
             queue,
             options,
             buckets: HashMap::new(),
+            sealed: None,
             pending: HashMap::new(),
             sending: FuturesUnordered::new(),
             first_error: None,
@@ -373,6 +424,7 @@ impl Driver {
 
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Command>) -> BatchResult<()> {
         let mut deadline = None;
+        let mut commands = Vec::new();
         loop {
             tokio::select! {
                 biased;
@@ -381,25 +433,40 @@ impl Driver {
                     self.dispatch_all().await;
                     deadline = None;
                 }
-                message = rx.recv() => match message {
-                    Some(Command::Push(key, pending)) => {
-                        let since = Instant::now();
-                        self.push(key, pending).await;
-                        if self.buckets.is_empty() {
-                            deadline = None;
-                        } else if deadline.is_none() {
-                            deadline = Some(since + self.options.max_wait);
-                        }
-                    }
-                    Some(Command::Flush(reply)) => {
-                        self.drain().await;
-                        deadline = None;
-                        let _ = reply.send(self.result());
-                    }
-                    Some(Command::Close) | None => {
+                count = rx.recv_many(&mut commands, MAX_FRAME_REQUEST) => {
+                    if count == 0 {
                         self.drain().await;
                         return self.result();
                     }
+                    for message in commands.drain(..) {
+                        match message {
+                            Command::Push(key, pending) => {
+                                if deadline.is_some_and(|until| Instant::now() >= until) {
+                                    self.dispatch_all().await;
+                                    deadline = None;
+                                }
+                                let since = deadline.is_none().then(Instant::now);
+                                self.push(key, pending).await;
+                                if self.buckets.is_empty() {
+                                    deadline = None;
+                                } else if let Some(since) = since {
+                                    deadline = Some(since + self.options.max_wait);
+                                }
+                            }
+                            Command::Flush(reply) => {
+                                self.drain().await;
+                                deadline = None;
+                                let _ = reply.send(self.result());
+                            }
+                            Command::Close => {
+                                self.drain().await;
+                                return self.result();
+                            }
+                        }
+                    }
+                    // Combine complete frames already received in this turn. A full
+                    // batch can dispatch immediately without waiting for the timer.
+                    self.dispatch_sealed().await;
                 }
             }
         }
@@ -407,8 +474,17 @@ impl Driver {
 
     async fn push(&mut self, key: Key, pending: Pending) {
         let uuid_key = (key.kind.ledger(), pending.id);
+        // A route change or replay can block on earlier SQL. Submit the sealed
+        // frames first so an unrelated write cannot hold them back.
+        if self.sealed.as_ref().is_some_and(|(route, _)| route != &key) {
+            self.dispatch_sealed().await;
+        }
         // Do not submit a duplicate until PostgreSQL has settled its prior publication.
         while let Some(position) = self.pending.get(&uuid_key) {
+            if self.sealed.is_some() {
+                self.dispatch_sealed().await;
+                continue;
+            }
             match position {
                 Position::Waiting(previous) => self.flush_bucket(previous.clone()).await,
                 Position::Sending => self.finish_one().await,
@@ -427,25 +503,50 @@ impl Driver {
         let bucket = self.buckets.entry(key.clone()).or_default();
         bucket.bytes += bytes;
         bucket.entries.push(pending);
-        if bucket.entries.len() >= self.options.max_items || bucket.bytes >= self.options.max_bytes
+        if bucket.entries.len() == FRAME_COUNT
+            && self.options.max_items == FRAME_COUNT
+            && key.kind == Kind::Event
+            && key.mode == Compression::Shared
+            && bucket.bytes < self.options.max_bytes
+        {
+            let full = self.buckets.remove(&key).expect("complete event frame");
+            if let Some((key, bucket)) =
+                stage_frame(&mut self.sealed, key, full, self.options.max_bytes)
+            {
+                let coalesced = bucket.entries.len() > FRAME_COUNT;
+                self.dispatch(key, bucket, coalesced).await;
+            }
+        } else if bucket.entries.len() >= self.options.max_items
+            || bucket.bytes >= self.options.max_bytes
         {
             self.flush_bucket(key).await;
         }
     }
 
     async fn flush_bucket(&mut self, key: Key) {
+        self.dispatch_sealed().await;
         if let Some(bucket) = self.buckets.remove(&key) {
-            self.dispatch(key, bucket).await;
+            self.dispatch(key, bucket, false).await;
+        }
+    }
+
+    async fn dispatch_sealed(&mut self) {
+        if let Some((key, bucket)) = self.sealed.take() {
+            let coalesced = bucket.entries.len() > FRAME_COUNT;
+            self.dispatch(key, bucket, coalesced).await;
         }
     }
 
     async fn dispatch_all(&mut self) {
-        for (key, bucket) in std::mem::take(&mut self.buckets) {
-            self.dispatch(key, bucket).await;
+        self.dispatch_sealed().await;
+        let mut buckets = std::mem::take(&mut self.buckets);
+        for (key, bucket) in buckets.drain() {
+            self.dispatch(key, bucket, false).await;
         }
+        self.buckets = buckets;
     }
 
-    async fn dispatch(&mut self, key: Key, bucket: Bucket) {
+    async fn dispatch(&mut self, key: Key, bucket: Bucket, coalesced: bool) {
         let limit = bucket.entries[0]
             .producers
             .as_ref()
@@ -461,7 +562,8 @@ impl Driver {
         queue.compression = key.mode;
         queue.codec_options = key.codec;
         queue.producers = bucket.entries[0].producers.clone();
-        self.sending.push(publish(queue, key, bucket).boxed());
+        self.sending
+            .push(publish(queue, key, bucket, coalesced).boxed());
     }
 
     async fn finish_one(&mut self) {
@@ -477,12 +579,17 @@ impl Driver {
         }
     }
 
-    fn complete(&mut self, (kind, bucket, result): Completed) {
-        for entry in &bucket.entries {
-            self.pending.remove(&(kind.ledger(), entry.id));
+    fn complete(&mut self, done: Completed) {
+        for entry in &done.entries {
+            self.pending.remove(&(done.kind.ledger(), entry.id));
         }
-        if let Some(error) = confirm(bucket, result) {
+        if let Some(error) = confirm(done.entries, done.result) {
             self.first_error.get_or_insert(error);
+        }
+        // A fallback keeps its original dispatch slot, but each frame's UUIDs
+        // and capacity are released as soon as that frame settles.
+        if let Some(fallback) = done.fallback {
+            self.sending.push(fallback.next().boxed());
         }
     }
 
@@ -491,48 +598,119 @@ impl Driver {
     }
 }
 
-async fn publish(queue: Queue, key: Key, bucket: Bucket) -> Completed {
-    let kind = key.kind;
-    let result = send(&queue, key, &bucket.entries)
-        .await
-        .and_then(|flags| {
-            if flags.len() == bucket.entries.len() {
-                Ok(flags)
-            } else {
-                Err(Error::Wire("invalid batch result length"))
-            }
-        })
-        .map_err(Arc::new);
-    (kind, bucket, result)
+fn stage_frame(
+    sealed: &mut Option<(Key, Bucket)>,
+    key: Key,
+    mut frame: Bucket,
+    max_bytes: usize,
+) -> Option<(Key, Bucket)> {
+    if let Some((route, bucket)) = sealed
+        && route == &key
+        && bucket.bytes + frame.bytes <= max_bytes
+    {
+        bucket.bytes += frame.bytes;
+        bucket.entries.append(&mut frame.entries);
+        if bucket.entries.len() == MAX_FRAME_REQUEST {
+            return sealed.take();
+        }
+        return None;
+    }
+    sealed.replace((key, frame))
 }
 
-fn confirm(bucket: Bucket, result: BatchResult<Vec<bool>>) -> Option<Arc<Error>> {
-    for (i, Pending { reply, budget, .. }) in bucket.entries.into_iter().enumerate() {
+async fn publish(queue: Queue, key: Key, bucket: Bucket, coalesced: bool) -> Completed {
+    let entries = bucket.entries;
+    let result = if coalesced {
+        match send_coalesced(&queue, &key, &entries).await {
+            Ok(Some(flags)) => Ok(flags),
+            Err(error) => Err(Arc::new(error)),
+            Ok(None) => {
+                // Retry the original frames when the combined write needs replay
+                // checks or could not use shared storage.
+                return FrameFallback {
+                    queue,
+                    key,
+                    remaining: entries.into_iter(),
+                }
+                .next()
+                .await;
+            }
+        }
+    } else {
+        send_checked(&queue, &key, &entries).await
+    };
+    Completed {
+        kind: key.kind,
+        entries,
+        result,
+        fallback: None,
+    }
+}
+
+async fn send_coalesced(
+    queue: &Queue,
+    key: &Key,
+    entries: &[Pending],
+) -> Result<Option<Vec<bool>>> {
+    let events = events(entries);
+    let ids: Vec<_> = entries.iter().map(|entry| entry.id).collect();
+    let ttl = key.ttl.map(Interval::positive).transpose()?;
+    queue
+        .publish_shared_frames(key.lane, &events, &ids, &ttl)
+        .await?
+        .map(Publication::mask)
+        .transpose()
+}
+
+async fn send_checked(queue: &Queue, key: &Key, entries: &[Pending]) -> Outcomes {
+    let flags = send(queue, key, entries).await.map_err(Arc::new)?;
+    if flags.len() == entries.len() {
+        Ok(flags)
+    } else {
+        Err(Arc::new(Error::Wire("invalid batch result length")))
+    }
+}
+
+fn confirm(mut entries: Vec<Pending>, result: Outcomes) -> Option<Arc<Error>> {
+    // Release capacity for the whole completed write before waking callers.
+    let budget = entries[0].budget.budget.clone();
+    let bytes: usize = entries
+        .iter_mut()
+        .filter_map(|entry| entry.budget.bytes.take())
+        .sum();
+    {
+        let mut budget = budget.lock().expect("writer budget poisoned");
+        budget.count -= entries.len();
+        budget.bytes -= bytes;
+    }
+    for (i, Pending { reply, .. }) in entries.into_iter().enumerate() {
         let flag = result.as_ref().map(|flags| flags[i]).map_err(Arc::clone);
-        drop(budget);
         let _ = reply.send(flag);
     }
     result.err()
 }
 
-async fn send(queue: &Queue, key: Key, entries: &[Pending]) -> Result<Vec<bool>> {
+fn events(entries: &[Pending]) -> Vec<Event<'_>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let Body::Event(body, event_type, scheduled_at) = &entry.body else {
+                unreachable!("event writer bucket")
+            };
+            Event {
+                id: entry.id,
+                event_type,
+                payload: body,
+                scheduled_at: *scheduled_at,
+            }
+        })
+        .collect()
+}
+
+async fn send(queue: &Queue, key: &Key, entries: &[Pending]) -> Result<Vec<bool>> {
     if key.kind == Kind::Event {
-        let events: Vec<_> = entries
-            .iter()
-            .map(|entry| {
-                let Body::Event(body, event_type, scheduled_at) = &entry.body else {
-                    unreachable!("event writer bucket")
-                };
-                Event {
-                    id: entry.id,
-                    event_type,
-                    payload: body,
-                    scheduled_at: *scheduled_at,
-                }
-            })
-            .collect();
         return queue
-            .publish_event_batch(key.lane, &events, key.ttl, true)
+            .publish_event_batch(key.lane, &events(entries), key.ttl, true)
             .await?
             .mask();
     }
@@ -599,4 +777,140 @@ fn position_mask(count: usize, positions: Vec<i32>) -> Result<Vec<bool>> {
         }
     }
     Ok(flags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(lane: LaneId) -> Key {
+        Key {
+            kind: Kind::Event,
+            lane,
+            ttl: None,
+            mode: Compression::Shared,
+            codec: CompressionOptions::default(),
+            pipeline: 0,
+            route: Some(("notice".into(), None)),
+        }
+    }
+
+    fn reserve(
+        budget: &Arc<Mutex<Budget>>,
+        count: usize,
+        bytes: usize,
+    ) -> (Bucket, Vec<oneshot::Receiver<BatchResult<bool>>>) {
+        {
+            let mut budget = budget.lock().unwrap();
+            budget.count += count;
+            budget.bytes += bytes * count;
+        }
+        let (entries, replies) = (0..count)
+            .map(|_| {
+                let (reply, result) = oneshot::channel();
+                (
+                    Pending {
+                        id: Uuid::new_v4(),
+                        body: Body::Event(Bytes::new(), "notice".into(), None),
+                        reply,
+                        producers: None,
+                        budget: Permit {
+                            budget: budget.clone(),
+                            bytes: Some(bytes),
+                        },
+                    },
+                    result,
+                )
+            })
+            .unzip();
+        (
+            Bucket {
+                entries,
+                bytes: bytes * count,
+            },
+            replies,
+        )
+    }
+
+    #[test]
+    fn frame_requests_stop_at_eight_frames() {
+        let budget = Arc::new(Mutex::new(Budget::default()));
+        let mut sealed = None;
+        let limit = MAX_FRAME_REQUEST * 8;
+        for _ in 0..7 {
+            let (frame, _) = reserve(&budget, FRAME_COUNT, 8);
+            assert!(stage_frame(&mut sealed, key(1), frame, limit).is_none());
+        }
+        let (frame, _) = reserve(&budget, FRAME_COUNT, 8);
+        let (route, request) = stage_frame(&mut sealed, key(1), frame, limit).unwrap();
+        assert_eq!(route.lane, 1);
+        assert_eq!(request.entries.len(), MAX_FRAME_REQUEST);
+        assert_eq!(request.bytes, limit);
+        assert!(sealed.is_none());
+    }
+
+    #[test]
+    fn route_changes_keep_the_original_order() {
+        let budget = Arc::new(Mutex::new(Budget::default()));
+        let mut sealed = None;
+        let limit = MAX_FRAME_REQUEST * 8;
+        let (frame, _) = reserve(&budget, FRAME_COUNT, 8);
+        assert!(stage_frame(&mut sealed, key(1), frame, limit).is_none());
+        for lane in 2..=3 {
+            let (frame, _) = reserve(&budget, FRAME_COUNT, 8);
+            let (route, request) = stage_frame(&mut sealed, key(lane), frame, limit).unwrap();
+            assert_eq!(route.lane, lane - 1);
+            assert_eq!(request.entries.len(), FRAME_COUNT);
+        }
+        assert_eq!(sealed.unwrap().0.lane, 3);
+    }
+
+    #[test]
+    fn frame_request_preserves_the_next_frame_at_the_byte_bound() {
+        let budget = Arc::new(Mutex::new(Budget::default()));
+        let mut sealed = None;
+        let limit = FRAME_COUNT * 16;
+        for _ in 0..2 {
+            let (frame, _) = reserve(&budget, FRAME_COUNT, 8);
+            assert!(stage_frame(&mut sealed, key(1), frame, limit).is_none());
+        }
+        let (frame, _) = reserve(&budget, FRAME_COUNT, 8);
+        let (_, request) = stage_frame(&mut sealed, key(1), frame, limit).unwrap();
+        assert_eq!(request.entries.len(), 2 * FRAME_COUNT);
+        assert_eq!(request.bytes, limit);
+        assert_eq!(sealed.unwrap().1.entries.len(), FRAME_COUNT);
+    }
+
+    #[test]
+    fn a_settled_frame_replies_and_releases_capacity_while_another_waits() {
+        let budget = Arc::new(Mutex::new(Budget::default()));
+        let (first, first_replies) = reserve(&budget, FRAME_COUNT, 32);
+        let (second, mut second_replies) = reserve(&budget, FRAME_COUNT, 32);
+        let flags: Vec<_> = (0..FRAME_COUNT).map(|i| i % 2 == 0).collect();
+        assert!(confirm(first.entries, Ok(flags)).is_none());
+        for (index, mut reply) in first_replies.into_iter().enumerate() {
+            assert_eq!(reply.try_recv().unwrap().unwrap(), index % 2 == 0);
+        }
+        assert!(matches!(
+            second_replies[0].try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        {
+            let budget = budget.lock().unwrap();
+            assert_eq!(
+                (budget.count, budget.bytes),
+                (FRAME_COUNT, FRAME_COUNT * 32)
+            );
+        }
+        let error = Arc::new(Error::InvalidInput("publication failed"));
+        assert!(Arc::ptr_eq(
+            &confirm(second.entries, Err(error.clone())).unwrap(),
+            &error
+        ));
+        for mut reply in second_replies {
+            assert!(Arc::ptr_eq(&reply.try_recv().unwrap().unwrap_err(), &error));
+        }
+        let budget = budget.lock().unwrap();
+        assert_eq!((budget.count, budget.bytes), (0, 0));
+    }
 }

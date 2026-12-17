@@ -77,24 +77,32 @@ impl Queue {
             .consume_events(lane, group, options.limit, options.consume)
             .await?;
         let count = events.len();
-        let mut work = stream::iter(events)
-            .map(|event| {
-                let (id, receipt) = (event.id, event.receipt);
-                let result = handler(event);
-                async move { (id, receipt, result.await) }
-            })
-            .buffered(options.concurrency);
         let mut successes = Vec::with_capacity(count);
         let mut failures = BTreeMap::<String, Vec<Uuid>>::new();
         let mut handlers = Vec::new();
-        while let Some((event_id, receipt, result)) = work.next().await {
-            match result {
-                Ok(()) => successes.push(receipt),
-                Err(error) => {
-                    let reason = reason(error);
-                    failures.entry(reason.clone()).or_default().push(receipt);
-                    handlers.push(HandlerFailure { event_id, reason });
-                }
+        let mut record = |event_id, receipt, result: std::result::Result<(), E>| match result {
+            Ok(()) => successes.push(receipt),
+            Err(error) => {
+                let reason = reason(error);
+                failures.entry(reason.clone()).or_default().push(receipt);
+                handlers.push(HandlerFailure { event_id, reason });
+            }
+        };
+        if options.concurrency == 1 {
+            for event in events {
+                let (event_id, receipt) = (event.id, event.receipt);
+                record(event_id, receipt, handler(event).await);
+            }
+        } else {
+            let mut work = stream::iter(events)
+                .map(|event| {
+                    let (id, receipt) = (event.id, event.receipt);
+                    let result = handler(event);
+                    async move { (id, receipt, result.await) }
+                })
+                .buffered(options.concurrency);
+            while let Some((event_id, receipt, result)) = work.next().await {
+                record(event_id, receipt, result);
             }
         }
         let mut settlements = Vec::new();

@@ -448,46 +448,9 @@ impl Queue {
                 .iter()
                 .all(|e| e.event_type == first.event_type && e.scheduled_at == first.scheduled_at)
             && ids.iter().collect::<HashSet<_>>().len() == ids.len()
-            && let Some(frames) = wire::pack(events, self.codec_options)?
+            && let Some(result) = self.publish_shared_frames(lane, events, &ids, &ttl).await?
         {
-            let signed = signatures(events);
-            let hashes: Vec<&[u8]> = signed.iter().map(|digest| digest.as_slice()).collect();
-            let sql = if frames.len() == 1 {
-                "SELECT (tammarpg.publish_frame($1,$2,$3,$4,$5,$6,$7))[1]"
-            } else {
-                "SELECT (tammarpg.publish_frames($1,$2,$3,$4,$5,$6,$7))[1]"
-            };
-            let frame: &(dyn ToSql + Sync) = if frames.len() == 1 {
-                &frames[0]
-            } else {
-                &frames
-            };
-            let result = self
-                .producer_scalar::<bool>(
-                    sql,
-                    &[
-                        &lane,
-                        &ids,
-                        &first.event_type,
-                        &hashes,
-                        frame,
-                        &first.scheduled_at,
-                        &ttl,
-                    ],
-                )
-                .await;
-            match result {
-                Ok(inserted) => {
-                    return Ok(Publication::Uniform {
-                        inserted,
-                        count: events.len(),
-                    });
-                }
-                // TP001 guarantees the frame write rolled back and needs per-event checks.
-                Err(Error::Postgres(error))
-                    if error.code().is_some_and(|code| code.code() == "TP001") => {}
-                Err(error) => return Err(error),
-            }
+            return Ok(result);
         }
         let mut encoder = self.encoder();
         let encoded = events
@@ -496,6 +459,58 @@ impl Queue {
             .collect::<Result<Vec<_>>>()?;
         self.send_batch(lane, &ids, events, &encoded, &ttl, want_mask)
             .await
+    }
+
+    async fn publish_shared_frames(
+        &self,
+        lane: LaneId,
+        events: &[Event<'_>],
+        ids: &[Uuid],
+        ttl: &Option<wire::Interval>,
+    ) -> Result<Option<Publication>> {
+        let Some(frames) = wire::pack(events, self.codec_options)? else {
+            return Ok(None);
+        };
+        let first = &events[0];
+        let signed = signatures(events);
+        let hashes: Vec<&[u8]> = signed.iter().map(|digest| digest.as_slice()).collect();
+        let sql = if frames.len() == 1 {
+            "SELECT (tammarpg.publish_frame($1,$2,$3,$4,$5,$6,$7))[1]"
+        } else {
+            "SELECT (tammarpg.publish_frames($1,$2,$3,$4,$5,$6,$7))[1]"
+        };
+        let frame: &(dyn ToSql + Sync) = if frames.len() == 1 {
+            &frames[0]
+        } else {
+            &frames
+        };
+        let result = self
+            .producer_scalar::<bool>(
+                sql,
+                &[
+                    &lane,
+                    &ids,
+                    &first.event_type,
+                    &hashes,
+                    frame,
+                    &first.scheduled_at,
+                    ttl,
+                ],
+            )
+            .await;
+        match result {
+            Ok(inserted) => Ok(Some(Publication::Uniform {
+                inserted,
+                count: events.len(),
+            })),
+            // TP001 guarantees the frame write rolled back and needs per-event checks.
+            Err(Error::Postgres(error))
+                if error.code().is_some_and(|code| code.code() == "TP001") =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn send_batch(
