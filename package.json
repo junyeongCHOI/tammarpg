@@ -1,19 +1,27 @@
 {
   "name": "tammarpg",
   "version": "1.0.0",
-  "description": "PostgreSQL job queue for Node.js with scheduled delivery, consumer groups and shared rate limits",
+  "description": "PostgreSQL job queue for Node.js and Bun with scheduling, consumer groups and shared rate limits",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
+      "types": [
+        "./dist/index.d.ts",
+        "./src/index.ts"
+      ],
+      "bun": "./src/index.ts",
       "import": "./dist/index.js"
     }
   },
   "files": [
     "dist",
+    "src",
+    "sdk/bun",
+    "native/sha256.c",
+    "native/binding.gyp",
     "sql",
     "README*.md",
     "assets"
@@ -23,7 +31,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "prepare": "npm run build"
+    "prepare": "npm run build",
+    "build:native": "node-gyp rebuild --directory native"
   },
   "dependencies": {
     "pg": "8.22.0",
@@ -36,5 +45,12 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/junyeongCHOI/tammarpg.git"
+  },
+  "imports": {
+    "#sha256": {
+      "types": "./src/sha256.ts",
+      "bun": "./sdk/bun/sha256.ts",
+      "default": "./dist/sha256.js"
+    }
   }
 }

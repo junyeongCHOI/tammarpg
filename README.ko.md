@@ -4,9 +4,13 @@
 
 # tammarpg
 
-**PostgreSQL 기반의 범용 작업 큐입니다.** Node.js와 TypeScript에서 작업을 즉시 처리하거나 실행 시각을 예약할 수 있습니다. 같은 소비자 그룹의 워커들은 작업을 나눠 맡습니다. 여러 그룹이 같은 이벤트를 구독하면 본문은 한 번만 저장하고 각 그룹이 독립적으로 처리합니다.
+**PostgreSQL 기반의 범용 작업 큐입니다.** 작업을 즉시 처리하거나 실행 시각을 예약할 수 있습니다. 같은 소비자 그룹의 워커들은 작업을 나눠 맡습니다. 여러 그룹이 같은 이벤트를 구독하면 본문은 한 번만 저장하고 각 그룹이 독립적으로 처리합니다.
 
-## 시작하기
+Node.js (TypeScript) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md)
+
+모든 SDK가 같은 테이블을 사용합니다. Go에서 여러 이벤트를 한꺼번에 압축해 발행하고 Python에서 하나씩 처리할 수 있습니다. Node.js와 Bun은 같은 TypeScript API를 제공합니다.
+
+## Node.js로 시작하기
 
 PostgreSQL 15 이상과 Node.js가 필요합니다. Node.js는 22.x에서 22.15 이상, 그 외에는 23.8 이상을 지원합니다. Node.js 프로젝트에서 쓰기용 DB에 맞게 `PGHOST`, `PGPORT`, `PGUSER`를 설정하고 DB 소유자 계정으로 한 번만 실행하세요. 레인(lane)은 번호로 구분하는 큐입니다. 아래 명령은 42번 큐를 만듭니다.
 
@@ -45,6 +49,8 @@ try {
   await queue.close()
 }
 ```
+
+이벤트를 대량으로 발행할 때는 여러 본문의 해시를 한 번에 계산하는 C 모듈을 쓸 수 있습니다. macOS나 Linux에서 Python과 C 컴파일러를 설치한 뒤 `npm --prefix node_modules/tammarpg run build:native`를 실행하세요. 모듈이 없거나 `TAMMARPG_NATIVE=0`을 설정하면 Node.js 내장 함수를 사용합니다.
 
 ## 여러 큐에서 작업 처리하기
 
@@ -85,6 +91,8 @@ pg_cron을 쓰지 않으면 자동 커밋이 켜진 별도 연결에서 `CALL ta
 Aurora Serverless에서는 워커의 `readLoad`에 `auroraWriterLoad(...)`를 넘기면 CloudWatch에서 쓰기용 DB의 용량을 읽습니다. 처리 시간과 사용 가능한 DB 연결 수를 보면서 용량 단위당 워커 수(`workersPerUnit`)와 최댓값(`max`)을 조정하세요.
 
 ## 벤치마크
+
+아래 수치는 C 모듈을 추가하기 전인 [4732a68](https://github.com/junyeongCHOI/tammarpg/commit/4732a687f209dfe3ff504d0c24c8875beb6e244b) 버전의 Node.js SDK에서 측정했습니다.
 
 **발행자 1개, 소비자 1개, PostgreSQL 1개에 각각 1 vCPU와 메모리 1 GiB를 배정했습니다.** Apple M5에서 Linux arm64 컨테이너로 Node.js 22.23.2와 PostgreSQL 17.12를 실행했습니다. 큐는 하나이며 각 메시지에 무작위 Base64 문자열 256바이트를 담았습니다. 두 라이브러리 모두 PostgreSQL의 변경 로그 설정은 `max_wal_size = 6GB`로 통일했습니다.
 

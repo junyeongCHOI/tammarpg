@@ -4,9 +4,13 @@
 
 # tammarpg
 
-**A general-purpose PostgreSQL job queue for Node.js and TypeScript.** Run jobs immediately or schedule them for later. Workers in the same consumer group share the work. When multiple groups subscribe to an event, they process it independently and share one stored copy of its payload.
+**A general-purpose PostgreSQL job queue.** Run jobs immediately or schedule them for later. Workers in the same consumer group share the work. When multiple groups subscribe to an event, they process it independently and share one stored copy of its payload.
 
-## Getting started
+Node.js (TypeScript) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md)
+
+All five SDKs use the same database schema. Publish an event in one language and process it in another, including compressed batches. Node.js and Bun share the TypeScript API.
+
+## Getting started with Node.js
 
 Use PostgreSQL 15 or later and Node.js 22.15+ on the 22.x line, or 23.8+. Run this once in a Node.js project as the database owner. Set `PGHOST`, `PGPORT` and `PGUSER` for the writer. A lane is a numbered queue. The following commands create lane 42.
 
@@ -45,6 +49,8 @@ try {
   await queue.close()
 }
 ```
+
+For large compressed batches on macOS or Linux, `npm --prefix node_modules/tammarpg run build:native` builds an optional Node-API module that hashes many payloads in one call. Building it requires Python and a C toolchain. Node.js uses its built-in hashing if the module is unavailable or `TAMMARPG_NATIVE=0` is set.
 
 ## Run workers across queues
 
@@ -85,6 +91,8 @@ Without pg_cron, schedule `CALL tammarpg.cron_groups()` every second and `CALL t
 On Aurora Serverless, pass `auroraWriterLoad(...)` as the pool's `readLoad` callback. It reads the writer's capacity from CloudWatch. Tune `workersPerUnit` and `max` against processing latency and available connections.
 
 ## Benchmarks
+
+These results cover the Node.js SDK at [4732a68](https://github.com/junyeongCHOI/tammarpg/commit/4732a687f209dfe3ff504d0c24c8875beb6e244b), before the optional native module.
 
 **One publisher, one consumer and one PostgreSQL server, each limited to 1 vCPU and 1 GiB of memory.** We ran Node.js 22.23.2 and PostgreSQL 17.12 in local Linux arm64 containers on an Apple M5. Each job in the single queue carried 256 bytes of random Base64 text. Both libraries used the same PostgreSQL write-ahead log setting (`max_wal_size = 6GB`).
 

@@ -1,4 +1,4 @@
-import { bodyRange, byteaArray, eventTimestamps, sha256Array, textArray, timestamp, unpackBodies, uuidArray } from './arrays.js';
+import { HEADER, bodyDigests, bodyRange, byteaArray, eventTimestamps, textArray, timestamp, unpackBodies, uuidArray } from './arrays.js';
 import { frameReceiptSuffixes, type DeliveredEvent, type DeliveryRow } from './events.js';
 import type { Batch, BatchResult } from './auto-batch.js';
 import { FrameCodec, frameParameter, type CompressedFrame, type PayloadCodec, type CompressionOptions } from './codec.js';
@@ -37,15 +37,14 @@ export class EventFrames {
     for (const b of batches) ids.push(...b.ids);
     if (new Set(ids).size !== ids.length) return;
     const compressed: CompressedFrame[] = [];
-    const raw: Buffer[] = [];
     for (const b of batches) {
       const part = this.encodeFrame(b.bodies, b.ids.length);
       if (!part) return;
       compressed.push(part);
-      raw.push(...unpackBodies(b.bodies));
     }
     // Hash each original body so retries can use different frame boundaries.
-    return this.submitFrames(batches[0], uuidArray(ids), sha256Array(raw), compressed, submit);
+    const digests = bodyDigests(batches.map(b => b.bodies), ids.length);
+    return this.submitFrames(batches[0], uuidArray(ids), digests, compressed, submit);
   }
 
   private async submitFrames(b: Batch, ids: Buffer, digests: Buffer,
@@ -84,26 +83,28 @@ export class EventFrames {
     return this.frame.compressFrame(group, count);
   }
 
-  private pack(bodies: Buffer, raw: Buffer[]): Buffer | CompressedFrame[] | undefined {
-    if (raw.length <= 64) {
+  private pack(bodies: Buffer, count: number): Buffer | CompressedFrame[] | undefined {
+    if (count <= 64) {
       // One frame is already the exact bytea parameter. No array assembly
       // or extra compression workspace tuning is needed.
       if (bodies.length > FRAME_LIMIT) return;
       const wire = this.frame.encode(bodies);
-      return wire !== bodies && wire.length + 36 * raw.length < bodies.length ? wire : undefined;
+      return wire !== bodies && wire.length + 36 * count < bodies.length ? wire : undefined;
     }
     // Each compressed part owns its bytes. The input scratch can be reused
     // synchronously, even if the previous send is still awaiting its reply.
     const compressed: CompressedFrame[] = [];
     let scratch = this.bulkScratch;
-    for (let i = 0; i < raw.length;) {
-      const end = raw.length - i === 65 ? i + 63 : Math.min(i + 64, raw.length);
-      const group = bodyRange(raw, i, end, FRAME_LIMIT, scratch);
+    let offset = HEADER;
+    for (let i = 0; i < count;) {
+      const end = count - i === 65 ? i + 63 : Math.min(i + 64, count);
+      const group = bodyRange(bodies, offset, end - i, FRAME_LIMIT, scratch);
       if (!group) return;
       const part = this.encodeFrame(group, end - i);
       if (!part) return;
       if (i === 0 && group.buffer.byteLength <= BULK_SCRATCH_LIMIT) this.bulkScratch = group;
       compressed.push(part);
+      offset += group.length - HEADER;
       scratch = group;
       i = end;
     }
@@ -111,21 +112,21 @@ export class EventFrames {
   }
 
   async publish(b: Batch, ids: Buffer, pack: boolean, submit: Submit): Promise<BatchResult> {
-    const raw = unpackBodies(b.bodies);
+    const count = b.ids.length;
     const types = b.types!;
     const at = b.dates?.[0] ?? null;
     let digests: Buffer | undefined;
-    if (pack && raw.length >= 2 && types.every(type => type === types[0]) &&
+    if (pack && count >= 2 && types.every(type => type === types[0]) &&
         (!b.dates || b.dates.every(date => date?.getTime() === at?.getTime()))) {
-      const packed = this.pack(b.bodies, raw);
+      const packed = this.pack(b.bodies, count);
       if (packed) {
-        digests = sha256Array(raw);
+        digests = bodyDigests([b.bodies], count);
         const inserted = await this.submitFrames(b, ids, digests, packed, submit);
         if (inserted !== undefined) return inserted;
       }
     }
     let changed = false;
-    const encoded = raw.map(body => {
+    const encoded = unpackBodies(b.bodies).map(body => {
       const out = this.codec.encode(body);
       if (out !== body) changed = true;
       return out;
@@ -136,7 +137,7 @@ export class EventFrames {
       'SELECT tammarpg.publish_events_mask($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6)', args);
     return submit('tammarpg_publish_encoded_events',
       'SELECT tammarpg.publish_encoded_events($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6,$7::bytea[])',
-      [...args, digests ?? sha256Array(raw)]);
+      [...args, digests ?? bodyDigests([b.bodies], count)]);
   }
 
   private read(data: unknown): Buffer[] {

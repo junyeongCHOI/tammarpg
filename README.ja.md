@@ -4,9 +4,13 @@
 
 # tammarpg
 
-**PostgreSQL を使った Node.js・TypeScript 向けの汎用ジョブキューです。** ジョブはすぐに実行することも、日時を指定して予約することもできます。同じコンシューマーグループのワーカーは処理を分担します。複数のグループが同じイベントを購読する場合、本文は一度だけ保存され、各グループが独立して処理します。
+**PostgreSQL を使った汎用ジョブキューです。** ジョブはすぐに実行することも、日時を指定して予約することもできます。同じコンシューマーグループのワーカーは処理を分担します。複数のグループが同じイベントを購読する場合、本文は一度だけ保存され、各グループが独立して処理します。
 
-## はじめに
+Node.js (TypeScript) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md)
+
+5 つの SDK は同じデータベーススキーマを使います。ある言語でまとめて圧縮したイベントを、別の言語で 1 件ずつ処理できます。Node.js と Bun の TypeScript API は共通です。
+
+## Node.js で始める
 
 PostgreSQL 15 以上と Node.js が必要です。Node.js は 22 系なら 22.15 以上、それ以外は 23.8 以上に対応しています。書き込み先の `PGHOST`、`PGPORT`、`PGUSER` を設定し、Node.js プロジェクト内でデータベース所有者として一度だけ実行します。レーン（lane）は番号で識別するキューです。以下のコマンドで 42 番のキューを作成します。
 
@@ -45,6 +49,8 @@ try {
   await queue.close()
 }
 ```
+
+macOS と Linux では、`npm --prefix node_modules/tammarpg run build:native` で複数の本文のハッシュを一度に計算する Node-API モジュールをビルドできます。ビルドには Python と C コンパイラが必要です。モジュールがない場合や `TAMMARPG_NATIVE=0` を設定した場合は、Node.js の組み込み関数を使います。
 
 ## 複数のキューでジョブを処理する
 
@@ -85,6 +91,8 @@ pg_cron を使わない場合は、自動コミットを有効にした個別の
 Aurora Serverless では、ワーカーの `readLoad` に `auroraWriterLoad(...)` を渡すと、CloudWatch からライターの容量を取得できます。処理時間と利用可能な接続数を見ながら、容量単位あたりのワーカー数（`workersPerUnit`）と上限（`max`）を調整してください。
 
 ## ベンチマーク
+
+以下はオプションのネイティブモジュールを追加する前の Node.js SDK（[4732a68](https://github.com/junyeongCHOI/tammarpg/commit/4732a687f209dfe3ff504d0c24c8875beb6e244b)）で測定した結果です。
 
 **発行プロセス、消費プロセス、PostgreSQL を 1 つずつ起動し、それぞれ 1 vCPU、メモリ 1 GiB に制限しました。** Apple M5 上の Linux arm64 コンテナで Node.js 22.23.2 と PostgreSQL 17.12 を使用しました。キューは 1 つで、各ジョブの本文は 256 バイトのランダムな Base64 文字列です。 どちらのライブラリでも PostgreSQL の WAL（先行書き込みログ）の設定は `max_wal_size = 6GB` です。
 

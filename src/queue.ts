@@ -50,6 +50,7 @@ export class Queue {
   readonly #auto?: AutoBatcher;
   readonly #encoder?: PayloadCodec;
   readonly #frames?: EventFrames;
+  #bulkBodies?: Buffer;
   #legacyReader = false;
   #legacyAcker = false;
   readonly #pack: boolean;
@@ -114,6 +115,7 @@ export class Queue {
       if (this.#pipeline) await this.#pipeline.close();
     } finally {
       this.#frames?.releaseScratch();
+      this.#bulkBodies = undefined;
       await this.#pool.end();
     }
     for (const result of results) {
@@ -368,7 +370,10 @@ export class Queue {
   /** One commit for 1..1000 events, optionally mixing immediate and scheduled delivery. */
   async publishEvents(lane: LaneId, events: readonly EventToPublish[], ttlMs?: number): Promise<number> {
     if (this.#closing) throw new Error('Queue closed');
-    const batch = eventBatch(lane, events, ttl(ttlMs), this.#encoder);
+    // A bulk call owns its snapshot until the driver and any retries finish.
+    const spare = events.length > 64 ? this.#bulkBodies : undefined;
+    if (spare) this.#bulkBodies = undefined;
+    const batch = eventBatch(lane, events, ttl(ttlMs), this.#encoder, spare);
     if (!this.#encoder) return this.scalar('tammarpg_publish_events',
       'SELECT tammarpg.publish_events($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6)',
       [batch.lane, uuidArray(batch.ids), textArray(batch.types!), batch.bodies,
@@ -378,6 +383,9 @@ export class Queue {
       ? this.#singles.run(String(lane), () => this.commitBatch(batch))
       : this.commitBatch(batch);
     const published = sent.then(mask => {
+      if (batch.ids.length > 64 && batch.bodies.buffer.byteLength <= 256 * 1024 && !this.#closing) {
+        this.#bulkBodies = spare && spare.length >= batch.bodies.length ? spare : batch.bodies;
+      }
       if (typeof mask === 'boolean') return mask ? batch.ids.length : 0;
       validateMask(mask, batch.ids.length);
       return mask.reduce((count, added) => count + Number(added), 0);

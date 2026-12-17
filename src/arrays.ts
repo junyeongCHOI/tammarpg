@@ -1,4 +1,4 @@
-import { hash } from 'node:crypto';
+import { hashBatch, hashInto } from '#sha256';
 
 // PostgreSQL array_send format, one dimension with lower bound 1.
 export const HEADER = 20;
@@ -62,7 +62,9 @@ function complete(data: Buffer, written: number): Buffer {
 function arrayBuffer(count: number, byteLength: number, type: number, spare?: Buffer): Buffer {
   const size = HEADER + count * 4 + byteLength;
   if (size > 0x3fffffff) throw new RangeError('PostgreSQL array is too large');
-  const data = spare && spare.length >= size ? spare.subarray(0, size) : Buffer.allocUnsafe(size);
+  const data = spare && spare.length >= size
+    ? spare.length === size ? spare : spare.subarray(0, size)
+    : Buffer.allocUnsafe(size);
   data.writeInt32BE(1, 0);
   data.writeInt32BE(0, 4);
   data.writeInt32BE(type, 8);
@@ -76,14 +78,14 @@ export function byteaBuffer(count: number, bytes: number, spare?: Buffer): Buffe
   return arrayBuffer(count, bytes, BYTEA, spare);
 }
 
-export function byteaArray(values: readonly Buffer[]): Buffer {
+export function byteaArray(values: readonly Buffer[], spare?: Buffer): Buffer {
   if (values.length < 1 || values.length > 1000) throw new RangeError('Expected 1..1000 bodies');
   let size = 0;
   for (const value of values) {
     if (!Buffer.isBuffer(value)) throw new TypeError('Expected a Buffer for each body');
     size += value.length;
   }
-  const data = byteaBuffer(values.length, size);
+  const data = byteaBuffer(values.length, size, spare);
   let pos = HEADER;
   for (const value of values) {
     data.writeInt32BE(value.length, pos);
@@ -93,14 +95,29 @@ export function byteaArray(values: readonly Buffer[]): Buffer {
   return complete(data, pos);
 }
 
-export function sha256Array(values: readonly Buffer[]): Buffer {
-  if (values.length < 1 || values.length > 1000) throw new RangeError('Expected 1..1000 bodies');
-  const digestSize = 32;
-  const data = arrayBuffer(values.length, values.length * digestSize, BYTEA);
+/** Hash original snapshots directly, independent of compression boundaries. */
+export function bodyDigests(sources: readonly Buffer[], count: number): Buffer {
+  if (!Number.isInteger(count) || count < 1 || count > 1000) throw new RangeError('Expected 1..1000 bodies');
+  const data = byteaBuffer(count, count * 32);
   let pos = HEADER;
-  for (const value of values) {
-    data.writeInt32BE(digestSize, pos);
-    pos += 4 + data.write(hash('sha256', value), pos + 4, digestSize, 'hex');
+  for (const source of sources) {
+    const n = source.readInt32BE(12);
+    checkHeader(n, source);
+    if (hashBatch) {
+      const next = pos + 36 * n;
+      hashBatch(source.subarray(HEADER), data.subarray(pos, next));
+      pos = next;
+      continue;
+    }
+    let start = HEADER;
+    for (let i = 0; i < n; i++) {
+      const end = bodyEnd(source, start, 0);
+      data.writeInt32BE(32, pos);
+      hashInto(source.subarray(start + 4, end), data, pos + 4);
+      pos += 36;
+      start = end;
+    }
+    if (start !== source.length) throw new Error('Trailing bytes in bytea[]');
   }
   return complete(data, pos);
 }
@@ -121,27 +138,35 @@ export function textArray(values: readonly string[]): Buffer {
   return complete(data, pos);
 }
 
-const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export function uuidParam(value: string): string {
-  if (typeof value !== 'string' || !uuidPattern.test(value)) throw new TypeError('Expected a canonical UUID');
-  return value;
-}
-
 // Decode UUID pairs directly into the wire buffer.
 const hexDigit = new Int8Array(128).fill(-1);
 for (let i = 0; i < 10; i++) hexDigit[48 + i] = i;
 for (let i = 0; i < 6; i++) hexDigit[65 + i] = hexDigit[97 + i] = 10 + i;
 const uuidOffsets = new Uint8Array([0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34]);
 
+function uuidShape(value: string): void {
+  if (typeof value !== 'string' || value.length !== 36 ||
+      value[8] !== '-' || value[13] !== '-' || value[18] !== '-' || value[23] !== '-') {
+    throw new TypeError('Expected a canonical UUID');
+  }
+}
+
+export function uuidParam(value: string): string {
+  uuidShape(value);
+  for (let i = 0; i < 16; i++) {
+    const pos = uuidOffsets[i];
+    if (!(hexDigit[value.charCodeAt(pos)] >= 0 && hexDigit[value.charCodeAt(pos + 1)] >= 0)) {
+      throw new TypeError('Expected a canonical UUID');
+    }
+  }
+  return value;
+}
+
 export function uuidArray(values: readonly string[]): Buffer {
   const data = arrayBuffer(values.length, values.length * 16, UUID);
   let pos = HEADER;
   for (const value of values) {
-    if (typeof value !== 'string' || value.length !== 36 ||
-        value[8] !== '-' || value[13] !== '-' || value[18] !== '-' || value[23] !== '-') {
-      throw new TypeError('Expected a canonical UUID');
-    }
+    uuidShape(value);
     data.writeInt32BE(16, pos);
     pos += 4;
     for (let i = 0; i < 16; i++) {
@@ -265,19 +290,14 @@ export function decodeSolo(
   };
 }
 
-/** Repack a range of contiguous views only if it fits in one frame. */
-export function bodyRange(views: Buffer[], first: number, end: number, limit: number, scratch?: Buffer): Buffer | null {
-  const start = views[first];
-  const last = views[end - 1];
-  const offset = start.byteOffset - 4;
-  const length = last.byteOffset + last.length - offset;
+/** Copy consecutive elements including their original length words. */
+export function bodyRange(source: Buffer, offset: number, count: number, limit: number, scratch?: Buffer): Buffer | null {
+  let end = offset;
+  for (let i = 0; i < count; i++) end = bodyEnd(source, end, 0);
+  const length = end - offset;
   if (HEADER + length > limit) return null;
-  const count = end - first;
-  // Only reuse a previous range with an identical array header and length.
-  const data = scratch?.length === HEADER + length && scratch.readInt32BE(12) === count
-    ? scratch : arrayBuffer(count, length - count * 4, BYTEA);
-  // All element length words are already present in the contiguous snapshot.
-  data.set(new Uint8Array(start.buffer, offset, length), HEADER);
+  const data = arrayBuffer(count, length - count * 4, BYTEA, scratch);
+  data.set(new Uint8Array(source.buffer, source.byteOffset + offset, length), HEADER);
   return data;
 }
 

@@ -4,9 +4,13 @@
 
 # tammarpg
 
-**基于 PostgreSQL 的通用任务队列，适用于 Node.js 和 TypeScript。** 任务可以立即执行，也可以定时执行。同一消费组内的工作进程分担任务。多个消费组订阅同一事件时，队列只保存一份正文，各组独立处理。
+**基于 PostgreSQL 的通用任务队列。** 任务可以立即执行，也可以定时执行。同一消费组内的工作进程分担任务。多个消费组订阅同一事件时，队列只保存一份正文，各组独立处理。
 
-## 快速开始
+Node.js (TypeScript) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md)
+
+五个 SDK 使用相同的数据库结构。用一种语言批量压缩并发布的事件，可以用另一种语言逐条处理。Node.js 和 Bun 共用同一套 TypeScript API。
+
+## Node.js 快速开始
 
 需要 PostgreSQL 15 或更高版本。Node.js 22.x 需使用 22.15 以上版本，其他版本需为 23.8 或更高。设置 `PGHOST`、`PGPORT` 和 `PGUSER`，确保连接到可写实例。在 Node.js 项目中以数据库所有者身份执行以下命令一次。通道（lane）是用编号区分的队列。以下命令会创建编号为 42 的队列。
 
@@ -45,6 +49,8 @@ try {
   await queue.close()
 }
 ```
+
+在 macOS 和 Linux 上，可运行 `npm --prefix node_modules/tammarpg run build:native` 构建可选的 Node-API 模块，一次计算多条消息的哈希值。构建需要 Python 和 C 编译器。未安装该模块或设置了 `TAMMARPG_NATIVE=0` 时，SDK 会使用 Node.js 内置函数。
 
 ## 处理多个队列中的任务
 
@@ -85,6 +91,8 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 在 Aurora Serverless 上，将 `auroraWriterLoad(...)` 传给工作进程池的 `readLoad`，即可从 CloudWatch 获取写入实例的容量。根据处理延迟和可用连接数调整每个容量单位的并发数（`workersPerUnit`）和并发上限（`max`）。
 
 ## 基准测试
+
+以下数据来自添加可选原生模块之前的 Node.js SDK（[4732a68](https://github.com/junyeongCHOI/tammarpg/commit/4732a687f209dfe3ff504d0c24c8875beb6e244b)）。
 
 **发布端、消费端和 PostgreSQL 各运行一个实例，每个实例限用 1 vCPU 和 1 GiB 内存。** 测试在 Apple M5 上的 Linux arm64 容器中运行，使用 Node.js 22.23.2 和 PostgreSQL 17.12。所有任务使用同一个队列，每条消息的正文为 256 字节的随机 Base64 字符串。 两个库使用相同的 PostgreSQL 预写日志设置（`max_wal_size = 6GB`）。
 

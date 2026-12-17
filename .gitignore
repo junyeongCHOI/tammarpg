@@ -3,3 +3,8 @@ dist/
 .env*
 *.tgz
 .DS_Store
+/native/build/
+/sdk/rust/target/
+__pycache__/
+.venv/
+*.egg-info/

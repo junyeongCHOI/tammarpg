@@ -1,0 +1,388 @@
+from collections.abc import Sequence
+from datetime import timedelta
+from hashlib import sha256
+from typing import Any, Self
+from uuid import UUID
+
+import asyncpg
+
+from ._codec import ENVELOPE_OVERHEAD, FRAME_LIMIT, MAGIC, Codec
+from ._single import SingleQueue
+from ._types import (
+    DeadLetter, DeliveredEvent, Event, EventHandler, GroupHibernation, GroupInfo,
+    GroupMaintenance, GroupState, LanePage, scheduled_utc,
+)
+from ._workers import process_events
+
+_ONE_SECOND = timedelta(seconds=1)
+_MISSING_ROUTINE = ("42883", "42501")
+_BIND_LIMIT = (1 << 30) - 1
+_BIND_HEADERS = 1024  # Space for the Bind header, scalar arguments and array headers.
+_BIND_PER_EVENT = 20 + 4 + 4 + 12 + 36  # UUID, type, payload, timestamp, and digest with lengths.
+
+
+def _limit(count: int) -> int:
+    if type(count) is not int or not 1 <= count <= 1000:
+        raise ValueError("expected a count from 1 to 1000")
+    return count
+
+
+def _frame_starts(receipts: tuple[UUID, ...]) -> list[UUID] | None:
+    if len(receipts) % 64:
+        return None
+    starts = []
+    seen = set()
+    for pos in range(0, len(receipts), 64):
+        first = receipts[pos]
+        base = first.int & ~0xFFF
+        if first.version != 8 or base in seen:
+            return None
+        if any(receipts[pos + i].int != base + i + 1 for i in range(64)):
+            return None
+        seen.add(base)
+        starts.append(first)
+    return starts
+
+
+class Queue(SingleQueue):
+    """Async event client backed by an asyncpg pool."""
+
+    def __init__(
+        self, pool: asyncpg.Pool, *, compress: bool = True, max_payload_bytes: int = FRAME_LIMIT,
+    ):
+        self._pool = pool
+        self._codec = Codec(compress, max_payload_bytes)
+        self._compact = True
+        self._compact_ack = True
+
+    @classmethod
+    async def connect(
+        cls, dsn: str | None = None, *, min_size: int = 1, max_size: int = 10,
+        compress: bool = True, max_payload_bytes: int = FRAME_LIMIT, **kwargs: Any,
+    ) -> Self:
+        pool = await asyncpg.create_pool(dsn, min_size=min_size, max_size=max_size, **kwargs)
+        try:
+            return cls(pool, compress=compress, max_payload_bytes=max_payload_bytes)
+        except BaseException:
+            await pool.close()
+            raise
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        """Close the pool after awaiting processing and worker tasks."""
+        await self._pool.close()
+
+    async def create_lane(self, lane: int) -> bool:
+        created = await self._pool.fetchval(
+            "INSERT INTO tammarpg.lane (lane_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING true", lane,
+        )
+        return created is True
+
+    async def create_consumer_group(
+        self, lane: int, group: str, *, filters: Sequence[str] = ("*",),
+        ack_timeout: timedelta = timedelta(minutes=15), max_retries: int = 0,
+        retry_delay: timedelta = _ONE_SECOND, retry_max: timedelta = timedelta(minutes=5),
+        required: bool = False, capacity: int | None = None, window: timedelta = _ONE_SECOND,
+    ) -> int:
+        return await self._pool.fetchval(
+            "SELECT tammarpg.create_consumer_group($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+            lane, group, filters, ack_timeout, max_retries, retry_delay, retry_max, required, capacity, window,
+        )
+
+    async def set_consumer_filters(self, lane: int, group: str, filters: Sequence[str]) -> None:
+        await self._pool.execute("SELECT tammarpg.set_consumer_filters($1,$2,$3)", lane, group, filters)
+
+    async def set_consumer_rate(
+        self, lane: int, group: str, capacity: int | None, window: timedelta = _ONE_SECOND,
+    ) -> None:
+        await self._pool.execute("SELECT tammarpg.set_consumer_rate($1,$2,$3,$4)", lane, group, capacity, window)
+
+    async def pause_consumer_group(self, lane: int, group: str) -> None:
+        await self._pool.execute("SELECT tammarpg.pause_consumer_group($1,$2)", lane, group)
+
+    async def resume_consumer_group(self, lane: int, group: str) -> None:
+        await self._pool.execute("SELECT tammarpg.resume_consumer_group($1,$2)", lane, group)
+
+    async def create_group(
+        self, key: str, capacity: int | None = None, window: timedelta = _ONE_SECOND,
+    ) -> None:
+        await self._pool.execute("SELECT tammarpg.create_group($1,$2,$3)", key, capacity, window)
+
+    async def attach_group(self, lane: int, key: str) -> None:
+        await self._pool.execute("SELECT tammarpg.attach_group($1,$2)", lane, key)
+
+    async def detach_group(self, lane: int, key: str) -> None:
+        await self._pool.execute("SELECT tammarpg.detach_group($1,$2)", lane, key)
+
+    async def set_lane_groups(self, lane: int, keys: Sequence[str]) -> None:
+        await self._pool.execute("SELECT tammarpg.set_lane_groups($1,$2)", lane, keys)
+
+    async def set_group_rate(self, key: str, capacity: int | None, window: timedelta = _ONE_SECOND) -> None:
+        await self._pool.execute("SELECT tammarpg.set_group_rate($1,$2,$3)", key, capacity, window)
+
+    async def pause_group(self, key: str) -> None:
+        await self._pool.execute("SELECT tammarpg.pause_group($1)", key)
+
+    async def resume_group(self, key: str) -> None:
+        await self._pool.execute("SELECT tammarpg.resume_group($1)", key)
+
+    async def set_group_state(self, key: str, state: GroupState) -> None:
+        await self._pool.execute("SELECT tammarpg.set_group_state($1,$2)", key, state)
+
+    async def group_info(self, key: str) -> GroupInfo | None:
+        row = await self._pool.fetchrow(
+            "SELECT group_key,state,capacity,window_seconds,used,hold_until "
+            "FROM tammarpg.group_info WHERE group_key=$1", key,
+        )
+        return GroupInfo(*row) if row is not None else None
+
+    async def lane_groups(self, lane: int) -> list[str]:
+        rows = await self._pool.fetch(
+            "SELECT group_key FROM tammarpg.group_members WHERE lane_id=$1 ORDER BY group_key", lane,
+        )
+        return [row[0] for row in rows]
+
+    async def group_lanes(
+        self, key: str, *, after: int | None = None, limit: int | None = None,
+    ) -> list[int]:
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 10000):
+            raise ValueError("expected a lane page limit from 1 to 10000")
+        if after is None:
+            rows = await self._pool.fetch(
+                "SELECT lane_id FROM tammarpg.group_members WHERE group_key=$1 ORDER BY lane_id LIMIT $2",
+                key, limit,
+            )
+        else:
+            rows = await self._pool.fetch(
+                "SELECT lane_id FROM tammarpg.group_members WHERE group_key=$1 AND lane_id>$2 "
+                "ORDER BY lane_id LIMIT $3", key, after, limit,
+            )
+        return [row[0] for row in rows]
+
+    async def configure_group_scale(self, key: str, quantum: int) -> None:
+        await self._pool.execute("SELECT tammarpg.configure_group_scale($1,$2)", key, quantum)
+
+    async def set_group_hibernation(self, key: str, after: timedelta | None) -> None:
+        await self._pool.execute("SELECT tammarpg.set_group_hibernation($1,$2)", key, after)
+
+    async def group_hibernation(self, key: str) -> GroupHibernation | None:
+        row = await self._pool.fetchrow(
+            "SELECT group_key,state,after_seconds,paused_at,due_at,phase,lanes,sleeping,pending "
+            "FROM tammarpg.group_hibernation WHERE group_key=$1", key,
+        )
+        return GroupHibernation(*row) if row is not None else None
+
+    async def maintain_groups(self, limit: int = 1000) -> GroupMaintenance | None:
+        row = await self._pool.fetchrow("SELECT * FROM tammarpg.maintain_groups($1)", limit)
+        return GroupMaintenance(*row) if row is not None else None
+
+    async def maintain_consumer_events(self, limit: int = 5000) -> int:
+        return await self._pool.fetchval("SELECT tammarpg.maintain_consumer_events($1)", limit)
+
+    async def publish_event(self, lane: int, event: Event, ttl: timedelta | None = None) -> bool:
+        at = scheduled_utc(event.scheduled_at)
+        body = event.payload
+        self._codec.check(body)
+        wire = self._codec.encode(body)
+        if wire is body:
+            return await self._pool.fetchval(
+                "SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)",
+                lane, event.event_id, event.type, body, at, ttl,
+            )
+        flags = await self._pool.fetchval(
+            "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)",
+            lane, [event.event_id], [event.type], [wire], [at] if at is not None else None, ttl,
+            [sha256(body).digest()],
+        )
+        return flags[0]
+
+    async def publish_events(
+        self, lane: int, events: Sequence[Event], ttl: timedelta | None = None,
+    ) -> int:
+        """Publish up to 1,000 events atomically and return the inserted count."""
+        batch = tuple(events)
+        count = _limit(len(batch))
+        ids = [event.event_id for event in batch]
+        types = [event.type for event in batch]
+        bodies = [event.payload for event in batch]
+        dates = [scheduled_utc(event.scheduled_at) for event in batch]
+        bind_size = _BIND_HEADERS
+        for kind, body in zip(types, bodies):
+            self._codec.check(body)
+            if len(kind) > 128:
+                raise ValueError("event type exceeds 128 characters")
+            bind_size += _BIND_PER_EVENT + len(kind.encode("utf-8")) + len(body)
+            if body.startswith(MAGIC):
+                bind_size += ENVELOPE_OVERHEAD
+            if bind_size > _BIND_LIMIT:
+                raise ValueError("event batch exceeds the PostgreSQL bind limit. Split it into smaller batches.")
+
+        signatures = None
+        if count > 1 and all(kind == types[0] for kind in types) and all(at == dates[0] for at in dates):
+            frames = self._codec.pack(bodies)
+            if frames is not None:
+                signatures = [sha256(body).digest() for body in bodies]
+                try:
+                    if len(frames) == 1:
+                        first = await self._pool.fetchval(
+                            "SELECT (tammarpg.publish_frame($1,$2,$3,$4,$5,$6,$7))[1]",
+                            lane, ids, types[0], signatures, frames[0], dates[0], ttl,
+                        )
+                    else:
+                        first = await self._pool.fetchval(
+                            "SELECT (tammarpg.publish_frames($1,$2,$3,$4,$5,$6,$7))[1]",
+                            lane, ids, types[0], signatures, frames, dates[0], ttl,
+                        )
+                    return count if first else 0
+                except asyncpg.PostgresError as error:
+                    # SQL uses TP001 only after rolling back a mixed frame insert.
+                    if error.sqlstate != "TP001":
+                        raise
+        wire = [self._codec.encode(body) for body in bodies]
+        args = (lane, ids, types, wire, dates if any(dates) else None, ttl)
+        if all(encoded is body for encoded, body in zip(wire, bodies)):
+            return await self._pool.fetchval("SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6)", *args)
+        flags = await self._pool.fetchval(
+            "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)", *args,
+            signatures if signatures is not None else [sha256(body).digest() for body in bodies],
+        )
+        return sum(flags)
+
+    def _payloads(self, rows: list[asyncpg.Record], offset: int) -> list[bytes]:
+        payloads = [b""] * len(rows)
+        frames: dict[int, bytes] = {}
+        selections: dict[int, list[tuple[int, int]]] = {}
+        for i, row in enumerate(rows):
+            frame_id, member, wire = row[offset], row[offset + 1], row[offset + 2]
+            if frame_id is None:
+                payloads[i] = self._codec.decode(row[2])
+            else:
+                selections.setdefault(frame_id, []).append((i, member))
+                if wire is not None:
+                    if frame_id in frames:
+                        raise ValueError("duplicate shared frame")
+                    frames[frame_id] = wire
+        for frame_id, selected in selections.items():
+            if frame_id not in frames:
+                raise ValueError("missing shared frame")
+            bodies = self._codec.unpack(frames.pop(frame_id))
+            seen = set()
+            for i, member in selected:
+                if not isinstance(member, int) or not 0 <= member < len(bodies) or member in seen:
+                    raise ValueError("invalid shared frame member index")
+                seen.add(member)
+                payloads[i] = bytes(bodies[member])
+        return payloads
+
+    def _deliveries(self, rows: list[asyncpg.Record]) -> list[DeliveredEvent]:
+        if rows and len(rows[0]) == 12 and rows[0][11] is not None:
+            events: list[DeliveredEvent] = []
+            for row in rows:
+                _, kind, _, first, attempt, scheduled, expires, due, _, _, wire, ids = row
+                bodies = self._codec.unpack(wire)
+                if len(ids) != len(bodies):
+                    raise ValueError("shared frame membership mismatch")
+                base = first.int & ~0xFFF
+                events.extend(
+                    DeliveredEvent(event_id, kind, bytes(body), UUID(int=base + i), attempt,
+                                   scheduled, expires, due)
+                    for i, (event_id, body) in enumerate(zip(ids, bodies), 1)
+                )
+            return events
+        return [
+            DeliveredEvent(row[0], row[1], body, row[3], row[4], row[5], row[6], row[7])
+            for row, body in zip(rows, self._payloads(rows, 8))
+        ]
+
+    async def consume_events(
+        self, lane: int, group: str, limit: int = 1, *,
+        scheduled: bool = False, worker: str | None = None,
+    ) -> list[DeliveredEvent]:
+        args = (lane, group, _limit(limit), scheduled, worker)
+        if self._compact:
+            try:
+                rows = await self._pool.fetch("SELECT * FROM tammarpg.consume_event_frames($1,$2,$3,$4,$5)", *args)
+            except asyncpg.PostgresError as error:
+                if error.sqlstate not in _MISSING_ROUTINE:
+                    raise
+                self._compact = False
+            else:
+                return self._deliveries(rows)
+        rows = await self._pool.fetch("SELECT * FROM tammarpg.consume_events_wire($1,$2,$3,$4,$5)", *args)
+        return self._deliveries(rows)
+
+    async def consume_event(
+        self, lane: int, group: str, *, scheduled: bool = False, worker: str | None = None,
+    ) -> DeliveredEvent | None:
+        events = await self.consume_events(lane, group, scheduled=scheduled, worker=worker)
+        return events[0] if events else None
+
+    async def ack_events(self, lane: int, group: str, receipts: Sequence[UUID]) -> int:
+        batch = tuple(receipts)
+        _limit(len(batch))
+        starts = _frame_starts(batch) if self._compact_ack else None
+        if starts:
+            try:
+                count = await self._pool.fetchval("SELECT tammarpg.ack_event_frames($1,$2,$3)", lane, group, starts)
+                if count is not None:
+                    return count
+            except asyncpg.PostgresError as error:
+                if error.sqlstate not in _MISSING_ROUTINE:
+                    raise
+                self._compact_ack = False
+        return await self._pool.fetchval("SELECT tammarpg.ack_events($1,$2,$3)", lane, group, batch)
+
+    async def ack_event(self, lane: int, group: str, receipt: UUID) -> bool:
+        return await self.ack_events(lane, group, (receipt,)) == 1
+
+    async def fail_events(self, lane: int, group: str, receipts: Sequence[UUID], reason: str) -> int:
+        batch = tuple(receipts)
+        _limit(len(batch))
+        return await self._pool.fetchval("SELECT tammarpg.fail_events($1,$2,$3,$4)", lane, group, batch, reason)
+
+    async def fail_event(self, lane: int, group: str, receipt: UUID, reason: str) -> bool:
+        return await self.fail_events(lane, group, (receipt,), reason) == 1
+
+    async def dead_letters(self, lane: int, group: str, limit: int = 100) -> list[DeadLetter]:
+        rows = await self._pool.fetch(
+            "SELECT * FROM tammarpg.consumer_dead_letters_wire($1,$2,$3)", lane, group, _limit(limit),
+        )
+        return [
+            DeadLetter(row[0], row[1], body, row[3], row[4], row[5], row[6], row[7], row[8])
+            for row, body in zip(rows, self._payloads(rows, 9))
+        ]
+
+    async def redrive_events(self, lane: int, group: str, event_ids: Sequence[UUID]) -> int:
+        ids = tuple(event_ids)
+        _limit(len(ids))
+        return await self._pool.fetchval("SELECT tammarpg.redrive_events($1,$2,$3)", lane, group, ids)
+
+    async def discard_events(self, lane: int, group: str, event_ids: Sequence[UUID]) -> int:
+        ids = tuple(event_ids)
+        _limit(len(ids))
+        return await self._pool.fetchval("SELECT tammarpg.discard_events($1,$2,$3)", lane, group, ids)
+
+    async def redrive_event(self, lane: int, group: str, event_id: UUID) -> bool:
+        return await self.redrive_events(lane, group, (event_id,)) == 1
+
+    async def discard_event(self, lane: int, group: str, event_id: UUID) -> bool:
+        return await self.discard_events(lane, group, (event_id,)) == 1
+
+    async def ready_event_lanes(
+        self, group: str, *, scheduled: bool = False, after: int = 0, limit: int = 128,
+    ) -> LanePage:
+        row = await self._pool.fetchrow(
+            "SELECT * FROM tammarpg.ready_event_lanes($1,$2,$3,$4)", group, scheduled, after, _limit(limit),
+        )
+        return LanePage(row[0], row[1])
+
+    async def process_events(
+        self, lane: int, group: str, handler: EventHandler, *, limit: int = 64,
+        concurrency: int = 1, scheduled: bool = False, worker: str | None = None,
+    ) -> int:
+        return await process_events(self, lane, group, handler, _limit(limit), _limit(concurrency), scheduled, worker)

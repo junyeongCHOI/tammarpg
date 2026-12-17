@@ -172,7 +172,7 @@ export function failureReason(error: string): string {
 
 /** Split once, snapshot into binary PostgreSQL arrays before any pool or pipeline wait. */
 export function eventBatch(lane: LaneId, events: readonly EventToPublish[], ttl: string | null,
-                           codec?: PayloadCodec): Batch {
+                           codec?: PayloadCodec, spare?: Buffer): Batch {
   laneParam(lane);
   if (!Array.isArray(events)) throw new TypeError('Expected an array of events');
   const length = eventLimit(events.length);
@@ -194,5 +194,5 @@ export function eventBatch(lane: LaneId, events: readonly EventToPublish[], ttl:
       dates[i] = new Date(event.scheduledAt.getTime());
     }
   }
-  return { kind: 'event', lane, ids, types, dates, bodies: byteaArray(payloads), ttl };
+  return { kind: 'event', lane, ids, types, dates, bodies: byteaArray(payloads, spare), ttl };
 }
