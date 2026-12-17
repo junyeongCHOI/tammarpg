@@ -2,13 +2,17 @@
 
 [English](README.md) · [한국어](README.ko.md) · **简体中文** · [日本語](README.ja.md)
 
-# tammarpg
+# tammarpg · PostgreSQL 任务队列
 
-**基于 PostgreSQL 的通用任务队列。** 任务可以立即执行，也可以定时执行。同一消费组内的工作进程分担任务。多个消费组订阅同一事件时，队列只保存一份正文，各组独立处理。
+**Millions of jobs/sec.**
 
-Node.js (TypeScript) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md)
+PostgreSQL. 1 vCPU. No Redis.
 
-五个 SDK 使用相同的数据库结构。用一种语言批量压缩并发布的事件，可以用另一种语言逐条处理。Node.js 和 Bun 共用同一套 TypeScript API。
+在 SQL 基准测试中，PostgreSQL 与 C 客户端共用 1 个 vCPU，[每秒完成 3,374,195 个任务](#基准测试)。每个任务 ID 占 4 字节，每块包含 1,000 个任务，每次事务处理 8 块。
+
+tammarpg 是基于 PostgreSQL 15 及以上版本的后台任务队列。你可以安排执行时间、设置重试次数，并限制多个队列每秒领取的任务总数。同一消费组内的工作进程分担任务。多个消费组订阅同一事件时，队列只保存一份正文，各组独立处理。
+
+[Node.js (TypeScript)](#nodejs-快速开始) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md) · [常见问题](#常见问题) · [基准测试](#基准测试)
 
 ## Node.js 快速开始
 
@@ -74,7 +78,6 @@ try {
 
 - **定时与过期** — 将 `scheduledAt` 设为指定时间的 `Date` 对象，并用 `scheduled: true` 单独启动定时任务的工作进程。`publishEvent` 的最后一个参数是有效时长，单位为毫秒。定时事件从预定时间开始计时。
 - **重试** — 处理函数执行成功后，工作进程会确认完成。如果处理失败或 15 分钟内没有收到确认，队列会按消费组的设置重试。默认不重试。可用 `deadLetters` 查看达到重试上限后仍然失败的事件。如果处理函数抛出异常，工作进程会在完成手头的任务后停止，并将错误返回给调用方。
-- **避免重复处理** — 重新发布同一事件时，请沿用原来的 `eventId`。默认情况下，处理结束后 ID 至少保留 24 小时。如果工作进程已经完成任务，却在记录完成状态前退出，任务可能会再次执行。请在处理函数中也使用 `eventId` 判断任务是否已经完成。
 - **限速与暂停** — 组名无需前缀，区分大小写，按 UTF-8 编码占 1 至 256 字节。组名不能包含控制字符，首尾不能有空白字符。调用 `createGroup('shared', 500)` 创建组，再用 `attachGroup(42, 'shared')` 关联队列。组内所有队列合计每秒最多领取 500 条任务。`pauseGroup` 暂停领取新任务，期间仍可发布事件。`resumeGroup` 恢复领取。
 
 ## 运维
@@ -90,15 +93,45 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 
 在 Aurora Serverless 上，将 `auroraWriterLoad(...)` 传给工作进程池的 `readLoad`，即可从 CloudWatch 获取写入实例的容量。根据处理延迟和可用连接数调整每个容量单位的并发数（`workersPerUnit`）和并发上限（`max`）。
 
+## 常见问题
+
+### 需要 Redis 或 PostgreSQL 扩展吗？
+
+不需要。PostgreSQL 存储任务，应用程序的工作进程负责执行。可用 `pg_cron` 进行[定期维护](#运维)，也可通过外部调度器执行相同的 SQL。
+
+### 可以用 Go 发布事件，再用 Python 处理吗？
+
+可以。Node.js、Bun、Go、Python 和 Rust 共用相同的消费组表和消息格式，也能读取批量压缩的事件。请在发布事件前创建消费组。Node.js 和 Bun 共用同一套 TypeScript API。
+
+### 同一个任务可能执行两次吗？
+
+可能。如果工作进程在任务完成后、确认前退出，启用了重试的消费组可能再次执行该任务。请在处理函数中用 `eventId` 检查任务是否已经完成。重试发布时，保持 ID 和内容不变。默认情况下，任务完成后 ID 至少保留 24 小时。
+
 ## 基准测试
 
-以下数据来自添加可选原生模块之前的 Node.js SDK（[4732a68](https://github.com/junyeongCHOI/tammarpg/commit/4732a687f209dfe3ff504d0c24c8875beb6e244b)）。
+### SQL 固定块
+
+在 Apple M5 上的一个 Linux arm64 容器中，PostgreSQL 17.12 和一个使用 `libpq` 的 C 客户端共用 **1 个 vCPU 和 1 GiB 内存**。测试使用 [7f4493f](https://github.com/junyeongCHOI/tammarpg/commit/7f4493ff7b248ffb56efc8df3614ebeaee276fa5) 版本的[固定块 SQL 函数](sql/batches/blocks.sql)，每块包含 1,000 个不同的任务 ID。入队（`enqueue_block`）、领取（`consume_block`）和确认（`ack_block`）分别在三个事务中提交。客户端在确认前逐字节核对收到的数据。测试开启了 `fsync` 和 `synchronous_commit`。
+
+| ID 大小 | 每次事务处理的块数 | 每轮任务数 × 轮数 | 每秒完成数中位数 | 每秒完成数范围 |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 字节 | 1 | 1,024,000 × 5 | **1,943,353** | 1,910,299–1,989,951 |
+| 4 字节 | 8 | 4,096,000 × 7 | **3,374,195** | 3,174,283–3,854,575 |
+| 16 字节 | 8 | 4,096,000 × 7 | **3,433,442** | 1,249,231–3,606,334 |
+
+在另一次连续测试中，每次事务处理 8 块，每个 ID 占 4 字节。客户端在 **12.66 秒**内确认了 32,768,000 个任务，折合每秒 2,588,657 个。16 字节 ID 的各轮结果差异较大，按 7 轮总任务数除以总耗时计算，每秒完成 1,977,944 个。
+
+预热后，计时从入队开始，涵盖领取、核对正文和确认，不包括应用程序的业务处理。固定块中的每个任务最多投递一次。如需自动重试或让多个消费组订阅同一事件，请使用消费组。
+
+### Node.js 消费组
+
+下表使用 [4732a68](https://github.com/junyeongCHOI/tammarpg/commit/4732a687f209dfe3ff504d0c24c8875beb6e244b) 版本的 Node.js 消费组 API。每个任务的正文为 256 字节，每批处理 512 个任务时，**每秒完成 232,237 个任务**。
 
 **发布端、消费端和 PostgreSQL 各运行一个实例，每个实例限用 1 vCPU 和 1 GiB 内存。** 测试在 Apple M5 上的 Linux arm64 容器中运行，使用 Node.js 22.23.2 和 PostgreSQL 17.12。所有任务使用同一个队列，每条消息的正文为 256 字节的随机 Base64 字符串。 两个库使用相同的 PostgreSQL 预写日志设置（`max_wal_size = 6GB`）。
 
 发布和消费同时开始，直到所有消息均已发布并确认完成（ACK），按这段时间计算**每秒完成的任务数**。两个库都启用了磁盘持久化，每个进程最多使用 10 个数据库连接来操作队列。测试不包含调用外部服务、重试、限速和定期清理。
 
-### 单条调用与每批 64 条
+#### 单条调用与每批 64 条
 
 消费端直接调用 tammarpg 的 `consumeEvents` 和 `ackEvents`（单条模式使用 `consumeEvent` 和 `ackEvent`），以及 pg-boss 的 `fetch` 和 `complete`。
 
@@ -111,7 +144,7 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 | tammarpg 1.0.0 | **3,093** | **3,808** | **90,427** |
 | pg-boss 12.42.1 | 1,752 | 790 | 28,856 |
 
-### 自动批处理与内存占用
+#### 自动批处理与内存占用
 
 自动 64 条和自动 512 条分别并发调用 64 次和 512 次 `publishEvent`。批量 512 条只调用一次 `publishEvents`。消费端每次领取的数量上限与表中标注的条数相同。每种方式测试 5 轮。每轮都启动新进程，预热后测量 5 次，每次 65,536 个任务。吞吐量取全部 25 次测量的中位数。
 

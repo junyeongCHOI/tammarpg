@@ -1,6 +1,6 @@
-# tammarpg for Go
+# tammarpg · PostgreSQL job queue for Go
 
-Requires Go 1.25 or later and PostgreSQL 15 or later. Install the [database schema](../../sql/install.sql) as the database owner, then add the Go module.
+Run background jobs with `pgx` on Go 1.25+ and PostgreSQL 15+. The Go client shares consumer groups with the [other tammarpg SDKs](../../README.md). Install the [database schema](../../sql/install.sql) as the database owner, then add the Go module.
 
 ```sh
 go get github.com/junyeongCHOI/tammarpg/sdk/go@main

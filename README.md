@@ -2,13 +2,17 @@
 
 **English** · [한국어](README.ko.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
 
-# tammarpg
+# tammarpg · PostgreSQL job queue
 
-**A general-purpose PostgreSQL job queue.** Run jobs immediately or schedule them for later. Workers in the same consumer group share the work. When multiple groups subscribe to an event, they process it independently and share one stored copy of its payload.
+**Millions of jobs/sec.**
 
-Node.js (TypeScript) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md)
+PostgreSQL. 1 vCPU. No Redis.
 
-All five SDKs use the same database schema. Publish an event in one language and process it in another, including compressed batches. Node.js and Bun share the TypeScript API.
+[3,374,195 jobs/sec](#benchmarks) in the SQL benchmark with 4-byte IDs, 1,000 jobs per block and eight blocks per transaction. PostgreSQL and one C client shared a single vCPU.
+
+tammarpg runs background jobs on PostgreSQL 15+. Schedule jobs, retry failures and limit how many jobs workers take across queues. Workers in one consumer group split the work. Separate groups can process the same event independently, with one stored copy of the payload.
+
+[Node.js (TypeScript)](#getting-started-with-nodejs) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md) · [FAQ](#faq) · [Benchmarks](#benchmarks)
 
 ## Getting started with Node.js
 
@@ -74,7 +78,6 @@ try {
 
 - **Scheduling** — Set `scheduledAt` to a JavaScript `Date` and run a separate pool with `scheduled: true`. The last argument to `publishEvent` is the lifetime in milliseconds. For scheduled events it starts at the scheduled time.
 - **Retries** — A successful handler acknowledges the event. A failure or a missing acknowledgment after 15 minutes uses the group's retry policy. The default is zero retries. Inspect exhausted deliveries with `deadLetters`. Handler errors stop the pool after in-flight work finishes and reject its promise.
-- **Duplicate processing** — Reuse the same `eventId` when retrying a publish. By default the queue retains IDs for at least 24 hours after completion. A worker can finish a job and exit before acknowledging it. If the job runs again, use `eventId` in your handler to detect work that already succeeded.
 - **Rate limits** — Choose any group key, such as `shared`. Keys are case-sensitive and must be 1–256 UTF-8 bytes, with no control characters or leading or trailing whitespace. Use `createGroup('shared', 500)` and `attachGroup(42, 'shared')` to share 500 claims per second across attached queues. `pauseGroup` stops new claims while publishing continues. `resumeGroup` restarts them.
 
 ## Operations
@@ -90,15 +93,45 @@ Without pg_cron, schedule `CALL tammarpg.cron_groups()` every second and `CALL t
 
 On Aurora Serverless, pass `auroraWriterLoad(...)` as the pool's `readLoad` callback. It reads the writer's capacity from CloudWatch. Tune `workersPerUnit` and `max` against processing latency and available connections.
 
+## FAQ
+
+### Does tammarpg require Redis or a PostgreSQL extension?
+
+No. PostgreSQL stores the jobs and application workers run them. You can use `pg_cron` for [maintenance](#operations) or schedule the same SQL calls yourself.
+
+### Can I publish in Go and consume in Python?
+
+Yes. Node.js, Bun, Go, Python and Rust share the same consumer group tables and payload format, including compressed batches. Create the group before publishing. Node.js and Bun share the TypeScript API.
+
+### Can a job run twice?
+
+Yes. If a worker finishes a job but stops before acknowledging it, a consumer group with retries enabled can run it again. Use `eventId` to detect completed work. When retrying a publish, keep the same ID and contents. By default, tammarpg retains IDs for at least 24 hours after completion.
+
 ## Benchmarks
 
-These results cover the Node.js SDK at [4732a68](https://github.com/junyeongCHOI/tammarpg/commit/4732a687f209dfe3ff504d0c24c8875beb6e244b), before the optional native module.
+### Fixed blocks in SQL
+
+PostgreSQL 17.12 and one C client using `libpq` shared **1 vCPU and 1 GiB total** in a Linux arm64 container on an Apple M5. The client used the [fixed-block SQL API](sql/batches/blocks.sql) at [7f4493f](https://github.com/junyeongCHOI/tammarpg/commit/7f4493ff7b248ffb56efc8df3614ebeaee276fa5). Each block contained 1,000 distinct binary job IDs. Each cycle committed three times, once for `enqueue_block`, once for `consume_block` and once for `ack_block`. The client verified every byte before acknowledging the blocks. Both `fsync` and `synchronous_commit` were on.
+
+| ID size | Blocks per transaction | Jobs per run × runs | Median jobs/s | Range (jobs/s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 B | 1 | 1,024,000 × 5 | **1,943,353** | 1,910,299–1,989,951 |
+| 4 B | 8 | 4,096,000 × 7 | **3,374,195** | 3,174,283–3,854,575 |
+| 16 B | 8 | 4,096,000 × 7 | **3,433,442** | 1,249,231–3,606,334 |
+
+In a longer run at eight blocks per transaction, the client verified and acknowledged 32,768,000 four-byte IDs in **12.66 seconds** (2,588,657 jobs/s). The 16-byte runs varied widely. Dividing all jobs by total elapsed time across those seven runs gives 1,977,944 jobs/s.
+
+These rates include enqueue, claim, byte comparison and acknowledgment after warm-up. They exclude application work. Fixed blocks support at most one delivery per job. Use consumer groups for automatic retries or multiple subscriptions.
+
+### Consumer groups in Node.js
+
+The following Node.js measurements use the consumer group API at [4732a68](https://github.com/junyeongCHOI/tammarpg/commit/4732a687f209dfe3ff504d0c24c8875beb6e244b). The 512-job batch test reached **232,237 completed jobs/s** with 256-byte payloads.
 
 **One publisher, one consumer and one PostgreSQL server, each limited to 1 vCPU and 1 GiB of memory.** We ran Node.js 22.23.2 and PostgreSQL 17.12 in local Linux arm64 containers on an Apple M5. Each job in the single queue carried 256 bytes of random Base64 text. Both libraries used the same PostgreSQL write-ahead log setting (`max_wal_size = 6GB`).
 
 We started publishing and consuming together and counted **completed jobs per second** until all publishes and acknowledgments finished. Both libraries used durable writes and a pool of up to 10 database connections per publisher and consumer. The runs excluded external service calls, retries, rate limits and periodic cleanup.
 
-### Single calls and batches of 64
+#### Single calls and batches of 64
 
 The consumer called tammarpg’s `consumeEvents` and `ackEvents` (or `consumeEvent` and `ackEvent` for single jobs) and pg-boss’s `fetch` and `complete` directly.
 
@@ -111,7 +144,7 @@ With 64 single calls in flight, each `Queue` instance runs up to two publish que
 | tammarpg 1.0.0 | **3,093** | **3,808** | **90,427** |
 | pg-boss 12.42.1 | 1,752 | 790 | 28,856 |
 
-### Automatic batching and memory
+#### Automatic batching and memory
 
 Auto 64 and Auto 512 use 64 and 512 concurrent `publishEvent` calls. Bulk 512 uses one `publishEvents` call. The consumer requested up to the same number of jobs per read. We started fresh processes five times per mode. Each time, we warmed up and ran five trials of 65,536 jobs. Rates are medians of the 25 trials per mode.
 

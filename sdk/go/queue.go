@@ -1,4 +1,5 @@
-// Package tammarpg implements the tammarpg PostgreSQL consumer-group protocol.
+// Package tammarpg runs background jobs in PostgreSQL with consumer groups,
+// scheduled delivery, retries and shared rate limits.
 package tammarpg
 
 import (

@@ -1,7 +1,7 @@
-# tammarpg for Bun
+# tammarpg · PostgreSQL job queue for Bun
 
-Bun uses the [TypeScript API](../../README.md#run-workers-across-queues) and
-its built-in SHA-256 implementation. Use a Bun release with Zstandard support
+Run background jobs on Bun with the same [TypeScript API](../../README.md#run-workers-across-queues)
+as Node.js. Bun uses its built-in SHA-256 implementation. Use a Bun release with Zstandard support
 in `node:zlib`. Tested on Bun 1.4.5.
 
 ```sh

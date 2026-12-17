@@ -2,7 +2,9 @@
 name = "tammarpg"
 version = "1.0.0"
 edition = "2024"
-description = "PostgreSQL job queues with consumer groups, using Tokio"
+description = "PostgreSQL job queue for Rust and Tokio with scheduling, retries, consumer groups and shared rate limits"
+keywords = ["postgresql", "job-queue", "background-jobs", "tokio", "async"]
+categories = ["asynchronous", "database"]
 repository = "https://github.com/junyeongCHOI/tammarpg"
 readme = "README.md"
 

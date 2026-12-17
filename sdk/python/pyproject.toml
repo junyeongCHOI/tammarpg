@@ -5,13 +5,15 @@ build-backend = "hatchling.build"
 [project]
 name = "tammarpg"
 version = "1.0.0"
-description = "Async PostgreSQL job queue with consumer groups, scheduling, and shared rate limits"
+description = "PostgreSQL job queue for Python and asyncio with scheduling, retries, consumer groups and shared rate limits"
+keywords = ["postgresql", "job-queue", "background-jobs", "message-queue", "asyncio", "asyncpg"]
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["asyncpg>=0.30,<1", "zstandard>=0.23,<1"]
 
 [project.urls]
 Repository = "https://github.com/junyeongCHOI/tammarpg"
+Documentation = "https://github.com/junyeongCHOI/tammarpg/tree/main/sdk/python"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tammarpg"]

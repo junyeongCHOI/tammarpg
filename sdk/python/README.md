@@ -1,6 +1,7 @@
-# tammarpg for Python
+# tammarpg · PostgreSQL job queue for Python
 
-Requires Python 3.11+ and PostgreSQL 15+. Install the async client directly from GitHub.
+Run background jobs with `asyncio` and `asyncpg` on Python 3.11+ and PostgreSQL 15+.
+The Python client shares consumer groups with the [other tammarpg SDKs](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md).
 
 ```sh
 python -m pip install "git+https://github.com/junyeongCHOI/tammarpg.git@main#subdirectory=sdk/python"
@@ -38,7 +39,7 @@ asyncio.run(main())
 ```
 
 Provision lanes and groups with the database owner. Read the [database operations
-guide](../../README.md#operations) for service roles and periodic maintenance.
+guide](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md#operations) for service roles and periodic maintenance.
 
 - `publish_events` writes 1–1,000 events atomically and returns the number inserted.
   Split large batches to keep the uncompressed payloads and bind overhead within

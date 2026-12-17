@@ -1,4 +1,3 @@
-//! Async tammarpg consumer-group client. See the crate README for setup.
 #![doc = include_str!("../README.md")]
 
 mod admin;

@@ -1,7 +1,8 @@
-# tammarpg for Rust
+# tammarpg · PostgreSQL job queue for Rust
 
-The async Rust client uses Tokio and `tokio-postgres` with the same PostgreSQL 15+
-schema as the other SDKs. Install [the schema](../../sql/install.sql) as its owner
+Run background jobs with Tokio and `tokio-postgres`. The Rust client shares
+consumer groups with the [other tammarpg SDKs](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md) on PostgreSQL 15+.
+Install [the schema](https://github.com/junyeongCHOI/tammarpg/blob/main/sql/install.sql) as its owner
 with `psql -X -v ON_ERROR_STOP=1 -f sql/install.sql`.
 
 ```toml
@@ -52,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   modes read existing individual and shared frames and preserve reserved bytes.
 - Consumer policies apply per subscription. Use `create_group` and
   `attach_group` to share a rate limit across lanes. Run the repository's
-  [maintenance jobs](../../README.md#operations) for timeouts and cleanup.
+  [maintenance jobs](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md#operations) for timeouts and cleanup.
 - `put_one`, `turn_one`, `ack_one` and `fail_one` expose the separate
   single-message queue. Keep the same codec settings when replaying a
   publication through that queue. Its database deduplication hashes stored bytes.
