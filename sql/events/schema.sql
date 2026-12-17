@@ -191,13 +191,23 @@ CREATE TABLE tammarpg.shared_pack (
 ALTER TABLE tammarpg.shared_pack ALTER COLUMN event_ids SET STORAGE EXTERNAL;
 REVOKE ALL ON tammarpg.shared_pack FROM PUBLIC;
 
+-- Advance a bounded scan independently of delivery settlement.
+CREATE TABLE tammarpg.shared_pack_sweep (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    after_pack bigint NOT NULL
+);
+REVOKE ALL ON tammarpg.shared_pack_sweep FROM PUBLIC;
+
 -- Compressed bodies live here only. Count open events, not subscriptions.
 CREATE TABLE tammarpg.shared_frame (
     frame_id bigint PRIMARY KEY,
     data bytea NOT NULL,
-    remaining smallint NOT NULL CHECK (remaining BETWEEN 1 AND 64)
+    remaining smallint NOT NULL CHECK (remaining BETWEEN 1 AND 64),
+    removed bigint NOT NULL DEFAULT 0,
+    pending boolean NOT NULL DEFAULT false
 );
 ALTER TABLE tammarpg.shared_frame ALTER COLUMN data SET STORAGE EXTERNAL;
+CREATE INDEX shared_frame_pending ON tammarpg.shared_frame(frame_id) WHERE pending;
 REVOKE ALL ON tammarpg.shared_frame FROM PUBLIC;
 
 -- The plain-row API must roll back any claim that needs a compressed frame.
@@ -230,6 +240,8 @@ CREATE TABLE tammarpg.consumer_pack (
     worker text,
     ack_due_at timestamptz,
     item_count smallint NOT NULL CHECK (item_count BETWEEN 1 AND 1000),
+    min_event_id uuid NOT NULL,
+    batchable boolean NOT NULL DEFAULT false,
     PRIMARY KEY(pack_id,group_id),
     CHECK ((state='inflight')=(ack_due_at IS NOT NULL))
 ) WITH (fillfactor=80);
@@ -237,11 +249,11 @@ CREATE INDEX consumer_pack_ready ON tammarpg.consumer_pack(scheduled,group_id,vi
     WHERE state='ready';
 CREATE UNIQUE INDEX consumer_pack_receipt ON tammarpg.consumer_pack(ticket) WHERE ticket IS NOT NULL;
 CREATE INDEX consumer_pack_timeout ON tammarpg.consumer_pack(ack_due_at) WHERE state='inflight';
-CREATE INDEX consumer_pack_group_timeout ON tammarpg.consumer_pack(group_id,ack_due_at)
+CREATE INDEX consumer_pack_group_timeout ON tammarpg.consumer_pack(group_id,ack_due_at,min_event_id)
     WHERE state='inflight';
 CREATE INDEX consumer_pack_expiry ON tammarpg.consumer_pack(expires_at)
     WHERE state='ready' AND expires_at IS NOT NULL;
-CREATE INDEX consumer_pack_group_expiry ON tammarpg.consumer_pack(group_id,expires_at)
+CREATE INDEX consumer_pack_group_expiry ON tammarpg.consumer_pack(group_id,expires_at,min_event_id)
     WHERE state='ready' AND expires_at IS NOT NULL;
 CREATE INDEX consumer_pack_closed ON tammarpg.consumer_pack(pack_id)
     WHERE state IN ('acked','discarded');
@@ -271,19 +283,39 @@ BEGIN
 END
 $$;
 
--- Lock packs in ID order before resolving the individual receipts.
-CREATE FUNCTION tammarpg._expand_tickets(p_group bigint,p_receipts uuid[]) RETURNS void
+-- An ACK replay counts valid members once without rebuilding settled rows.
+CREATE FUNCTION tammarpg._resolve_tickets(p_group bigint,p_receipts uuid[],p_ack boolean) RETURNS integer
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
-DECLARE k bigint;
+DECLARE b record; n integer:=0;
 BEGIN
-    FOR k IN SELECT b.pack_id FROM tammarpg.consumer_pack b WHERE b.group_id=p_group AND b.state IN ('inflight','acked')
-        AND b.ticket IN (SELECT left(t::text,33) COLLATE "C" FROM unnest(p_receipts) t
-                         WHERE get_byte(uuid_send(t),6)>>4=8)
-        ORDER BY b.pack_id FOR UPDATE
+    FOR b IN
+        WITH requested AS (
+            SELECT left(x.receipt::text,33) COLLATE "C" AS ticket,
+                   array_agg(DISTINCT right(x.receipt::text,3) COLLATE "C" ORDER BY right(x.receipt::text,3) COLLATE "C") AS members
+            FROM unnest(p_receipts) x(receipt)
+            WHERE get_byte(uuid_send(x.receipt),6)>>4=8 AND right(x.receipt::text,3)<>'000'
+            GROUP BY 1
+        )
+        SELECT c.pack_id,c.ack_due_at,c.state,c.item_count,r.members FROM tammarpg.consumer_pack c
+        JOIN requested r ON r.ticket=c.ticket AND r.members[1]<=lpad(to_hex(c.item_count::integer),3,'0')
+        WHERE c.group_id=p_group AND ((p_ack AND c.state='acked') OR
+            (c.state='inflight' AND c.ack_due_at>clock_timestamp()))
+        ORDER BY c.pack_id FOR UPDATE OF c
     LOOP
-        PERFORM tammarpg._expand_delivery(p_group,k);
+        IF b.state='acked' THEN
+            n:=n+(SELECT count(*) FROM unnest(b.members) m
+                  WHERE m COLLATE "C"<=lpad(to_hex(b.item_count::integer),3,'0'));
+        ELSIF b.ack_due_at>clock_timestamp() THEN
+            PERFORM tammarpg._expand_delivery(p_group,b.pack_id);
+        END IF;
     END LOOP;
+    RETURN n;
 END
+$$;
+
+CREATE FUNCTION tammarpg._expand_tickets(p_group bigint,p_receipts uuid[]) RETURNS void
+LANGUAGE sql SET search_path=pg_catalog,pg_temp AS $$
+    SELECT tammarpg._resolve_tickets(p_group,p_receipts,false)
 $$;
 
 CREATE FUNCTION tammarpg._expand_overdue(p_group bigint,p_limit integer) RETURNS integer
@@ -314,4 +346,5 @@ BEGIN
 END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._item_ticket(text,integer),tammarpg._expand_delivery(bigint,bigint),
-    tammarpg._expand_tickets(bigint,uuid[]),tammarpg._expand_overdue(bigint,integer) FROM PUBLIC;
+    tammarpg._expand_tickets(bigint,uuid[]),tammarpg._resolve_tickets(bigint,uuid[],boolean),
+    tammarpg._expand_overdue(bigint,integer) FROM PUBLIC;

@@ -14,6 +14,7 @@ ALTER TABLE tammarpg.ttl_payload ALTER COLUMN bodies SET STORAGE EXTERNAL;
 CREATE TABLE tammarpg.ttl_hour (
     starts_at timestamptz PRIMARY KEY,
     part regclass NOT NULL UNIQUE,
+    retire_retry_at timestamptz NOT NULL DEFAULT '-infinity',
     CHECK (starts_at = date_trunc('hour', starts_at, 'UTC'))
 );
 

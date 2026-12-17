@@ -60,6 +60,10 @@ export interface QueueOptions extends Omit<pg.PoolConfig, 'onConnect' | 'Client'
   /** Automatic microbatching (64 items or 2 ms). Compatible full event frames can share
    * one SQL request in the same turn unless maxItems is explicitly configured. */
   autoBatch?: boolean | AutoBatchOptions;
+  /** Total queued and in-flight producer items. Defaults to autoBatch.maxPending or 8192. */
+  maxPending?: number;
+  /** Total queued and in-flight producer bytes. Defaults to autoBatch.maxPendingBytes or 64 MiB. */
+  maxPendingBytes?: number;
   /** Default 'pack' for matching events. True compresses each body independently.
    * 'decode' only reads compressed data. False disables the codec in both directions. */
   compression?: boolean | (CompressionOptions & { mode?: 'individual' | 'pack' }) | 'decode' | 'pack';

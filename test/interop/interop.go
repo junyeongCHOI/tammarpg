@@ -14,6 +14,7 @@ import (
 )
 
 const count, batch, eventType = 128, 64, "interop.binary"
+const retainedIndex = 47
 
 func eventID(lane int64, index int) queue.UUID {
 	id := queue.UUID{0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0x4c, 0xde, 0x81, 0x23}
@@ -35,7 +36,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("expected bulk|auto|read and lane")
+		return fmt.Errorf("expected bulk|auto|read|compact-and-recover and lane")
 	}
 	lane, err := strconv.ParseInt(args[1], 10, 64)
 	if err != nil {
@@ -55,6 +56,9 @@ func run(args []string) error {
 	defer q.Close()
 	if mode == "read" && len(args) == 3 {
 		return consume(ctx, q, lane, args[2])
+	}
+	if mode == "compact-and-recover" && len(args) == 3 {
+		return compactAndRecover(ctx, q, lane, args[2])
 	}
 	events := make([]queue.Event, count)
 	for i := range events {
@@ -78,6 +82,25 @@ func run(args []string) error {
 		}
 	default:
 		return fmt.Errorf("unexpected mode %q", mode)
+	}
+	return nil
+}
+
+func compactAndRecover(ctx context.Context, q *queue.Queue, lane int64, group string) error {
+	if got, err := q.MaintainConsumerEvents(ctx, 5000); err != nil || got != 1 {
+		return fmt.Errorf("maintained %d frames, want 1: %v", got, err)
+	}
+	id := eventID(lane, retainedIndex)
+	if got, err := q.RedriveEvents(ctx, lane, group, []queue.UUID{id}); err != nil || got != 1 {
+		return fmt.Errorf("redrove %d events, want 1: %v", got, err)
+	}
+	item, err := q.ConsumeEvent(ctx, lane, group, queue.ClaimOptions{})
+	if err != nil || item == nil || item.ID != id || item.Type != eventType ||
+		item.Attempt != 1 || !bytes.Equal(item.Payload, payload(retainedIndex)) {
+		return fmt.Errorf("unexpected delivery of compacted event %s: %v", id, err)
+	}
+	if got, err := q.AckEvents(ctx, lane, group, []queue.UUID{item.Receipt}); err != nil || got != 1 {
+		return fmt.Errorf("acked %d compacted events, want 1: %v", got, err)
 	}
 	return nil
 }

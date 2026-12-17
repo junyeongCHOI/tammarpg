@@ -142,7 +142,7 @@ CROSS JOIN LATERAL (
     FROM tammarpg.lane l WHERE l.quota_keys @> ARRAY[q.quota_key]
 ) a WHERE q.group_state IS NOT NULL;
 
--- Advance in batches of 256. Skipping a locked member could miss a pause.
+-- Advance in batches of 256. Defer a locked slice without advancing its cursor.
 CREATE FUNCTION tammarpg._discover_group_sleep(t timestamptz) RETURNS boolean
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_custom_plan
 SET enable_bitmapscan=on SET enable_seqscan=on AS $$
@@ -152,25 +152,31 @@ BEGIN
        OR NOT pg_try_advisory_xact_lock(1634828657,7) THEN RETURN false; END IF;
     LOOP
         SELECT * INTO timer FROM tammarpg.group_timer WHERE scan_due<=t
-            ORDER BY scan_due,group_key LIMIT 1 FOR UPDATE;
+            ORDER BY scan_due,group_key LIMIT 1 FOR UPDATE SKIP LOCKED;
         IF NOT FOUND THEN RETURN false; END IF;
-        WITH candidates AS MATERIALIZED (
-            SELECT l.lane_id FROM tammarpg.lane l
-            WHERE (timer.scan_last IS NULL OR l.lane_id>timer.scan_last)
-              AND l.quota_keys @> ARRAY[timer.group_key]
-              AND (NOT timer.wake_scan OR l.hibernate)
-              -- A different deadline can mature during a multi-slice wake.
-              -- Recheck that route before advancing a freeze cursor past it.
-              AND (l.hibernate_run IS NULL OR (NOT timer.wake_scan AND l.waking))
-            ORDER BY l.lane_id LIMIT 256 FOR UPDATE
-        ), staged AS (
-            -- Re-freeze a previously cold lane after an interrupted wake.
-            -- It may now have hot rows published between resume and pause.
-            UPDATE tammarpg.lane l SET hibernate_due=timer.scan_due,
-                hibernate_run=CASE WHEN NOT timer.wake_scan THEN timer.scan_due END
-            FROM candidates c WHERE l.lane_id=c.lane_id RETURNING l.lane_id
-        )
-        SELECT max(lane_id),count(*) INTO high,n FROM staged;
+        BEGIN
+            WITH candidates AS MATERIALIZED (
+                SELECT l.lane_id FROM tammarpg.lane l
+                WHERE (timer.scan_last IS NULL OR l.lane_id>timer.scan_last)
+                  AND l.quota_keys @> ARRAY[timer.group_key]
+                  AND (NOT timer.wake_scan OR l.hibernate)
+                  -- A different deadline can mature during a multi-slice wake.
+                  -- Recheck that route before advancing a freeze cursor past it.
+                  AND (l.hibernate_run IS NULL OR (NOT timer.wake_scan AND l.waking))
+                ORDER BY l.lane_id LIMIT 256 FOR UPDATE NOWAIT
+            ), staged AS (
+                -- Re-freeze a previously cold lane after an interrupted wake.
+                -- It may now have hot rows published between resume and pause.
+                UPDATE tammarpg.lane l SET hibernate_due=timer.scan_due,
+                    hibernate_run=CASE WHEN NOT timer.wake_scan THEN timer.scan_due END
+                FROM candidates c WHERE l.lane_id=c.lane_id RETURNING l.lane_id
+            )
+            SELECT max(lane_id),count(*) INTO high,n FROM staged;
+        EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+            UPDATE tammarpg.group_timer SET scan_due=clock_timestamp()+interval '250 milliseconds'
+            WHERE group_key=timer.group_key;
+            CONTINUE;
+        END;
         UPDATE tammarpg.group_timer SET scan_due=CASE WHEN n=256 THEN timer.scan_due
                 WHEN timer.wake_scan THEN timer.paused_at+make_interval(secs=>timer.after_seconds) END,
             wake_scan=(n=256 AND timer.wake_scan),
@@ -209,15 +215,32 @@ BEGIN
         PERFORM tammarpg._discover_group_sleep(t);
         t:=clock_timestamp();
     END IF;
-    SELECT l.* INTO rec FROM tammarpg.lane l WHERE l.hibernate_run<=t
-        ORDER BY l.hibernate_run,l.lane_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED;
-    IF NOT FOUND THEN RETURN; END IF;
+    FOR attempt IN 1..16 LOOP
+        SELECT l.* INTO rec FROM tammarpg.lane l WHERE l.hibernate_run<=t
+            ORDER BY l.hibernate_run,l.lane_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED;
+        IF NOT FOUND THEN
+            IF attempt=1 AND tammarpg._discover_group_sleep(t) THEN
+                t:=clock_timestamp();
+                CONTINUE;
+            END IF;
+            RETURN;
+        END IF;
+        freezing:=coalesce(rec.hibernate_due<=t,false);
+        IF freezing AND NOT rec.hibernate THEN
+            BEGIN
+                PERFORM FROM tammarpg.lane l WHERE l.lane_id=rec.lane_id FOR UPDATE NOWAIT;
+            EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+                UPDATE tammarpg.lane l SET hibernate_run=clock_timestamp()+interval '250 milliseconds'
+                WHERE l.lane_id=rec.lane_id;
+                rec.lane_id:=NULL;
+                CONTINUE;
+            END;
+            UPDATE tammarpg.lane l SET hibernate=true,waking=false WHERE l.lane_id=rec.lane_id;
+        END IF;
+        EXIT;
+    END LOOP;
+    IF rec.lane_id IS NULL THEN RETURN; END IF;
     lane_id:=rec.lane_id;
-    freezing:=coalesce(rec.hibernate_due<=t,false);
-    IF freezing AND NOT rec.hibernate THEN
-        PERFORM FROM tammarpg.lane l WHERE l.lane_id=rec.lane_id FOR UPDATE;
-        UPDATE tammarpg.lane l SET hibernate=true,waking=false WHERE l.lane_id=rec.lane_id;
-    END IF;
     changed:=0;
     IF freezing THEN
         IF changed<p_limit THEN
@@ -411,8 +434,12 @@ BEGIN
         -- when every lane is empty or all candidate jobs are locked.
         budget:=p_limit;
         FOR route IN 1..32 LOOP
-            SELECT g.changed INTO moved FROM tammarpg.maintain_groups(budget) g;
-            idle:=NOT FOUND;
+            BEGIN
+                SELECT g.changed INTO moved FROM tammarpg.maintain_groups(budget) g;
+                idle:=NOT FOUND;
+            EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+                idle:=true;
+            END;
             EXIT WHEN idle;
             budget:=budget-moved;
             EXIT WHEN budget=0;

@@ -30,6 +30,7 @@ REVOKE ALL ON SCHEMA tammarpg FROM PUBLIC;
 \ir events/publish.sql
 \ir events/consume.sql
 \ir events/recovery.sql
+\ir events/compaction.sql
 \ir maintenance.sql
 
 REVOKE ALL ON ALL TABLES IN SCHEMA tammarpg FROM PUBLIC;

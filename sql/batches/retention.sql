@@ -16,66 +16,70 @@ BEGIN
         RAISE EXCEPTION 'run maintenance in READ COMMITTED';
     END IF;
     IF NOT pg_try_advisory_xact_lock(170525,101) THEN RETURN; END IF;
-    SELECT t.* INTO h FROM tammarpg.ttl_hour AS t
-    WHERE t.starts_at + make_interval(hours => 1+p_keep_hours) <= clock_timestamp()
-    ORDER BY t.starts_at LIMIT 1 FOR UPDATE;
-    IF NOT FOUND THEN RETURN; END IF;
-    starts_at := h.starts_at;
-    hi := starts_at + interval '1 hour';
-    dropped := false;
-    bytes_released := 0;
-    -- In-flight and failed messages retain their original receipts. Under
-    -- concurrent ACK the locked row either disappears from this predicate
-    -- or ACK runs after the archive operation and clears the inline body.
-    WITH todo AS MATERIALIZED (
-        SELECT j.event_id,j.expires_at FROM tammarpg.once_job j WHERE j.hourly
-        AND j.receipt IS NOT NULL AND j.acked_at IS NULL
-        AND j.expires_at>=h.starts_at AND j.expires_at<hi
-        LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
-    )
-    UPDATE tammarpg.once_job j SET hourly=false,payload=d.payload
-    FROM todo t JOIN tammarpg.ttl_payload d ON d.expires_at>=h.starts_at AND d.expires_at<hi AND d.expires_at=t.expires_at AND d.id=t.event_id AND NOT d.is_block
-    WHERE j.event_id=t.event_id;
-    GET DIAGNOSTICS preserved = ROW_COUNT;
-    IF preserved < p_limit THEN
-        WITH todo AS MATERIALIZED (
-            SELECT b.block_id,b.expires_at,b.next_offset FROM tammarpg.once_block b WHERE b.hourly
-            AND b.ack_count<b.next_offset AND b.expires_at>=h.starts_at AND b.expires_at<hi
-            LIMIT (p_limit-preserved) FOR NO KEY UPDATE SKIP LOCKED
-        ), kept AS (
-            INSERT INTO tammarpg.block_body(block_id,bodies)
-            SELECT t.block_id,d.bodies[1:t.next_offset]
-            FROM todo t JOIN tammarpg.ttl_payload d ON d.expires_at>=h.starts_at AND d.expires_at<hi AND d.expires_at=t.expires_at AND d.id=t.block_id AND d.is_block
-            RETURNING block_id
-        )
-        UPDATE tammarpg.once_block b SET hourly=false,trimmed=true FROM kept k WHERE b.block_id=k.block_id;
-        GET DIAGNOSTICS n = ROW_COUNT;
-        preserved := preserved + n;
-    END IF;
-    -- Commit the copies before attempting DDL. Queue for at most 15ms on
-    -- the parent, so continuous short queries cannot starve maintenance.
-    IF preserved > 0 THEN RETURN NEXT; RETURN; END IF;
-    tab := 'payload_h' || (extract(epoch FROM h.starts_at)::bigint / 3600)::text;
-    IF to_regclass(format('tammarpg.%I',tab)) IS DISTINCT FROM h.part OR NOT EXISTS (
-        SELECT FROM pg_inherits WHERE inhparent='tammarpg.ttl_payload'::regclass AND inhrelid=h.part
-    ) THEN RAISE EXCEPTION 'unrecognized TTL partition'; END IF;
-    BEGIN
-        LOCK TABLE ONLY tammarpg.ttl_payload IN ACCESS EXCLUSIVE MODE;
-        EXECUTE format('LOCK TABLE tammarpg.%I IN ACCESS EXCLUSIVE MODE NOWAIT',tab);
-        IF EXISTS (SELECT FROM tammarpg.once_job j WHERE j.hourly AND j.receipt IS NOT NULL AND j.acked_at IS NULL
-                   AND j.expires_at>=h.starts_at AND j.expires_at<hi)
-           OR EXISTS (SELECT FROM tammarpg.once_block b WHERE b.hourly AND b.ack_count<b.next_offset
-                      AND b.expires_at>=h.starts_at AND b.expires_at<hi) THEN
-            RAISE lock_not_available;
-        END IF;
-        bytes_released := pg_total_relation_size(h.part);
-        EXECUTE format('DROP TABLE tammarpg.%I',tab);
-        DELETE FROM tammarpg.ttl_hour t WHERE t.starts_at=h.starts_at;
-        dropped := true;
-    EXCEPTION WHEN lock_not_available THEN
+    FOR attempt IN 1..8 LOOP
+        SELECT t.* INTO h FROM tammarpg.ttl_hour AS t
+        WHERE t.starts_at<date_trunc('hour',statement_timestamp())-make_interval(hours=>p_keep_hours)
+          AND t.retire_retry_at<=clock_timestamp()
+        ORDER BY t.starts_at LIMIT 1 FOR UPDATE SKIP LOCKED;
+        IF NOT FOUND THEN RETURN; END IF;
+        starts_at := h.starts_at;
+        hi := starts_at + interval '1 hour';
+        dropped := false;
         bytes_released := 0;
-    END;
-    RETURN NEXT;
+        BEGIN
+            -- In-flight and failed messages retain their original receipts. Under
+            -- concurrent ACK the locked row either disappears from this predicate
+            -- or ACK runs after the archive operation and clears the inline body.
+            WITH todo AS MATERIALIZED (
+                SELECT j.event_id,j.expires_at FROM tammarpg.once_job j WHERE j.hourly
+                AND j.receipt IS NOT NULL AND j.acked_at IS NULL
+                AND j.expires_at>=h.starts_at AND j.expires_at<hi
+                LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
+            )
+            UPDATE tammarpg.once_job j SET hourly=false,payload=d.payload
+            FROM todo t JOIN tammarpg.ttl_payload d ON d.expires_at>=h.starts_at AND d.expires_at<hi AND d.expires_at=t.expires_at AND d.id=t.event_id AND NOT d.is_block
+            WHERE j.event_id=t.event_id;
+            GET DIAGNOSTICS preserved = ROW_COUNT;
+            IF preserved < p_limit THEN
+                WITH todo AS MATERIALIZED (
+                    SELECT b.block_id,b.expires_at,b.next_offset FROM tammarpg.once_block b WHERE b.hourly
+                    AND b.ack_count<b.next_offset AND b.expires_at>=h.starts_at AND b.expires_at<hi
+                    LIMIT (p_limit-preserved) FOR NO KEY UPDATE SKIP LOCKED
+                ), kept AS (
+                    INSERT INTO tammarpg.block_body(block_id,bodies)
+                    SELECT t.block_id,tammarpg._block_keep_unacked(t.block_id,d.bodies[1:t.next_offset])
+                    FROM todo t JOIN tammarpg.ttl_payload d ON d.expires_at>=h.starts_at AND d.expires_at<hi AND d.expires_at=t.expires_at AND d.id=t.block_id AND d.is_block
+                    RETURNING block_id
+                )
+                UPDATE tammarpg.once_block b SET hourly=false,trimmed=true,body_ack_count=b.ack_count FROM kept k WHERE b.block_id=k.block_id;
+                GET DIAGNOSTICS n = ROW_COUNT;
+                preserved := preserved + n;
+            END IF;
+            -- Commit the copies before attempting DDL. Queue for at most 15ms on
+            -- the parent, so continuous short queries cannot starve maintenance.
+            IF preserved > 0 THEN RETURN NEXT; RETURN; END IF;
+            tab := 'payload_h' || (extract(epoch FROM h.starts_at)::bigint / 3600)::text;
+            IF to_regclass(format('tammarpg.%I',tab)) IS DISTINCT FROM h.part OR NOT EXISTS (
+                SELECT FROM pg_inherits WHERE inhparent='tammarpg.ttl_payload'::regclass AND inhrelid=h.part
+            ) THEN RAISE EXCEPTION 'unrecognized TTL partition'; END IF;
+            LOCK TABLE ONLY tammarpg.ttl_payload IN ACCESS EXCLUSIVE MODE;
+            EXECUTE format('LOCK TABLE tammarpg.%I IN ACCESS EXCLUSIVE MODE NOWAIT',tab);
+            IF EXISTS (SELECT FROM tammarpg.once_job j WHERE j.hourly AND j.receipt IS NOT NULL AND j.acked_at IS NULL
+                       AND j.expires_at>=h.starts_at AND j.expires_at<hi)
+               OR EXISTS (SELECT FROM tammarpg.once_block b WHERE b.hourly AND b.ack_count<b.next_offset
+                          AND b.expires_at>=h.starts_at AND b.expires_at<hi) THEN
+                RAISE lock_not_available;
+            END IF;
+            bytes_released := pg_total_relation_size(h.part);
+            EXECUTE format('DROP TABLE tammarpg.%I',tab);
+            DELETE FROM tammarpg.ttl_hour t WHERE t.starts_at=h.starts_at;
+            dropped := true;
+            RETURN NEXT; RETURN;
+        EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+            UPDATE tammarpg.ttl_hour t SET retire_retry_at=clock_timestamp()+interval '5 seconds'
+            WHERE t.starts_at=h.starts_at;
+        END;
+    END LOOP;
 END
 $$;
 -- Out-of-coverage TTLs have inline bodies. Touch
@@ -86,15 +90,18 @@ DECLARE
     cutoff timestamptz;
     singles integer;
     blocks integer;
+    extra integer:=0;
+    single_budget integer;
 BEGIN
     IF p_keep_hours IS NULL OR p_keep_hours NOT BETWEEN 0 AND 87600 OR p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 10000 THEN
         RAISE EXCEPTION 'expected 0..87600 retention hours, 1..10000 rows' USING ERRCODE='22023';
     END IF;
     cutoff := date_trunc('hour',clock_timestamp(),'UTC') - make_interval(hours=>p_keep_hours);
+    single_budget:=greatest(1,p_limit/2);
     WITH old AS MATERIALIZED (
         SELECT event_id FROM tammarpg.once_job WHERE NOT hourly AND NOT trimmed
         AND receipt IS NULL AND expires_at<cutoff ORDER BY expires_at
-        LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
+        LIMIT single_budget FOR NO KEY UPDATE SKIP LOCKED
     )
     UPDATE tammarpg.once_job a SET trimmed=true,payload=NULL FROM old WHERE a.event_id=old.event_id;
     GET DIAGNOSTICS singles = ROW_COUNT;
@@ -106,15 +113,121 @@ BEGIN
         DELETE FROM tammarpg.block_body d USING old WHERE d.block_id=old.block_id
         AND old.next_offset=old.ack_count
     ), kept AS (
-        UPDATE tammarpg.block_body d SET bodies=d.bodies[1:old.next_offset]
+        UPDATE tammarpg.block_body d SET bodies=tammarpg._block_keep_unacked(d.block_id,d.bodies[1:old.next_offset])
         FROM old WHERE d.block_id=old.block_id AND old.next_offset>old.ack_count
     )
-    UPDATE tammarpg.once_block b SET trimmed=true FROM old WHERE b.block_id=old.block_id;
+    UPDATE tammarpg.once_block b SET trimmed=true,body_ack_count=old.ack_count FROM old WHERE b.block_id=old.block_id;
     GET DIAGNOSTICS blocks = ROW_COUNT;
-    RETURN singles+blocks;
+    IF singles+blocks<p_limit AND singles=single_budget THEN
+        WITH old AS MATERIALIZED (
+            SELECT event_id FROM tammarpg.once_job WHERE NOT hourly AND NOT trimmed
+            AND receipt IS NULL AND expires_at<cutoff ORDER BY expires_at
+            LIMIT (p_limit-singles-blocks) FOR NO KEY UPDATE SKIP LOCKED
+        )
+        UPDATE tammarpg.once_job a SET trimmed=true,payload=NULL FROM old WHERE a.event_id=old.event_id;
+        GET DIAGNOSTICS extra = ROW_COUNT;
+    END IF;
+    RETURN singles+blocks+extra;
 END
 $$;
 REVOKE ALL ON FUNCTION tammarpg.retire_ttl_hour(integer,integer),tammarpg.prune_inline_ttl(integer,integer) FROM PUBLIC;
+
+-- An ACK may arrive much earlier than the TTL bucket can be dropped.
+CREATE INDEX once_hourly_ack ON tammarpg.once_job(acked_at) WHERE hourly AND acked_at IS NOT NULL;
+CREATE FUNCTION tammarpg.prune_once_hourly(p_keep_hours integer,p_limit integer DEFAULT 1000)
+RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+DECLARE cutoff timestamptz; n integer;
+BEGIN
+    IF p_keep_hours IS NULL OR p_keep_hours NOT BETWEEN 0 AND 87600
+       OR p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 10000 THEN
+        RAISE invalid_parameter_value;
+    END IF;
+    cutoff:=date_trunc('hour',statement_timestamp(),'UTC')-make_interval(hours=>p_keep_hours);
+    WITH todo AS MATERIALIZED (
+        SELECT j.event_id,j.expires_at FROM tammarpg.once_job j
+        WHERE j.hourly AND j.acked_at<cutoff
+        ORDER BY j.acked_at LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
+    ), removed AS (
+        DELETE FROM tammarpg.ttl_payload d USING todo t
+        WHERE (d.id,d.expires_at)=(t.event_id,t.expires_at) AND NOT d.is_block
+    )
+    UPDATE tammarpg.once_job j SET hourly=false FROM todo t WHERE j.event_id=t.event_id;
+    GET DIAGNOSTICS n=ROW_COUNT;
+    RETURN n;
+END
+$$;
+REVOKE ALL ON FUNCTION tammarpg.prune_once_hourly(integer,integer) FROM PUBLIC;
+
+-- Batch arrays are rewritten off the dispatch/ACK path. Lock the block's
+-- cursor before reading its issued ranges so a later ACK remains discoverable.
+CREATE FUNCTION tammarpg.prune_block_bodies(p_limit integer DEFAULT 256)
+RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+DECLARE b tammarpg.once_block%ROWTYPE; n integer:=0;
+BEGIN
+    IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 10000 THEN
+        RAISE invalid_parameter_value;
+    END IF;
+    FOR b IN SELECT s.* FROM tammarpg.once_block s WHERE s.body_ack_count<s.ack_count
+          AND (s.ack_count<s.item_count OR s.hourly OR (s.scheduled_at IS NOT NULL AND NOT s.trimmed))
+        ORDER BY s.block_id LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
+    LOOP
+        IF b.hourly THEN
+            IF b.ack_count=b.item_count THEN
+                DELETE FROM tammarpg.ttl_payload WHERE expires_at=b.expires_at AND id=b.block_id AND is_block;
+            ELSE
+                UPDATE tammarpg.ttl_payload d SET bodies=tammarpg._block_keep_unacked(b.block_id,d.bodies)
+                WHERE d.expires_at=b.expires_at AND d.id=b.block_id AND d.is_block;
+            END IF;
+        ELSIF b.scheduled_at IS NOT NULL AND NOT b.trimmed THEN
+            IF b.ack_count=b.item_count THEN
+                DELETE FROM tammarpg.schedule_payload WHERE scheduled_at=b.scheduled_at AND block_id=b.block_id;
+            ELSE
+                UPDATE tammarpg.schedule_payload d SET bodies=tammarpg._block_keep_unacked(b.block_id,d.bodies)
+                WHERE d.scheduled_at=b.scheduled_at AND d.block_id=b.block_id;
+            END IF;
+        ELSE
+            UPDATE tammarpg.block_body d SET bodies=tammarpg._block_keep_unacked(b.block_id,d.bodies)
+            WHERE d.block_id=b.block_id;
+        END IF;
+        UPDATE tammarpg.once_block s SET body_ack_count=b.ack_count WHERE s.block_id=b.block_id;
+        n:=n+1;
+    END LOOP;
+    RETURN n;
+END
+$$;
+
+-- An hour can contain both permanent pending work and expired siblings.
+-- Retire those siblings individually while keeping unresolved issue offsets.
+CREATE FUNCTION tammarpg.prune_scheduled_ttl(p_keep_hours integer,p_limit integer DEFAULT 256)
+RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' AS $$
+DECLARE cutoff timestamptz; n integer;
+BEGIN
+    IF p_keep_hours IS NULL OR p_keep_hours NOT BETWEEN 0 AND 87600
+       OR p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 10000 THEN
+        RAISE invalid_parameter_value;
+    END IF;
+    cutoff:=date_trunc('hour',statement_timestamp())-make_interval(hours=>p_keep_hours);
+    WITH todo AS MATERIALIZED (
+        SELECT b.block_id,b.scheduled_at,b.next_offset,b.ack_count
+        FROM tammarpg.once_block b WHERE b.scheduled_at IS NOT NULL AND NOT b.trimmed
+          AND b.next_offset<b.item_count AND b.expires_at<cutoff
+        ORDER BY b.expires_at LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
+    ), removed AS (
+        DELETE FROM tammarpg.schedule_payload d USING todo t
+        WHERE (d.scheduled_at,d.block_id)=(t.scheduled_at,t.block_id)
+        RETURNING t.block_id,t.next_offset,t.ack_count,d.bodies
+    ), archived AS (
+        INSERT INTO tammarpg.block_body(block_id,bodies)
+        SELECT r.block_id,tammarpg._block_keep_unacked(r.block_id,r.bodies[1:r.next_offset])
+        FROM removed r WHERE r.ack_count<r.next_offset
+    )
+    UPDATE tammarpg.once_block b SET trimmed=true,body_ack_count=t.ack_count
+    FROM todo t WHERE b.block_id=t.block_id;
+    GET DIAGNOSTICS n=ROW_COUNT;
+    RETURN n;
+END
+$$;
+REVOKE ALL ON FUNCTION tammarpg.prune_block_bodies(integer),tammarpg.prune_scheduled_ttl(integer,integer) FROM PUBLIC;
 
 -- Payload cleanup never makes work eligible. Run in short, autocommitted
 -- READ COMMITTED calls on the writer. Lifetime of ownership is independent.
@@ -160,70 +273,69 @@ BEGIN
     END IF;
     IF NOT pg_try_advisory_xact_lock(170525,102) THEN RETURN; END IF;
     cutoff := date_trunc('hour',clock_timestamp())-make_interval(hours=>p_keep_hours);
-    SELECT t.* INTO h FROM tammarpg.schedule_hour t WHERE t.starts_at<cutoff
-    AND NOT EXISTS (
-        SELECT FROM tammarpg.once_block b WHERE b.scheduled_at IS NOT NULL
-        AND date_bin(interval '1 hour',b.scheduled_at,timestamptz 'epoch')=t.starts_at
-        AND NOT b.trimmed AND b.next_offset<b.item_count
-        AND coalesce(b.expires_at,'infinity'::timestamptz)>=cutoff
-    ) ORDER BY t.starts_at LIMIT 1 FOR UPDATE OF t SKIP LOCKED;
-    IF NOT FOUND THEN RETURN; END IF;
-    starts_at := h.starts_at;
-    hi := starts_at+interval '1 hour';
-    dropped := false;
-    bytes_released := 0;
-
-    -- A concurrent registration can target this same past hour. Check the
-    -- suffix on the locked row as well as in the final exclusive section.
-    BEGIN
-        WITH todo AS MATERIALIZED (
-            SELECT b.block_id,b.scheduled_at,b.next_offset FROM tammarpg.once_block b
-            WHERE b.scheduled_at>=h.starts_at AND b.scheduled_at<hi
-              AND NOT b.trimmed AND b.ack_count<b.item_count AND b.ack_count<b.next_offset
-              AND (b.next_offset=b.item_count OR b.expires_at<cutoff)
-            LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
-        ), kept AS (
-            INSERT INTO tammarpg.block_body(block_id,bodies)
-            SELECT t.block_id,d.bodies[1:t.next_offset]
-            FROM todo t JOIN tammarpg.schedule_payload d
-            ON d.scheduled_at>=h.starts_at AND d.scheduled_at<hi
-            AND d.scheduled_at=t.scheduled_at AND d.block_id=t.block_id
-            RETURNING block_id
-        )
-        UPDATE tammarpg.once_block b SET trimmed=true FROM kept k WHERE b.block_id=k.block_id;
-        GET DIAGNOSTICS preserved=ROW_COUNT;
-    EXCEPTION WHEN lock_not_available THEN
-        preserved := 0;
-        RETURN NEXT; RETURN;
-    END;
-    IF preserved>0 THEN RETURN NEXT; RETURN; END IF;
-
-    tab := 'scheduled_h' || (extract(epoch FROM h.starts_at)::bigint / 3600)::text;
-    IF to_regclass(format('tammarpg.%I',tab)) IS DISTINCT FROM h.part OR NOT EXISTS (
-        SELECT FROM pg_inherits WHERE inhparent='tammarpg.schedule_payload'::regclass AND inhrelid=h.part
-    ) THEN RAISE EXCEPTION 'unrecognized schedule partition'; END IF;
-    BEGIN
-        LOCK TABLE ONLY tammarpg.schedule_payload IN ACCESS EXCLUSIVE MODE;
-        EXECUTE format('LOCK TABLE tammarpg.%I IN ACCESS EXCLUSIVE MODE NOWAIT',tab);
-        IF EXISTS (
-            SELECT FROM tammarpg.once_block b WHERE b.scheduled_at>=h.starts_at AND b.scheduled_at<hi
-            AND NOT b.trimmed AND b.ack_count<b.next_offset
-        ) OR EXISTS (
+    FOR attempt IN 1..8 LOOP
+        SELECT t.* INTO h FROM tammarpg.schedule_hour t WHERE t.starts_at<cutoff
+        AND t.retire_retry_at<=clock_timestamp()
+        AND NOT EXISTS (
             SELECT FROM tammarpg.once_block b WHERE b.scheduled_at IS NOT NULL
-            AND date_bin(interval '1 hour',b.scheduled_at,timestamptz 'epoch')=h.starts_at
+            AND date_bin(interval '1 hour',b.scheduled_at,timestamptz 'epoch')=t.starts_at
             AND NOT b.trimmed AND b.next_offset<b.item_count
             AND coalesce(b.expires_at,'infinity'::timestamptz)>=cutoff
-        ) THEN
-            RAISE lock_not_available;
-        END IF;
-        bytes_released := pg_total_relation_size(h.part);
-        EXECUTE format('DROP TABLE tammarpg.%I',tab);
-        DELETE FROM tammarpg.schedule_hour t WHERE t.starts_at=h.starts_at;
-        dropped := true;
-    EXCEPTION WHEN lock_not_available THEN
+        ) ORDER BY t.starts_at LIMIT 1 FOR UPDATE OF t SKIP LOCKED;
+        IF NOT FOUND THEN RETURN; END IF;
+        starts_at := h.starts_at;
+        hi := starts_at+interval '1 hour';
+        dropped := false;
         bytes_released := 0;
-    END;
-    RETURN NEXT;
+
+        -- A concurrent registration can target this same past hour. Check the
+        -- suffix on the locked row as well as in the final exclusive section.
+        BEGIN
+            WITH todo AS MATERIALIZED (
+                SELECT b.block_id,b.scheduled_at,b.next_offset FROM tammarpg.once_block b
+                WHERE b.scheduled_at>=h.starts_at AND b.scheduled_at<hi
+                  AND NOT b.trimmed AND b.ack_count<b.item_count AND b.ack_count<b.next_offset
+                  AND (b.next_offset=b.item_count OR b.expires_at<cutoff)
+                LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
+            ), kept AS (
+                INSERT INTO tammarpg.block_body(block_id,bodies)
+                SELECT t.block_id,tammarpg._block_keep_unacked(t.block_id,d.bodies[1:t.next_offset])
+                FROM todo t JOIN tammarpg.schedule_payload d
+                ON d.scheduled_at>=h.starts_at AND d.scheduled_at<hi
+                AND d.scheduled_at=t.scheduled_at AND d.block_id=t.block_id
+                RETURNING block_id
+            )
+            UPDATE tammarpg.once_block b SET trimmed=true,body_ack_count=b.ack_count FROM kept k WHERE b.block_id=k.block_id;
+            GET DIAGNOSTICS preserved=ROW_COUNT;
+            IF preserved>0 THEN RETURN NEXT; RETURN; END IF;
+
+            tab := 'scheduled_h' || (extract(epoch FROM h.starts_at)::bigint / 3600)::text;
+            IF to_regclass(format('tammarpg.%I',tab)) IS DISTINCT FROM h.part OR NOT EXISTS (
+                SELECT FROM pg_inherits WHERE inhparent='tammarpg.schedule_payload'::regclass AND inhrelid=h.part
+            ) THEN RAISE EXCEPTION 'unrecognized schedule partition'; END IF;
+            LOCK TABLE ONLY tammarpg.schedule_payload IN ACCESS EXCLUSIVE MODE;
+            EXECUTE format('LOCK TABLE tammarpg.%I IN ACCESS EXCLUSIVE MODE NOWAIT',tab);
+            IF EXISTS (
+                SELECT FROM tammarpg.once_block b WHERE b.scheduled_at>=h.starts_at AND b.scheduled_at<hi
+                AND NOT b.trimmed AND b.ack_count<b.next_offset
+            ) OR EXISTS (
+                SELECT FROM tammarpg.once_block b WHERE b.scheduled_at IS NOT NULL
+                AND date_bin(interval '1 hour',b.scheduled_at,timestamptz 'epoch')=h.starts_at
+                AND NOT b.trimmed AND b.next_offset<b.item_count
+                AND coalesce(b.expires_at,'infinity'::timestamptz)>=cutoff
+            ) THEN
+                RAISE lock_not_available;
+            END IF;
+            bytes_released := pg_total_relation_size(h.part);
+            EXECUTE format('DROP TABLE tammarpg.%I',tab);
+            DELETE FROM tammarpg.schedule_hour t WHERE t.starts_at=h.starts_at;
+            dropped := true;
+            RETURN NEXT; RETURN;
+        EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+            UPDATE tammarpg.schedule_hour t SET retire_retry_at=clock_timestamp()+interval '5 seconds'
+            WHERE t.starts_at=h.starts_at;
+        END;
+    END LOOP;
 END
 $$;
 REVOKE ALL ON FUNCTION tammarpg.expire_schedule_index(integer),tammarpg.retire_schedule_hour(integer,integer) FROM PUBLIC;
@@ -383,7 +495,12 @@ CREATE PROCEDURE tammarpg.clean_batch_history(
 DECLARE stop_at timestamptz:=clock_timestamp()+interval '10 seconds'; n integer;
 BEGIN
     LOOP
-        n:=tammarpg.prune_batch_history(p_history_hours,p_keep_hours,5000);
+        BEGIN
+            n:=tammarpg.prune_batch_history(p_history_hours,p_keep_hours,5000);
+        EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+            n:=0;
+            RAISE WARNING 'Batch history deferred by a concurrent transaction';
+        END;
         COMMIT;
         EXIT WHEN n<5000 OR clock_timestamp()>=stop_at;
         PERFORM pg_catalog.pg_sleep(0.002);

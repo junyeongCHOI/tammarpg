@@ -67,10 +67,12 @@ DECLARE cfg record; spec record; old record; tag text; new_id bigint; cleanup te
 BEGIN
     SELECT * INTO STRICT cfg FROM pg_temp.tammarpg_registration;
     tag := '/* tammarpg-cron '||cfg.prefix||' */ ';
-    cleanup := format($cleanup$DELETE FROM cron.job_run_details r USING cron.job j
-WHERE j.username=current_user AND r.username=current_user AND r.jobid=j.jobid
-AND j.jobname IN (%L,%L,%L) AND r.end_time < now()-interval '7 days'$cleanup$,
-                       cfg.prefix||'groups',cfg.prefix||'maintenance',cfg.prefix||'logs');
+    -- Run records carry the registration tag even after a job is unscheduled
+    -- and re-created under a new job ID.
+    cleanup := format($cleanup$DELETE FROM cron.job_run_details r
+WHERE r.username=current_user AND r.database IN (%L,'postgres')
+AND starts_with(r.command,%L) AND r.end_time < now()-interval '7 days'$cleanup$,
+                       cfg.db,tag);
     FOR spec IN SELECT * FROM (VALUES
        (cfg.prefix||'groups','1 second','CALL tammarpg.cron_groups()',cfg.db::text),
        (cfg.prefix||'maintenance','* * * * *',cfg.cmd,cfg.db::text),

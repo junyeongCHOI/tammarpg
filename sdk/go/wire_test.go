@@ -83,3 +83,26 @@ func TestPayloadEscapeAndChecksum(t *testing.T) {
 		t.Fatalf("got %v for invalid checksum, want %v", err, errEnvelope)
 	}
 }
+
+func TestRangeBodyDoesNotShareSiblingStorage(t *testing.T) {
+	codec, err := NewPayloadCodec(CompressionOptions{Mode: DecodeOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range [][]byte{[]byte("plain"), []byte(wireMagic + "escaped")} {
+		wire, err := codec.Encode(expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := append(bytes.Clone(wire), []byte{0, 0, 0, 1, 'x'}...)
+		block := Block{Count: 2, codec: codec, data: data, offsets: []uint32{0, uint32(len(wire) + 4), uint32(len(data) + 4)}}
+		body, err := block.Body(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(data)
+		if !bytes.Equal(body, expected) {
+			t.Fatalf("body shared range storage: %q", body)
+		}
+	}
+}

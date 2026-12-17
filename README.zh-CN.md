@@ -21,7 +21,7 @@ tammarpg 是适用于 Node.js、Bun、Go、Python 和 Rust 的 PostgreSQL 任务
 需要 PostgreSQL 15 或更高版本。Node.js 22.x 需使用 22.15 以上版本，其他版本需为 23.8 或更高。设置 `PGHOST`、`PGPORT` 和 `PGUSER`，确保连接到可写实例。在 Node.js 项目中以数据库所有者身份执行以下命令一次。通道（lane）是用编号区分的队列。以下命令会创建编号为 42 的队列。
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.2.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.3.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql

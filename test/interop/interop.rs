@@ -6,6 +6,7 @@ use tokio::task::JoinSet;
 const COUNT: usize = 128;
 const BATCH: usize = 64;
 const EVENT_TYPE: &str = "interop.binary";
+const RETAINED_INDEX: usize = 47;
 
 fn event_id(lane: i64, index: usize) -> Uuid {
     let suffix = (lane as u128 & 0xffff) * 256 + index as u128;
@@ -25,7 +26,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
-    let mode = args.next().ok_or("expected bulk|auto|read")?;
+    let mode = args
+        .next()
+        .ok_or("expected bulk|auto|read|compact-and-recover")?;
     let lane = args.next().ok_or("expected lane")?.parse()?;
     let mut config = Config::new();
     let host = env::var("PGHOST")?;
@@ -46,6 +49,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let mut queue = Queue::new(client);
     match mode.as_str() {
         "read" => read(&queue, lane, &args.next().ok_or("expected group")?).await?,
+        "compact-and-recover" => {
+            compact_and_recover(&queue, lane, &args.next().ok_or("expected group")?).await?
+        }
         "bulk" => {
             let bodies: Vec<_> = (0..COUNT).map(payload).collect();
             let items: Vec<_> = bodies
@@ -91,6 +97,22 @@ async fn run() -> Result<(), Box<dyn Error>> {
     queue.close().await?;
     drop(queue);
     driver.await??;
+    Ok(())
+}
+
+async fn compact_and_recover(queue: &Queue, lane: i64, group: &str) -> tammarpg::Result<()> {
+    assert_eq!(queue.maintain_consumer_events(5000).await?, 1);
+    let id = event_id(lane, RETAINED_INDEX);
+    assert_eq!(queue.redrive_events(lane, group, &[id]).await?, 1);
+    let item = queue
+        .consume_event(lane, group, Default::default())
+        .await?
+        .expect("redriven event");
+    assert_eq!(item.id, id);
+    assert_eq!(item.event_type, EVENT_TYPE);
+    assert_eq!(item.attempt, 1);
+    assert_eq!(item.payload.as_ref(), &payload(RETAINED_INDEX));
+    assert_eq!(queue.ack_events(lane, group, &[item.receipt]).await?, 1);
     Ok(())
 }
 

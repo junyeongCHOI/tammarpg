@@ -19,6 +19,8 @@ CREATE TABLE tammarpg.s1_job (
     error_text text,
     archived bytea,
     hibernated boolean NOT NULL DEFAULT false,
+    -- Freeze future-clock classification at publication so replays use the same key.
+    unordered_v7 boolean NOT NULL DEFAULT false,
     PRIMARY KEY(event_id),
     CHECK (shard BETWEEN 0 AND 15),
     CHECK (slot='infinity' OR (expires_at IS NOT NULL AND slot=expires_at)),
@@ -38,6 +40,13 @@ CREATE INDEX s1_scheduled ON tammarpg.s1_job(lane_id,shard,scheduled_at)
 -- Expiry is global across lanes, shards, schedules and cold routes.
 CREATE INDEX s1_pending_expiry ON tammarpg.s1_job(expires_at)
     WHERE expires_at IS NOT NULL AND receipt IS NULL AND NOT expired AND NOT trimmed;
+-- Usually a prepared expiry hour can retire the whole body table. Index only
+-- acknowledgments whose bodies would otherwise wait for a later expiry hour.
+CREATE INDEX s1_future_body ON tammarpg.s1_job(acked_at)
+    WHERE slot<>'infinity' AND NOT trimmed
+      AND date_trunc('hour',slot,'UTC')>date_trunc('hour',acked_at,'UTC');
+CREATE INDEX s1_unordered_closed ON tammarpg.s1_job
+    (greatest(created_at,coalesce(acked_at,expires_at))) WHERE unordered_v7;
 CREATE INDEX s1_retention ON tammarpg.s1_job USING brin(slot) WITH(pages_per_range=32);
 -- Unprepared hours and TTL-free traffic alone need individual pruning.
 CREATE INDEX s1_cold_jobs ON tammarpg.s1_job (event_id)
@@ -51,6 +60,7 @@ CREATE TABLE tammarpg.s1_cold PARTITION OF tammarpg.s1_body
     FOR VALUES FROM ('infinity') TO (MAXVALUE);
 CREATE TABLE tammarpg.s1_hour(
     starts_at timestamptz PRIMARY KEY,part regclass UNIQUE NOT NULL,
+    retire_retry_at timestamptz NOT NULL DEFAULT '-infinity',
     CHECK (starts_at=date_trunc('hour',starts_at,'UTC'))
 );
 REVOKE ALL ON TABLE tammarpg.s1_job,tammarpg.s1_body,tammarpg.s1_hour,tammarpg.s1_cold FROM PUBLIC;
@@ -120,63 +130,67 @@ BEGIN
         RAISE EXCEPTION 'run maintenance in READ COMMITTED';
     END IF;
     IF NOT pg_try_advisory_xact_lock(170525,103) THEN RETURN; END IF;
-    SELECT t.* INTO h FROM tammarpg.s1_hour t
-    WHERE t.starts_at < date_trunc('hour',clock_timestamp()) - make_interval(hours=>p_keep_hours)
-    ORDER BY t.starts_at LIMIT 1 FOR UPDATE;
-    IF NOT FOUND THEN RETURN; END IF;
-    starts_at := h.starts_at;
-    hi := h.starts_at+interval '1 hour';
-    dropped := false;
-    bytes_released := 0;
-
-    -- Copy only issued, unresolved bodies. A concurrent ACK either wins
-    -- before the copy or clears the archived body afterwards.
-    WITH todo AS MATERIALIZED (
-        SELECT j.shard,j.event_id,j.slot FROM tammarpg.s1_job j
-        WHERE j.slot>=h.starts_at AND j.slot<hi AND j.receipt IS NOT NULL
-          AND j.acked_at IS NULL AND j.archived IS NULL
-        LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
-    )
-    UPDATE tammarpg.s1_job j SET archived=d.payload,trimmed=true
-    FROM todo t JOIN tammarpg.s1_body d ON d.slot=t.slot AND d.event_id=t.event_id
-        AND d.slot>=h.starts_at AND d.slot<hi
-    WHERE j.shard=t.shard AND j.event_id=t.event_id;
-    GET DIAGNOSTICS preserved=ROW_COUNT;
-    IF preserved>0 THEN RETURN NEXT; RETURN; END IF;
-
-    -- Finalize abandoned ready entries without touching ACKed history.
-    -- A worker that already locked such an entry prevents DROP below.
-    WITH stale AS MATERIALIZED (
-        SELECT j.shard,j.event_id FROM tammarpg.s1_job j
-        WHERE j.slot>=h.starts_at AND j.slot<hi AND j.receipt IS NULL AND NOT j.expired
-        LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
-    )
-    UPDATE tammarpg.s1_job j SET expired=true FROM stale t
-    WHERE j.shard=t.shard AND j.event_id=t.event_id;
-    GET DIAGNOSTICS n=ROW_COUNT;
-    IF n=p_limit THEN RETURN NEXT; RETURN; END IF;
-
-    tab := 's1_h' || (extract(epoch FROM h.starts_at)::bigint / 3600)::text;
-    BEGIN
-        LOCK TABLE ONLY tammarpg.s1_body IN ACCESS EXCLUSIVE MODE;
-        IF to_regclass(format('tammarpg.%I',tab)) IS DISTINCT FROM h.part OR NOT EXISTS (
-            SELECT FROM pg_inherits WHERE inhparent='tammarpg.s1_body'::regclass AND inhrelid=h.part
-        ) THEN RAISE EXCEPTION 'unrecognized single-message partition'; END IF;
-        EXECUTE format('LOCK TABLE tammarpg.%I IN ACCESS EXCLUSIVE MODE NOWAIT',tab);
-        IF hi>date_trunc('hour',clock_timestamp())-make_interval(hours=>p_keep_hours)
-           OR EXISTS (
-            SELECT FROM tammarpg.s1_job j WHERE j.slot>=h.starts_at AND j.slot<hi AND
-            ((j.receipt IS NULL AND NOT j.expired) OR
-             (j.receipt IS NOT NULL AND j.acked_at IS NULL AND j.archived IS NULL))
-        ) THEN RAISE lock_not_available; END IF;
-        bytes_released := pg_total_relation_size(h.part);
-        EXECUTE format('DROP TABLE tammarpg.%I',tab);
-        DELETE FROM tammarpg.s1_hour t WHERE t.starts_at=h.starts_at;
-        dropped := true;
-    EXCEPTION WHEN lock_not_available THEN
+    FOR attempt IN 1..8 LOOP
+        SELECT t.* INTO h FROM tammarpg.s1_hour t
+        WHERE t.starts_at<date_trunc('hour',statement_timestamp())-make_interval(hours=>p_keep_hours)
+          AND t.retire_retry_at<=clock_timestamp()
+        ORDER BY t.starts_at LIMIT 1 FOR UPDATE SKIP LOCKED;
+        IF NOT FOUND THEN RETURN; END IF;
+        starts_at := h.starts_at;
+        hi := h.starts_at+interval '1 hour';
+        dropped := false;
         bytes_released := 0;
-    END;
-    RETURN NEXT;
+
+        BEGIN
+            -- Copy only issued, unresolved bodies. A concurrent ACK either wins
+            -- before the copy or clears the archived body afterwards.
+            WITH todo AS MATERIALIZED (
+                SELECT j.shard,j.event_id,j.slot FROM tammarpg.s1_job j
+                WHERE j.slot>=h.starts_at AND j.slot<hi AND j.receipt IS NOT NULL
+                  AND j.acked_at IS NULL AND j.archived IS NULL
+                LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
+            )
+            UPDATE tammarpg.s1_job j SET archived=d.payload,trimmed=true
+            FROM todo t JOIN tammarpg.s1_body d ON d.slot=t.slot AND d.event_id=t.event_id
+                AND d.slot>=h.starts_at AND d.slot<hi
+            WHERE j.shard=t.shard AND j.event_id=t.event_id;
+            GET DIAGNOSTICS preserved=ROW_COUNT;
+            IF preserved>0 THEN RETURN NEXT; RETURN; END IF;
+
+            -- Finalize abandoned ready entries without touching ACKed history.
+            -- A worker that already locked such an entry prevents DROP below.
+            WITH stale AS MATERIALIZED (
+                SELECT j.shard,j.event_id FROM tammarpg.s1_job j
+                WHERE j.slot>=h.starts_at AND j.slot<hi AND j.receipt IS NULL AND NOT j.expired
+                LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
+            )
+            UPDATE tammarpg.s1_job j SET expired=true FROM stale t
+            WHERE j.shard=t.shard AND j.event_id=t.event_id;
+            GET DIAGNOSTICS n=ROW_COUNT;
+            IF n=p_limit THEN preserved:=n; RETURN NEXT; RETURN; END IF;
+
+            tab := 's1_h' || (extract(epoch FROM h.starts_at)::bigint / 3600)::text;
+            LOCK TABLE ONLY tammarpg.s1_body IN ACCESS EXCLUSIVE MODE;
+            IF to_regclass(format('tammarpg.%I',tab)) IS DISTINCT FROM h.part OR NOT EXISTS (
+                SELECT FROM pg_inherits WHERE inhparent='tammarpg.s1_body'::regclass AND inhrelid=h.part
+            ) THEN RAISE EXCEPTION 'unrecognized single-message partition'; END IF;
+            EXECUTE format('LOCK TABLE tammarpg.%I IN ACCESS EXCLUSIVE MODE NOWAIT',tab);
+            IF hi>date_trunc('hour',clock_timestamp())-make_interval(hours=>p_keep_hours)
+               OR EXISTS (
+                SELECT FROM tammarpg.s1_job j WHERE j.slot>=h.starts_at AND j.slot<hi AND
+                ((j.receipt IS NULL AND NOT j.expired) OR
+                 (j.receipt IS NOT NULL AND j.acked_at IS NULL AND j.archived IS NULL))
+            ) THEN RAISE lock_not_available; END IF;
+            bytes_released := pg_total_relation_size(h.part);
+            EXECUTE format('DROP TABLE tammarpg.%I',tab);
+            DELETE FROM tammarpg.s1_hour t WHERE t.starts_at=h.starts_at;
+            dropped := true;
+            RETURN NEXT; RETURN;
+        EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+            UPDATE tammarpg.s1_hour t SET retire_retry_at=clock_timestamp()+interval '5 seconds'
+            WHERE t.starts_at=h.starts_at;
+        END;
+    END LOOP;
 END
 $$;
 
@@ -196,7 +210,7 @@ BEGIN
     WITH todo AS MATERIALIZED (
         SELECT j.shard,j.event_id,j.receipt IS NOT NULL AND j.acked_at IS NULL AS keep_body
         FROM tammarpg.s1_job j WHERE j.slot='infinity' AND NOT j.trimmed
-          AND coalesce(j.expires_at,j.acked_at)<cutoff
+          AND coalesce(j.acked_at,j.expires_at)<cutoff
         LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
     ), removed AS (
         DELETE FROM tammarpg.s1_body d USING todo t WHERE d.slot='infinity' AND d.event_id=t.event_id
@@ -209,6 +223,33 @@ BEGIN
     RETURN n;
 END
 $$;
+
+-- Bodies with a much later partition expiry can go once the ACK grace
+-- ends, independently of the retained replay key and receipt.
+CREATE FUNCTION tammarpg.prune_s1_future_bodies(p_keep_hours integer,p_limit integer)
+RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+DECLARE cutoff timestamptz; n integer;
+BEGIN
+    IF p_keep_hours IS NULL OR p_keep_hours NOT BETWEEN 0 AND 87600
+       OR p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 10000 THEN
+        RAISE invalid_parameter_value;
+    END IF;
+    cutoff:=date_trunc('hour',statement_timestamp(),'UTC')-make_interval(hours=>p_keep_hours);
+    WITH todo AS MATERIALIZED (
+        SELECT j.event_id,j.slot FROM tammarpg.s1_job j
+        WHERE j.slot<>'infinity' AND NOT j.trimmed AND j.slot>=cutoff AND j.acked_at<cutoff
+          AND date_trunc('hour',j.slot,'UTC')>date_trunc('hour',j.acked_at,'UTC')
+        ORDER BY j.acked_at LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
+    ), removed AS (
+        DELETE FROM tammarpg.s1_body d USING todo t WHERE (d.slot,d.event_id)=(t.slot,t.event_id)
+        RETURNING t.event_id
+    )
+    UPDATE tammarpg.s1_job j SET trimmed=true FROM removed r WHERE j.event_id=r.event_id;
+    GET DIAGNOSTICS n=ROW_COUNT;
+    RETURN n;
+END
+$$;
+REVOKE ALL ON FUNCTION tammarpg.prune_s1_future_bodies(integer,integer) FROM PUBLIC;
 
 REVOKE ALL ON tammarpg.s1_dlq FROM PUBLIC;
 REVOKE ALL ON FUNCTION tammarpg.prepare_s1_hours(timestamptz,integer),
@@ -267,10 +308,10 @@ RETURNS uuid LANGUAGE sql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
 $$;
 REVOKE ALL ON FUNCTION tammarpg.s1_new_id() FROM PUBLIC;
 
--- The existing BRIN index covers finite slots. Only trimmed fallback bodies
--- need an additional access path. Normal ACKs never change this predicate.
-CREATE INDEX s1_cold_trimmed ON tammarpg.s1_job(slot)
-    WHERE slot='infinity' AND trimmed;
+-- The BRIN index covers retired finite slots. This index lets compaction also
+-- find bodies trimmed individually in either storage path.
+CREATE INDEX s1_body_trimmed ON tammarpg.s1_job(slot)
+    WHERE trimmed;
 
 -- Drop only when the *end* of the UTC hour is at least p_keep_hours old.
 CREATE FUNCTION tammarpg.retire_s1_history_hour(p_keep_hours integer DEFAULT 24)

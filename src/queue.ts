@@ -1,5 +1,5 @@
-import { EventFrames, type EventRow, type FrameRow } from './frames.js';
-import { AutoBatcher, validateMask, type Batch, type BatchResult } from './auto-batch.js';
+import { compactFrame, EventFrames, type EventRow, type FrameRow } from './frames.js';
+import { AutoBatcher, validateMask, type Batch, type BatchResult, type PublicationBudget } from './auto-batch.js';
 import { PayloadCodec } from './codec.js';
 import { laneParam, readLane } from './lane.js';
 import type { LaneId, LanePage } from './lane.js';
@@ -60,12 +60,22 @@ export class Queue {
   readonly #singles?: SingleQueries;
   readonly #hints = new WeakMap<Ticket, string>();
   readonly #bufferedLanes = new Set<BufferedLane>();
+  readonly #writes = new Set<Promise<unknown>>();
+  readonly #maxPending: number;
+  readonly #maxPendingBytes: number;
+  #pending = 0;
+  #pendingBytes = 0;
+  readonly #budget: PublicationBudget = {
+    admit: (count, bytes) => this.admit(count, bytes),
+    release: (count, bytes) => this.release(count, bytes),
+  };
   readonly #processing = new Set<Promise<number>>();
   readonly #groups = new GroupAdmin((name, text, values) => this.rows(name, text, values));
   #closing?: Promise<void>;
 
   constructor({ onIdleError, autoBatch = true, compression = 'pack', fastSingle = false,
-                singleConcurrency = 2, pipelineDepth = 1, pipelineConnections = 1, ...options }: QueueOptions = {}) {
+                singleConcurrency = 2, pipelineDepth = 1, pipelineConnections = 1,
+                maxPending, maxPendingBytes, ...options }: QueueOptions = {}) {
     if (!Number.isInteger(pipelineDepth) || pipelineDepth < 1 || pipelineDepth > 64 ||
         !Number.isInteger(pipelineConnections) || pipelineConnections < 1 || pipelineConnections > 32 ||
         (pipelineDepth > 1 && pipelineConnections >= (options.max ?? 10))) {
@@ -75,6 +85,15 @@ export class Queue {
     if (typeof autoBatch !== 'boolean' && (!autoBatch || typeof autoBatch !== 'object' || Array.isArray(autoBatch))) {
       throw new TypeError('Expected autoBatch boolean or options');
     }
+    const batchOptions = typeof autoBatch === 'object' ? autoBatch : {};
+    const pending = maxPending ?? batchOptions.maxPending ?? 8192;
+    const pendingBytes = maxPendingBytes ?? batchOptions.maxPendingBytes ?? 64 * 1024 * 1024;
+    if (!Number.isSafeInteger(pending) || pending < 1 ||
+        !Number.isSafeInteger(pendingBytes) || pendingBytes < 1) {
+      throw new RangeError('Expected positive maxPending and maxPendingBytes');
+    }
+    this.#maxPending = pending;
+    this.#maxPendingBytes = pendingBytes;
     const mode = typeof compression === 'object' ? compression?.mode : undefined;
     if (mode !== undefined && mode !== 'individual' && mode !== 'pack') throw new TypeError('Invalid compression mode');
     this.#pack = compression === 'pack' || mode === 'pack';
@@ -85,11 +104,10 @@ export class Queue {
       if (compression !== 'decode') this.#encoder = this.#decoder;
     }
     if (autoBatch) {
-      const batchOptions = autoBatch === true ? {} : autoBatch;
       this.#auto = new AutoBatcher(batchOptions, b => this.commitBatch(b), this.#pack,
         this.#pack && batchOptions.maxItems === undefined
           ? batches => this.#frames!.publishAutomaticFrames(batches, (name, text, args) => this.scalar<boolean[]>(name, text, args))
-          : undefined);
+          : undefined, this.#budget);
     }
     this.#fastSingle = fastSingle;
     if (!Number.isSafeInteger(singleConcurrency) || singleConcurrency < 1) throw new RangeError('Expected positive singleConcurrency');
@@ -109,7 +127,7 @@ export class Queue {
   private async drain(): Promise<void> {
     const drains = Array.from(this.#bufferedLanes, lane => lane.close());
     if (this.#auto) drains.push(this.#auto.close());
-    const results = await Promise.allSettled([...drains, ...this.#processing]);
+    const results = await Promise.allSettled([...drains, ...this.#processing, ...this.#writes]);
     try {
       if (this.#singles) await this.#singles.close();
       if (this.#pipeline) await this.#pipeline.close();
@@ -123,13 +141,57 @@ export class Queue {
     }
   }
 
-  /** Flush all automatic and explicit producer buffers accepted so far. */
+  /** Flush producer buffers and wait for outstanding publications accepted so far. */
   async flush(): Promise<void> {
     const pending = Array.from(this.#bufferedLanes, lane => lane.flush());
     if (this.#auto) pending.push(this.#auto.flush());
-    const results = await Promise.allSettled(pending);
+    const results = await Promise.allSettled([...pending, ...this.#writes]);
     const errors = results.filter(r => r.status === 'rejected');
     if (errors.length) throw new AggregateError(errors.map(r => r.reason), 'Queue flush failed');
+  }
+
+  private admit(count: number, bytes: number): void {
+    if (this.#closing) throw new Error('Queue closed');
+    if (count > this.#maxPending - this.#pending || bytes > this.#maxPendingBytes - this.#pendingBytes) {
+      throw new RangeError('Queue producer capacity exceeded');
+    }
+    this.#pending += count;
+    this.#pendingBytes += bytes;
+  }
+
+  private release(count: number, bytes: number): void {
+    this.#pending -= count;
+    this.#pendingBytes -= bytes;
+  }
+
+  private trackWrite<T>(send: Promise<T>, count: number, bytes: number): Promise<T> {
+    this.#writes.add(send);
+    const settle = () => {
+      this.#writes.delete(send);
+      this.release(count, bytes);
+    };
+    void send.then(settle, settle);
+    return send;
+  }
+
+  private write<T>(count: number, bytes: number, send: () => Promise<T>): Promise<T> {
+    this.admit(count, bytes);
+    try {
+      return this.trackWrite(send(), count, bytes);
+    } catch (error) {
+      this.release(count, bytes);
+      throw error;
+    }
+  }
+
+  private bodyBytes(bodies: readonly Buffer[], overhead: number): number {
+    if (bodies.length < 1 || bodies.length > 1000) throw new RangeError('Expected 1..1000 bodies');
+    let bytes = 0;
+    for (const body of bodies) {
+      if (!Buffer.isBuffer(body)) throw new TypeError('Expected a Buffer payload');
+      bytes += body.length + overhead;
+    }
+    return bytes;
   }
 
   private async commitBatch(b: Batch): Promise<BatchResult> {
@@ -225,9 +287,13 @@ export class Queue {
       ackItem: (block, index) => this.ackItem(block, index),
       failItem: (block, index, error) => this.failItem(block, index, error),
       decode: this.#decoder ? value => this.#decoder!.decode(value) : undefined,
+      attach: () => {
+        if (this.#closing) throw new Error('Queue closed');
+        this.#bufferedLanes.add(buffered);
+      },
       detach: () => { this.#bufferedLanes.delete(buffered); },
+      budget: this.#budget,
     }, options);
-    this.#bufferedLanes.add(buffered);
     return buffered;
   }
 
@@ -356,12 +422,15 @@ export class Queue {
         return this.publishEvents(lane, [event], ttlMs).then(count => count === 1);
       }
       const name = 'tammarpg_publish_event', text = 'SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)';
-      const values = [laneParam(lane), uuidParam(eventId), eventType(type), payload,
+      const kind = eventType(type);
+      const values = [laneParam(lane), uuidParam(eventId), kind, payload,
         scheduledAt === null ? null : timestamp(scheduledAt), ttl(ttlMs)];
-      // The pipeline snapshots only if the bind frame cannot be serialized now.
-      if (this.#pipeline) return this.#pipeline.rows<[boolean]>(name, text, values, 3).then(rows => rows[0][0]);
-      values[3] = Buffer.from(payload);
-      return this.scalar(name, text, values, String(lane));
+      return this.write(1, payload.length + 28 + kind.length + (scheduledAt ? 12 : 0), () => {
+        // The pipeline snapshots only if the bind frame cannot be serialized now.
+        if (this.#pipeline) return this.#pipeline.rows<[boolean]>(name, text, values, 3).then(rows => rows[0][0]);
+        values[3] = Buffer.from(payload);
+        return this.scalar<boolean>(name, text, values, String(lane));
+      });
     } catch (error) {
       return Promise.reject(error);
     }
@@ -370,27 +439,40 @@ export class Queue {
   /** One commit for 1..1000 events, optionally mixing immediate and scheduled delivery. */
   async publishEvents(lane: LaneId, events: readonly EventToPublish[], ttlMs?: number): Promise<number> {
     if (this.#closing) throw new Error('Queue closed');
-    // A bulk call owns its snapshot until the driver and any retries finish.
-    const spare = events.length > 1 ? this.#bulkBodies : undefined;
-    if (spare) this.#bulkBodies = undefined;
-    const batch = eventBatch(lane, events, ttl(ttlMs), this.#encoder, spare);
-    if (!this.#encoder) return this.scalar('tammarpg_publish_events',
-      'SELECT tammarpg.publish_events($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6)',
-      [batch.lane, uuidArray(batch.ids), textArray(batch.types!), batch.bodies,
-        batch.dates ? eventTimestamps(batch.dates) : null, batch.ttl]);
-    // A rolled-back frame can require a second statement. Drain both before close.
-    const sent = batch.ids.length === 1 && this.#singles && !this.#pipeline
-      ? this.#singles.run(String(lane), () => this.commitBatch(batch))
-      : this.commitBatch(batch);
-    const published = sent.then(mask => {
-      if (batch.ids.length > 1 && batch.bodies.buffer.byteLength <= 256 * 1024 && !this.#closing) {
-        this.#bulkBodies = spare && spare.length >= batch.bodies.length ? spare : batch.bodies;
-      }
-      if (typeof mask === 'boolean') return mask ? batch.ids.length : 0;
-      validateMask(mask, batch.ids.length);
-      return mask.reduce((count, added) => count + Number(added), 0);
-    });
-    return this.#pack && batch.ids.length > 1 ? this.track(published) : published;
+    let count = 0;
+    let bytes = 0;
+    let spare: Buffer | undefined;
+    try {
+      const batch = eventBatch(lane, events, ttl(ttlMs), this.#encoder, (items, size) => {
+        this.admit(items, size);
+        count = items;
+        bytes = size;
+        if (this.#encoder && items > 1) {
+          spare = this.#bulkBodies;
+          this.#bulkBodies = undefined;
+        }
+        return spare;
+      });
+      const sent = !this.#encoder
+        ? this.scalar<number>('tammarpg_publish_events',
+          'SELECT tammarpg.publish_events($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6)',
+          [batch.lane, uuidArray(batch.ids), textArray(batch.types!), batch.bodies,
+            batch.dates ? eventTimestamps(batch.dates) : null, batch.ttl])
+        : (count === 1 && this.#singles && !this.#pipeline
+          ? this.#singles.run(String(lane), () => this.commitBatch(batch))
+          : this.commitBatch(batch)).then(mask => {
+          if (count > 1 && batch.bodies.buffer.byteLength <= 256 * 1024 && !this.#closing) {
+            this.#bulkBodies = spare && spare.length >= batch.bodies.length ? spare : batch.bodies;
+          }
+          if (typeof mask === 'boolean') return mask ? count : 0;
+          validateMask(mask, count);
+          return mask.reduce((inserted, added) => inserted + Number(added), 0);
+        });
+      return this.trackWrite(sent, count, bytes);
+    } catch (error) {
+      if (count) this.release(count, bytes);
+      throw error;
+    }
   }
 
   /** Seek through subscriptions with queued work. The cursor is a group ID, not a lane ID. */
@@ -531,22 +613,37 @@ export class Queue {
     if (!Number.isInteger(limit) || limit < 1 || limit > 50000) {
       throw new RangeError('Expected a maintenance limit of 1..50000');
     }
-    return this.scalar('tammarpg_maintain_consumer_events', 'SELECT tammarpg.maintain_consumer_events($1)', [limit]);
+    let result: [number, string | null, string, Buffer][];
+    try {
+      result = await this.rows('tammarpg_maintain_event_frames',
+        'SELECT changed,frame_id::text,removed::text,data FROM tammarpg.maintain_event_frames($1)', [limit]);
+    } catch (error) {
+      const code = (error as {code?: string})?.code;
+      if (code !== '42883' && code !== '42501') throw error;
+      return this.scalar('tammarpg_maintain_consumer_events', 'SELECT tammarpg.maintain_consumer_events($1)', [limit]);
+    }
+    const [[changed, id, mask, data]] = result;
+    if (id === null) return changed;
+    const saved = await this.scalar<number>('tammarpg_compact_event_frame',
+      'SELECT tammarpg.compact_event_frame($1,$2,$3)', [id, mask, compactFrame(data, BigInt(mask))]);
+    return changed || saved;
   }
 
   /** Publish one independent S1 event. Null means immediate. Both modes share the S1 UUID ledger. */
   async putOne(lane: LaneId, id: string, body: Buffer, at: Date | null = null, ttlMs?: number): Promise<boolean> {
     if (!Buffer.isBuffer(body)) throw new TypeError('Expected a Buffer payload');
-    const encoded = this.#encoder ? this.#encoder.encode(body) : body;
-    if (this.#auto) return this.#auto.push('s1', lane, id, encoded, at, ttl(ttlMs));
+    if (this.#auto) return this.#auto.push('s1', lane, id, this.#encoder?.encode(body) ?? body, at, ttl(ttlMs));
     const name = 'tammarpg_s1_put', text = 'SELECT tammarpg.s1_put($1,$2,$3,$4,$5)';
-    const values = [laneParam(lane), id, encoded, at === null ? null : timestamp(at), ttl(ttlMs)];
-    // Pool checkout may wait. The pipeline snapshots only deferred writes.
-    if (this.#pipeline) {
-      return (await this.#pipeline.rows<[boolean]>(name, text, values, encoded === body ? 2 : undefined))[0][0];
-    }
-    if (encoded === body) values[2] = Buffer.from(body);
-    return (await this.rows<[boolean]>(name, text, values))[0][0];
+    return this.write(1, body.length + 42 + (at ? 12 : 0), () => {
+      const encoded = this.#encoder?.encode(body) ?? body;
+      const values = [laneParam(lane), id, encoded, at === null ? null : timestamp(at), ttl(ttlMs)];
+      // Pool checkout may wait. The pipeline snapshots only deferred writes.
+      if (this.#pipeline) {
+        return this.#pipeline.rows<[boolean]>(name, text, values, encoded === body ? 2 : undefined).then(rows => rows[0][0]);
+      }
+      if (encoded === body) values[2] = Buffer.from(body);
+      return this.scalar<boolean>(name, text, values);
+    });
   }
 
   /** Pass null to start. A successful S1 message may be ACKed while rotating shards in the same lane and mode. */
@@ -579,12 +676,11 @@ export class Queue {
 
   async enqueue(lane: LaneId, eventId: string, payload: string, ttlMs?: number): Promise<boolean> {
     if (typeof payload !== 'string') throw new TypeError('Expected a string payload');
-    if (this.#encoder) payload = this.#encoder.encodeText(payload);
-    if (this.#auto) return this.#auto.push('text', lane, eventId, payload, null, ttl(ttlMs));
-    if (this.#fastSingle) return this.scalar('tammarpg_solo_put', 'SELECT tammarpg.solo_put($1,$2,$3,$4)',
-      [laneParam(lane), eventId, payload, ttl(ttlMs)]);
-    return this.scalar('tammarpg_enqueue_once', 'SELECT tammarpg.enqueue_once($1,$2,$3,$4)',
-      [laneParam(lane), eventId, payload, ttl(ttlMs)]);
+    if (this.#auto) return this.#auto.push('text', lane, eventId, this.#encoder?.encodeText(payload) ?? payload, null, ttl(ttlMs));
+    return this.write(1, Buffer.byteLength(payload) + 31, () => this.scalar<boolean>(
+      this.#fastSingle ? 'tammarpg_solo_put' : 'tammarpg_enqueue_once',
+      this.#fastSingle ? 'SELECT tammarpg.solo_put($1,$2,$3,$4)' : 'SELECT tammarpg.enqueue_once($1,$2,$3,$4)',
+      [laneParam(lane), eventId, this.#encoder?.encodeText(payload) ?? payload, ttl(ttlMs)]));
   }
 
   async consume(lane: LaneId, timeoutMs = DEFAULT_ACK_TIMEOUT_MS): Promise<Message | null> {
@@ -656,17 +752,23 @@ export class Queue {
   /** Publish a UUID batch with the same ledger as immediate buffered jobs. */
   async enqueueBuffered(lane: LaneId, ids:readonly string[], bodies:readonly Buffer[], ttlMs?:number):Promise<number> {
     if (ids.length!==bodies.length || !ids.length || ids.length>1000) throw new RangeError('Expected 1..1000 pairs');
-    const positions=await this.scalar<number[]>('tammarpg_enqueue_buffered',
+    const positions=await this.write(ids.length, this.bodyBytes(bodies, 42), () => this.scalar<number[]>('tammarpg_enqueue_buffered',
       'SELECT tammarpg.enqueue_buffered($1,$2::uuid[],$3::bytea[],$4)',
-      [laneParam(lane),uuidArray(ids),this.bodies(bodies),ttl(ttlMs)]);
+      [laneParam(lane),uuidArray(ids),this.bodies(bodies),ttl(ttlMs)]));
     return positions.length;
   }
 
   async enqueueBatch(lane: LaneId, eventIds: readonly string[], payloads: readonly string[],
                      ttlMs?: number): Promise<number> {
     pairs(eventIds.length, payloads.length);
-    return this.scalar('tammarpg_enqueue_once_batch', 'SELECT tammarpg.enqueue_once_batch($1,$2::uuid[],$3::text[],$4)',
-      [laneParam(lane), uuidArray(eventIds), textArray(this.#encoder ? payloads.map(p => this.#encoder!.encodeText(p)) : payloads), ttl(ttlMs)]);
+    let bytes = 0;
+    for (const payload of payloads) {
+      if (typeof payload !== 'string') throw new TypeError('Expected a string payload');
+      bytes += Buffer.byteLength(payload) + 31;
+    }
+    return this.write(eventIds.length, bytes, () =>
+      this.scalar<number>('tammarpg_enqueue_once_batch', 'SELECT tammarpg.enqueue_once_batch($1,$2::uuid[],$3::text[],$4)',
+        [laneParam(lane), uuidArray(eventIds), textArray(this.#encoder ? payloads.map(p => this.#encoder!.encodeText(p)) : payloads), ttl(ttlMs)]));
   }
 
   async consumeBatch(lane: LaneId, limit: number, timeoutMs = DEFAULT_ACK_TIMEOUT_MS): Promise<Message[]> {
@@ -683,8 +785,9 @@ export class Queue {
 
   /** A retry must use the same immutable block ID, bodies, order and lane. */
   async enqueueBlock(lane: LaneId, blockId: string, bodies: readonly Buffer[], ttlMs?: number): Promise<boolean> {
-    return this.scalar('tammarpg_enqueue_block', 'SELECT tammarpg.enqueue_block($1,$2,$3::bytea[],$4)',
-      [laneParam(lane), blockId, this.bodies(bodies), ttl(ttlMs)]);
+    return this.write(bodies.length, this.bodyBytes(bodies, 24), () =>
+      this.scalar<boolean>('tammarpg_enqueue_block', 'SELECT tammarpg.enqueue_block($1,$2,$3::bytea[],$4)',
+        [laneParam(lane), blockId, this.bodies(bodies), ttl(ttlMs)]));
   }
 
   async consumeBlock(lane: LaneId, limit = 1000, timeoutMs = DEFAULT_ACK_TIMEOUT_MS): Promise<Block | null> {
@@ -697,13 +800,15 @@ export class Queue {
   /** TTL starts at the absolute scheduled instant. Snapshot inputs before any pool wait. */
   async sendAt(lane: LaneId, id: string, body: Buffer, at: Date, ttlMs?: number): Promise<boolean> {
     if (!Buffer.isBuffer(body)) throw new TypeError('Expected a Buffer payload');
-    const encoded = this.#encoder ? this.#encoder.encode(body) : body;
-    if (this.#auto) return this.#auto.push('scheduled', lane, id, encoded, at, ttl(ttlMs));
-    const snapshot = encoded === body ? Buffer.from(body) : encoded;
-    if (this.#fastSingle) return this.scalar('tammarpg_solo_send_at', 'SELECT tammarpg.solo_send_at($1,$2,$3,$4,$5)',
-      [laneParam(lane), id, snapshot, timestamp(at), ttl(ttlMs)]);
-    return this.scalar('tammarpg_send_at', 'SELECT tammarpg.send_at($1,$2,$3::bytea,$4::timestamptz,$5)',
-      [laneParam(lane), id, snapshot, timestamp(at), ttl(ttlMs)]);
+    if (this.#auto) return this.#auto.push('scheduled', lane, id, this.#encoder?.encode(body) ?? body, at, ttl(ttlMs));
+    return this.write(1, body.length + 54, () => {
+      const encoded = this.#encoder?.encode(body) ?? body;
+      const snapshot = encoded === body ? Buffer.from(body) : encoded;
+      return this.scalar<boolean>(this.#fastSingle ? 'tammarpg_solo_send_at' : 'tammarpg_send_at',
+        this.#fastSingle ? 'SELECT tammarpg.solo_send_at($1,$2,$3,$4,$5)'
+          : 'SELECT tammarpg.send_at($1,$2,$3::bytea,$4::timestamptz,$5)',
+        [laneParam(lane), id, snapshot, timestamp(at), ttl(ttlMs)]);
+    });
   }
 
   /** One commit. Count only new UUIDs. Shared time avoids sending a timestamp per item. */
@@ -716,17 +821,19 @@ export class Queue {
     if (!shared && (!Array.isArray(at) || at.length !== ids.length)) {
       throw new RangeError('Expected a shared Date or one Date per body');
     }
-    return this.scalar(shared ? 'tammarpg_send_at_batch' : 'tammarpg_send_at_times', shared
-      ? 'SELECT cardinality(tammarpg.send_at_batch($1,$2::uuid[],$3::bytea[],$4::timestamptz,$5))'
-      : 'SELECT cardinality(tammarpg.send_at_batch($1,$2::uuid[],$3::bytea[],$4::timestamptz[],$5))',
-      [laneParam(lane), uuidArray(ids), this.bodies(bodies), shared ? timestamp(at) : timestampArray(at), ttl(ttlMs)]);
+    return this.write(ids.length, this.bodyBytes(bodies, shared ? 42 : 54), () =>
+      this.scalar<number>(shared ? 'tammarpg_send_at_batch' : 'tammarpg_send_at_times', shared
+        ? 'SELECT cardinality(tammarpg.send_at_batch($1,$2::uuid[],$3::bytea[],$4::timestamptz,$5))'
+        : 'SELECT cardinality(tammarpg.send_at_batch($1,$2::uuid[],$3::bytea[],$4::timestamptz[],$5))',
+        [laneParam(lane), uuidArray(ids), this.bodies(bodies), shared ? timestamp(at) : timestampArray(at), ttl(ttlMs)]));
   }
 
   /** Immutable block membership, order and time must be stable across retries. */
   async sendAtBlock(lane: LaneId, blockId: string, bodies: readonly Buffer[],
                     at: Date, ttlMs?: number): Promise<boolean> {
-    return this.scalar('tammarpg_send_at_block', 'SELECT tammarpg.send_at_block($1,$2,$3::bytea[],$4::timestamptz,$5)',
-      [laneParam(lane), blockId, this.bodies(bodies), timestamp(at), ttl(ttlMs)]);
+    return this.write(bodies.length, this.bodyBytes(bodies, 24), () =>
+      this.scalar<boolean>('tammarpg_send_at_block', 'SELECT tammarpg.send_at_block($1,$2,$3::bytea[],$4::timestamptz,$5)',
+        [laneParam(lane), blockId, this.bodies(bodies), timestamp(at), ttl(ttlMs)]));
   }
 
   private scheduledRows(lane: LaneId, limit: number, timeout: string, buffered: boolean,

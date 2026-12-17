@@ -98,8 +98,11 @@ class Pipeline:
                         _, _, reply = self._pending.popleft()
                         if not reply.done():
                             reply.set_exception(ConnectionError("publisher unavailable before send"))
-                    if conn:
-                        await conn.close()
+                    if conn is not None:
+                        try:
+                            await conn.close()
+                        finally:
+                            self._conns[slot] = conn = None
                     if not isinstance(exc, Exception):
                         raise
         finally:
@@ -109,6 +112,12 @@ class Pipeline:
         self._closed = True
         try:
             if self._busy:
-                await asyncio.gather(*(asyncio.shield(task) for task in self._busy.values()))
+                results = await asyncio.gather(
+                    *(asyncio.shield(task) for task in self._busy.values()), return_exceptions=True,
+                )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
         finally:
-            await asyncio.gather(*(conn.close() for conn in self._conns if conn))
+            connections, self._conns = self._conns, []
+            await asyncio.gather(*(conn.close() for conn in connections if conn is not None))

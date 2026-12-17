@@ -10,6 +10,7 @@ ALTER TABLE tammarpg.schedule_payload ALTER COLUMN bodies SET STORAGE EXTERNAL;
 CREATE TABLE tammarpg.schedule_hour (
     starts_at timestamptz PRIMARY KEY,
     part regclass NOT NULL UNIQUE,
+    retire_retry_at timestamptz NOT NULL DEFAULT '-infinity',
     CHECK (starts_at = date_trunc('hour', starts_at, 'UTC'))
 );
 
@@ -60,6 +61,7 @@ CREATE TABLE tammarpg.once_block (
     expires_at timestamptz,
     next_offset integer NOT NULL DEFAULT 0,
     ack_count integer NOT NULL DEFAULT 0,
+    body_ack_count integer NOT NULL DEFAULT 0,
     hourly boolean NOT NULL DEFAULT false,
     trimmed boolean NOT NULL DEFAULT false,
     hibernated boolean NOT NULL DEFAULT false,
@@ -67,7 +69,7 @@ CREATE TABLE tammarpg.once_block (
     schedule_shard smallint,
     schedule_expired boolean NOT NULL DEFAULT false,
     history_at timestamptz,
-    CHECK (0 <= ack_count AND ack_count <= next_offset AND next_offset <= item_count)
+    CHECK (0 <= body_ack_count AND body_ack_count <= ack_count AND ack_count <= next_offset AND next_offset <= item_count)
 );
 
 CREATE INDEX once_block_sleeping ON tammarpg.once_block(lane_id) WHERE hibernated;
@@ -83,7 +85,15 @@ CREATE INDEX block_preserve ON tammarpg.once_block(expires_at)
 CREATE INDEX block_immediate_expiry ON tammarpg.once_block (expires_at)
     WHERE scheduled_at IS NULL AND next_offset < item_count AND expires_at IS NOT NULL;
 
--- Keep the array immutable and out of the small, frequently updated state row.
+-- Only blocks with work left, or a retained hourly body, need a later
+-- payload update. Normal full ACK of an inline block already deletes it.
+CREATE INDEX block_body_pending ON tammarpg.once_block(block_id)
+    WHERE body_ack_count<ack_count
+      AND (ack_count<item_count OR hourly OR (scheduled_at IS NOT NULL AND NOT trimmed));
+CREATE INDEX scheduled_body_expiry ON tammarpg.once_block(expires_at)
+    WHERE scheduled_at IS NOT NULL AND NOT trimmed AND next_offset<item_count AND expires_at IS NOT NULL;
+
+-- Keep the payload array out of the frequently updated state row.
 CREATE TABLE tammarpg.block_body (
     block_id uuid PRIMARY KEY REFERENCES tammarpg.once_block,
     bodies bytea[] NOT NULL
@@ -115,6 +125,20 @@ CREATE TABLE tammarpg.block_error (
     PRIMARY KEY (block_id, item_offset),
     FOREIGN KEY (block_id, first_offset) REFERENCES tammarpg.block_issue
 );
+
+-- Preserve original array subscripts. The unused NULL slots carry no payload,
+-- while each unacknowledged body still matches its issue bitmap and receipt.
+CREATE FUNCTION tammarpg._block_keep_unacked(p_block uuid,p_bodies bytea[])
+RETURNS bytea[] LANGUAGE sql STABLE SET search_path=pg_catalog,pg_temp AS $$
+    WITH done AS MATERIALIZED (
+        SELECT i.first_offset+o.pos+1 AS ord FROM tammarpg.block_issue i
+        CROSS JOIN LATERAL generate_series(0,i.item_count-1) o(pos)
+        WHERE i.block_id=p_block AND get_bit(i.acked,o.pos)=1
+    )
+    SELECT array_agg(CASE WHEN d.ord IS NULL THEN b.body END ORDER BY b.ord)
+    FROM unnest(p_bodies) WITH ORDINALITY b(body,ord) LEFT JOIN done d USING(ord)
+$$;
+REVOKE ALL ON FUNCTION tammarpg._block_keep_unacked(uuid,bytea[]) FROM PUBLIC;
 
 CREATE FUNCTION tammarpg.enqueue_block(
     p_lane bigint, p_block_id uuid, p_bodies bytea[], p_ttl interval DEFAULT NULL

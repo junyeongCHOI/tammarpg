@@ -21,7 +21,7 @@ All five SDKs connect directly to PostgreSQL 15+. Node.js, Bun and Python batch 
 Use PostgreSQL 15 or later and Node.js 22.15+ on the 22.x line, or 23.8+. Run this once in a Node.js project as the database owner. Set `PGHOST`, `PGPORT` and `PGUSER` for the writer. A lane is a numbered queue. The following commands create lane 42.
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.2.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.3.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql

@@ -1,4 +1,5 @@
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use std::sync::Weak;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
@@ -140,12 +141,13 @@ struct Key {
 }
 
 type BatchResult<T> = std::result::Result<T, Arc<Error>>;
+type DrainResult = Option<BatchResult<()>>;
 
 // Keep the common push inline to avoid an extra allocation per submission.
 #[allow(clippy::large_enum_variant)]
 enum Command {
     Push(Key, Pending),
-    Flush(oneshot::Sender<BatchResult<()>>),
+    Flush(watch::Sender<DrainResult>, Weak<Writer>),
     Close,
 }
 
@@ -162,6 +164,7 @@ struct Budget {
     count: usize,
     bytes: usize,
     closed: bool,
+    flush: Option<watch::Receiver<DrainResult>>,
     recent_event_type: Option<Arc<str>>,
 }
 
@@ -179,14 +182,14 @@ impl Budget {
 }
 
 struct Permit {
-    budget: Arc<Mutex<Budget>>,
+    writer: Arc<Writer>,
     bytes: Option<usize>,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Some(bytes) = self.bytes {
-            let mut budget = self.budget.lock().expect("writer budget poisoned");
+            let mut budget = self.writer.budget.lock().expect("writer budget poisoned");
             budget.count -= 1;
             budget.bytes -= bytes;
         }
@@ -198,10 +201,19 @@ pub(crate) struct Batcher(pub(crate) Arc<Writer>);
 
 pub(crate) struct Writer {
     tx: mpsc::UnboundedSender<Command>,
-    drained: watch::Receiver<Option<BatchResult<()>>>,
-    budget: Arc<Mutex<Budget>>,
+    drained: watch::Receiver<DrainResult>,
+    budget: Mutex<Budget>,
     options: AutoBatchOptions,
     payload_only: bool,
+    scope: Weak<buffered::Scope>,
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(scope) = self.scope.upgrade() {
+            scope.unregister(self);
+        }
+    }
 }
 
 impl Batcher {
@@ -211,7 +223,9 @@ impl Batcher {
     }
 
     pub(crate) fn buffered(queue: &Queue, options: AutoBatchOptions) -> Result<Self> {
-        Self::new(queue, options, true)
+        let batch = Self::new(queue, options, true)?;
+        queue.scope.register(&batch)?;
+        Ok(batch)
     }
 
     fn new(queue: &Queue, options: AutoBatchOptions, payload_only: bool) -> Result<Self> {
@@ -231,9 +245,10 @@ impl Batcher {
         Ok(Self(Arc::new(Writer {
             tx,
             drained,
-            budget: Arc::new(Mutex::new(Budget::default())),
+            budget: Mutex::new(Budget::default()),
             options,
             payload_only,
+            scope: Arc::downgrade(&queue.scope),
         })))
     }
 
@@ -271,6 +286,8 @@ impl Batcher {
             }
             budget.count += 1;
             budget.bytes += bytes;
+            // This write belongs to the next flush boundary.
+            budget.flush = None;
             let event_type = match &input {
                 Input::Event(event) => Some(budget.event_type(event.event_type)),
                 _ => None,
@@ -302,7 +319,7 @@ impl Batcher {
                     reply,
                     producers: queue.producers.clone(),
                     budget: Permit {
-                        budget: self.0.budget.clone(),
+                        writer: self.0.clone(),
                         bytes: Some(bytes),
                     },
                 },
@@ -317,15 +334,30 @@ impl Batcher {
     }
 
     pub(crate) async fn flush(&self) -> Result<()> {
-        let (reply, result) = oneshot::channel();
-        let sent = {
-            let budget = self.0.budget.lock().expect("writer budget poisoned");
-            !budget.closed && self.0.tx.send(Command::Flush(reply)).is_ok()
+        let pending = {
+            let mut budget = self.0.budget.lock().expect("writer budget poisoned");
+            if budget.closed {
+                None
+            } else if let Some(pending) = &budget.flush {
+                Some(pending.clone())
+            } else {
+                let (reply, result) = watch::channel(None);
+                self.0
+                    .tx
+                    .send(Command::Flush(reply, Arc::downgrade(&self.0)))
+                    .map_err(|_| Error::Closed)?;
+                budget.flush = Some(result.clone());
+                Some(result)
+            }
         };
-        if sent {
-            return result
+        if let Some(mut pending) = pending {
+            return pending
+                .wait_for(Option::is_some)
                 .await
                 .map_err(|_| Error::Closed)?
+                .as_ref()
+                .expect("flush complete")
+                .clone()
                 .map_err(Error::Batch);
         }
         self.wait_closed().await
@@ -336,10 +368,15 @@ impl Batcher {
             let mut budget = self.0.budget.lock().expect("writer budget poisoned");
             if !budget.closed {
                 budget.closed = true;
+                budget.flush = None;
                 let _ = self.0.tx.send(Command::Close);
             }
         }
-        self.wait_closed().await
+        let result = self.wait_closed().await;
+        if let Some(scope) = self.0.scope.upgrade() {
+            scope.unregister(&self.0);
+        }
+        result
     }
 
     async fn wait_closed(&self) -> Result<()> {
@@ -453,10 +490,10 @@ impl Driver {
                                     deadline = Some(since + self.options.max_wait);
                                 }
                             }
-                            Command::Flush(reply) => {
+                            Command::Flush(reply, writer) => {
                                 self.drain().await;
                                 deadline = None;
-                                let _ = reply.send(self.result());
+                                complete_flush(reply, writer, self.result());
                             }
                             Command::Close => {
                                 self.drain().await;
@@ -598,6 +635,25 @@ impl Driver {
     }
 }
 
+fn complete_flush(
+    reply: watch::Sender<DrainResult>,
+    writer: Weak<Writer>,
+    result: BatchResult<()>,
+) {
+    if let Some(writer) = writer.upgrade() {
+        let mut budget = writer.budget.lock().expect("writer budget poisoned");
+        // A later publication may already have installed a different boundary.
+        if budget
+            .flush
+            .as_ref()
+            .is_some_and(|current| current.same_channel(&reply.subscribe()))
+        {
+            budget.flush = None;
+        }
+    }
+    reply.send_replace(Some(result));
+}
+
 fn stage_frame(
     sealed: &mut Option<(Key, Bucket)>,
     key: Key,
@@ -673,13 +729,13 @@ async fn send_checked(queue: &Queue, key: &Key, entries: &[Pending]) -> Outcomes
 
 fn confirm(mut entries: Vec<Pending>, result: Outcomes) -> Option<Arc<Error>> {
     // Release capacity for the whole completed write before waking callers.
-    let budget = entries[0].budget.budget.clone();
+    let writer = entries[0].budget.writer.clone();
     let bytes: usize = entries
         .iter_mut()
         .filter_map(|entry| entry.budget.bytes.take())
         .sum();
     {
-        let mut budget = budget.lock().expect("writer budget poisoned");
+        let mut budget = writer.budget.lock().expect("writer budget poisoned");
         budget.count -= entries.len();
         budget.bytes -= bytes;
     }
@@ -783,6 +839,20 @@ fn position_mask(count: usize, positions: Vec<i32>) -> Result<Vec<bool>> {
 mod tests {
     use super::*;
 
+    fn test_writer() -> (Batcher, mpsc::UnboundedReceiver<Command>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (_, drained) = watch::channel(None);
+        let writer = Batcher(Arc::new(Writer {
+            tx,
+            drained,
+            budget: Mutex::new(Budget::default()),
+            options: AutoBatchOptions::default(),
+            payload_only: false,
+            scope: std::sync::Weak::new(),
+        }));
+        (writer, rx)
+    }
+
     fn key(lane: LaneId) -> Key {
         Key {
             kind: Kind::Event,
@@ -796,12 +866,12 @@ mod tests {
     }
 
     fn reserve(
-        budget: &Arc<Mutex<Budget>>,
+        writer: &Arc<Writer>,
         count: usize,
         bytes: usize,
     ) -> (Bucket, Vec<oneshot::Receiver<BatchResult<bool>>>) {
         {
-            let mut budget = budget.lock().unwrap();
+            let mut budget = writer.budget.lock().unwrap();
             budget.count += count;
             budget.bytes += bytes * count;
         }
@@ -815,7 +885,7 @@ mod tests {
                         reply,
                         producers: None,
                         budget: Permit {
-                            budget: budget.clone(),
+                            writer: writer.clone(),
                             bytes: Some(bytes),
                         },
                     },
@@ -834,7 +904,7 @@ mod tests {
 
     #[test]
     fn frame_requests_stop_at_eight_frames() {
-        let budget = Arc::new(Mutex::new(Budget::default()));
+        let (Batcher(budget), _) = test_writer();
         let mut sealed = None;
         let limit = MAX_FRAME_REQUEST * 8;
         for _ in 0..7 {
@@ -851,7 +921,7 @@ mod tests {
 
     #[test]
     fn route_changes_keep_the_original_order() {
-        let budget = Arc::new(Mutex::new(Budget::default()));
+        let (Batcher(budget), _) = test_writer();
         let mut sealed = None;
         let limit = MAX_FRAME_REQUEST * 8;
         let (frame, _) = reserve(&budget, FRAME_COUNT, 8);
@@ -867,7 +937,7 @@ mod tests {
 
     #[test]
     fn frame_request_preserves_the_next_frame_at_the_byte_bound() {
-        let budget = Arc::new(Mutex::new(Budget::default()));
+        let (Batcher(budget), _) = test_writer();
         let mut sealed = None;
         let limit = FRAME_COUNT * 16;
         for _ in 0..2 {
@@ -883,7 +953,7 @@ mod tests {
 
     #[test]
     fn a_settled_frame_replies_and_releases_capacity_while_another_waits() {
-        let budget = Arc::new(Mutex::new(Budget::default()));
+        let (Batcher(budget), _) = test_writer();
         let (first, first_replies) = reserve(&budget, FRAME_COUNT, 32);
         let (second, mut second_replies) = reserve(&budget, FRAME_COUNT, 32);
         let flags: Vec<_> = (0..FRAME_COUNT).map(|i| i % 2 == 0).collect();
@@ -896,7 +966,7 @@ mod tests {
             Err(oneshot::error::TryRecvError::Empty)
         ));
         {
-            let budget = budget.lock().unwrap();
+            let budget = budget.budget.lock().unwrap();
             assert_eq!(
                 (budget.count, budget.bytes),
                 (FRAME_COUNT, FRAME_COUNT * 32)
@@ -910,7 +980,39 @@ mod tests {
         for mut reply in second_replies {
             assert!(Arc::ptr_eq(&reply.try_recv().unwrap().unwrap_err(), &error));
         }
-        let budget = budget.lock().unwrap();
+        let budget = budget.budget.lock().unwrap();
         assert_eq!((budget.count, budget.bytes), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn cancelled_flushes_share_one_boundary_and_live_waiters_receive_its_error() {
+        let (writer, mut rx) = test_writer();
+        for _ in 0..10_000 {
+            let mut flush = std::pin::pin!(writer.flush());
+            assert!(futures_util::poll!(&mut flush).is_pending());
+        }
+        let mut first = std::pin::pin!(writer.flush());
+        let mut second = std::pin::pin!(writer.flush());
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(rx.len(), 1);
+
+        let Some(Command::Flush(reply, owner)) = rx.recv().await else {
+            panic!("expected flush");
+        };
+        let error = Arc::new(Error::InvalidInput("publication failed"));
+        complete_flush(reply, owner, Err(error.clone()));
+        for result in [first.await, second.await] {
+            assert!(matches!(result, Err(Error::Batch(actual)) if Arc::ptr_eq(&actual, &error)));
+        }
+        assert!(writer.0.budget.lock().unwrap().flush.is_none());
+
+        let mut later = std::pin::pin!(writer.flush());
+        assert!(futures_util::poll!(&mut later).is_pending());
+        let Some(Command::Flush(reply, owner)) = rx.recv().await else {
+            panic!("expected fresh flush");
+        };
+        complete_flush(reply, owner, Ok(()));
+        assert!(later.await.is_ok());
     }
 }

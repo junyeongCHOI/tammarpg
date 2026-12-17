@@ -102,27 +102,21 @@ BEGIN
        AND (p_at IS NULL OR NOT EXISTS(SELECT FROM unnest(p_at) ts WHERE ts IS DISTINCT FROM first_at)) THEN
         -- A homogeneous batch needs only one delivery row per group.
         pack:=nextval('tammarpg.consumer_pack_id');
-        -- Only a retry needs the list of IDs that were absent.
-        BEGIN
+        -- Check the unique index before storing a body, including a large
+        -- body that would otherwise be written to TOAST on a replay.
+        WITH ins AS (
             INSERT INTO tammarpg.shared_event(event_id,lane_id,event_type,pack_id,created_at,scheduled_at,expires_at,payload,signature)
             SELECT id,p_lane,first_kind,pack,created,first_at,coalesce(first_at,created)+p_ttl,body,coalesce(sig,sha256(body))
-            FROM unnest(p_ids,p_payloads,p_signatures) a(id,body,sig) ORDER BY id;
-            inserted:=n;
-        EXCEPTION WHEN unique_violation THEN
-            WITH ins AS (
-                INSERT INTO tammarpg.shared_event(event_id,lane_id,event_type,pack_id,created_at,scheduled_at,expires_at,payload,signature)
-                SELECT id,p_lane,first_kind,pack,created,first_at,coalesce(first_at,created)+p_ttl,body,coalesce(sig,sha256(body))
-                FROM unnest(p_ids,p_payloads,p_signatures) a(id,body,sig) ORDER BY id
-                ON CONFLICT(event_id) DO NOTHING RETURNING event_id
-            ) SELECT array_agg(event_id) INTO fresh FROM ins;
-            inserted:=coalesce(cardinality(fresh),0);
-        END;
+            FROM unnest(p_ids,p_payloads,p_signatures) a(id,body,sig) ORDER BY id
+            ON CONFLICT(event_id) DO NOTHING RETURNING event_id
+        ) SELECT array_agg(event_id ORDER BY event_id) INTO fresh FROM ins;
+        inserted:=coalesce(cardinality(fresh),0);
         IF inserted>0 THEN
-            IF inserted=n THEN fresh:=p_ids; END IF;
-            INSERT INTO tammarpg.shared_pack(pack_id,event_ids) VALUES(pack,fresh);
-            INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at)
+            INSERT INTO tammarpg.shared_pack(pack_id,event_ids)
+            VALUES(pack,CASE WHEN inserted=n THEN p_ids ELSE fresh END);
+            INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id)
             SELECT pack,g.group_id,inserted,first_at IS NOT NULL,coalesce(first_at,created),
-                   coalesce(first_at,created)+p_ttl FROM tammarpg.consumer_group g
+                   coalesce(first_at,created)+p_ttl,fresh[1] FROM tammarpg.consumer_group g
             WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind));
             IF NOT FOUND THEN RAISE EXCEPTION 'no subscriber for event type %',first_kind USING ERRCODE='22023'; END IF;
         END IF;
@@ -291,13 +285,18 @@ BEGIN
         ), members AS (
             INSERT INTO tammarpg.shared_pack(pack_id,event_ids,frame_type) VALUES(pack,p_ids,p_type)
         )
-        INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at)
-        SELECT pack,g.group_id,n,p_at IS NOT NULL,due,expiry
+        INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id,batchable)
+        SELECT pack,g.group_id,n,p_at IS NOT NULL,due,expiry,
+               (SELECT id FROM unnest(p_ids) id ORDER BY id LIMIT 1),
+               n=64 AND substr(p_frame,11,4)<=int4send(1048576)
         FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(p_type));
     ELSE
-        WITH boundaries AS (
-            SELECT i,least((i-1)*64+1,n-1) lo,CASE WHEN i=total THEN n ELSE least(i*64,n-2) END hi
-            FROM generate_series(1,total) i
+        WITH boundaries AS MATERIALIZED (
+            SELECT i,lo,hi,(SELECT id FROM unnest(p_ids[lo:hi]) id ORDER BY id LIMIT 1) AS first_id,
+                   hi-lo=63 AND substr(p_frames[i],11,4)<=int4send(1048576) AS batchable
+            FROM generate_series(1,total) i CROSS JOIN LATERAL (
+                SELECT least((i-1)*64+1,n-1) lo,CASE WHEN i=total THEN n ELSE least(i*64,n-2) END hi
+            ) bounds
         ), frames AS (
             INSERT INTO tammarpg.shared_frame(frame_id,data,remaining)
             SELECT packs[i],p_frames[i],hi-lo+1 FROM boundaries
@@ -305,8 +304,8 @@ BEGIN
             INSERT INTO tammarpg.shared_pack(pack_id,event_ids,frame_type)
             SELECT packs[i],p_ids[lo:hi],p_type FROM boundaries
         )
-        INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at)
-        SELECT packs[b.i],g.group_id,b.hi-b.lo+1,p_at IS NOT NULL,due,expiry
+        INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id,batchable)
+        SELECT packs[b.i],g.group_id,b.hi-b.lo+1,p_at IS NOT NULL,due,expiry,b.first_id,b.batchable
         FROM tammarpg.consumer_group g CROSS JOIN boundaries b
         WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(p_type));
     END IF;

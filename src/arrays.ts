@@ -228,6 +228,13 @@ function offsets(count: number, data: Buffer, prefix = 0): Uint32Array {
   return starts;
 }
 
+// An exported item must not keep a whole decoded frame or a range alive.
+function copyBody(data: Buffer, start: number, end: number): Buffer {
+  const result = Buffer.allocUnsafe(end - start);
+  data.copy(result, 0, start, end);
+  return result;
+}
+
 export function decodeBlock(
   blockId: string, first: number, receipt: string, count: number,
   data: Buffer, expiresAt: Date | null, ackDueAt: Date
@@ -237,7 +244,7 @@ export function decodeBlock(
     blockId, first, receipt, count, expiresAt, ackDueAt,
     body(index) {
       checkIndex(index, count);
-      return data.subarray(starts[index], starts[index + 1] - 4);
+      return copyBody(data, starts[index], starts[index + 1] - 4);
     },
   };
 }
@@ -274,7 +281,7 @@ export function decodeScheduledBlock(
     blockId, first, receipt, count, expiresAt, ackDueAt, scheduledAt, shard,
     body(index) {
       checkIndex(index, count);
-      return data.subarray(starts[index] + prefix, starts[index + 1] - 4);
+      return copyBody(data, starts[index] + prefix, starts[index + 1] - 4);
     },
     eventId(index) {
       checkIndex(index, count);
@@ -309,8 +316,8 @@ export function bodyRange(source: Buffer, offset: number, count: number, limit: 
   return data;
 }
 
-/** Views into one snapshot, with the same element bounds as PostgreSQL bytea[]. */
-export function unpackBodies(data: Buffer, framed = false): Buffer[] {
+/** Keep internal views only until the payloads leave the decoder. */
+export function unpackBodies(data: Buffer, framed = false, delivered = 0): Buffer[] {
   if (data.length < HEADER || data.readInt32BE(16) !== 1) throw new Error('Invalid array bounds');
   const count = data.readInt32BE(12);
   if (framed && (count < 2 || count > 64)) throw new Error('Invalid frame count');
@@ -319,7 +326,7 @@ export function unpackBodies(data: Buffer, framed = false): Buffer[] {
   let pos = HEADER;
   for (let i = 0; i < count; i++) {
     const end = bodyEnd(data, pos, 0);
-    bodies[i] = data.subarray(pos + 4, end);
+    bodies[i] = delivered >= count ? copyBody(data, pos + 4, end) : data.subarray(pos + 4, end);
     pos = end;
   }
   if (pos !== data.length) throw new Error('Trailing bytes in bytea[]');

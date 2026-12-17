@@ -275,6 +275,29 @@ pub(crate) fn pack(
     Ok(Some(frames))
 }
 
+pub(crate) fn compact_frame(wire: &[u8], removed: i64) -> Result<Option<Vec<u8>>> {
+    let options = CompressionOptions {
+        threshold_bytes: 0,
+        min_savings_bytes: 0,
+        ..Default::default()
+    };
+    let frame = Decoder::new(Compression::Shared, options).frame(wire)?;
+    let mut raw = Vec::with_capacity(frame.data.len());
+    raw.extend_from_slice(&frame.data[..20]);
+    for (i, range) in frame.ranges.into_iter().enumerate() {
+        if removed & (1 << i) != 0 {
+            raw.put_i32(0);
+        } else {
+            raw.extend_from_slice(&frame.data[range.start - 4..range.end]);
+        }
+    }
+    let mut encoder = Encoder::new(Compression::Shared, options);
+    Ok(encoder
+        .compress(&raw, 0)?
+        .map(|body| envelope(1, raw.len(), &body))
+        .filter(|body| body.len() < wire.len()))
+}
+
 pub(crate) struct Decoder {
     mode: Compression,
     options: CompressionOptions,

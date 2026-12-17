@@ -364,7 +364,30 @@ func (c *PayloadCodec) decodeFrame(wire []byte, frame *frameBodies) error {
 	return nil
 }
 
+func compactFrame(wire []byte, removed int64) ([]byte, error) {
+	var f frameBodies
+	codec := PayloadCodec{max: maxPayloadBytes, frameEncoder: encoders[zstd.SpeedFastest]}
+	if err := codec.decodeFrame(wire, &f); err != nil {
+		return nil, err
+	}
+	var events [frameMembers]Event
+	for i, body := range f.bodies[:f.count] {
+		if removed&(1<<i) == 0 {
+			events[i].Payload = body
+		}
+	}
+	next, _ := codec.encodeArray(events[:f.count], nil, 0)
+	if len(next) >= len(wire) {
+		return nil, nil
+	}
+	return next, nil
+}
+
 func (c *PayloadCodec) encodeFrame(events []Event, scratch []byte) (wire, spare []byte) {
+	return c.encodeArray(events, scratch, max(c.savings, 36*len(events)+1))
+}
+
+func (c *PayloadCodec) encodeArray(events []Event, scratch []byte, savings int) (wire, spare []byte) {
 	size := arrayHeader + 4*len(events)
 	for _, event := range events {
 		if len(event.Payload) > maxPayloadBytes-size {
@@ -384,5 +407,5 @@ func (c *PayloadCodec) encodeFrame(events []Event, scratch []byte) (wire, spare 
 		raw = binary.BigEndian.AppendUint32(raw, uint32(len(event.Payload)))
 		raw = append(raw, event.Payload...)
 	}
-	return c.compressWith(raw, max(c.savings, 36*len(events)+1), c.frameEncoder), scratch
+	return c.compressWith(raw, savings, c.frameEncoder), scratch
 }

@@ -135,7 +135,7 @@ type Queue struct {
 	legacyReader, legacyAcker atomic.Bool
 
 	mu               sync.Mutex
-	lanes            map[*BufferedLane]struct{}
+	lanes            map[*BufferedLane]int // Active producer batchers and range handlers.
 	processing       sync.WaitGroup
 	stopping, closed chan struct{}
 	closeErr         error
@@ -253,6 +253,34 @@ func (q *Queue) buffers() []*BufferedLane {
 		lanes = append(lanes, lane)
 	}
 	return lanes
+}
+
+func (q *Queue) beginBuffer(lane *BufferedLane) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	select {
+	case <-q.stopping:
+		return false
+	default:
+	}
+	if q.lanes == nil {
+		q.lanes = make(map[*BufferedLane]int)
+	}
+	q.lanes[lane]++
+	return true
+}
+
+func (q *Queue) endBuffer(lane *BufferedLane) {
+	q.mu.Lock()
+	if remaining := q.lanes[lane] - 1; remaining > 0 {
+		q.lanes[lane] = remaining
+	} else {
+		delete(q.lanes, lane)
+		if len(q.lanes) == 0 {
+			q.lanes = nil
+		}
+	}
+	q.mu.Unlock()
 }
 
 // Flush dispatches accepted automatic and buffered writes and waits for their commits.

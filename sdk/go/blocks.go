@@ -1,6 +1,7 @@
 package tammarpg
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -57,7 +58,7 @@ func (b *Block) EventID(i int) (UUID, bool) {
 	return UUID(b.data[b.offsets[i]:]), true
 }
 
-// Body lazily decompresses a message. Treat the returned slice as read-only.
+// Body lazily decompresses a message. The read-only slice can outlive its block.
 func (b *Block) Body(i int) ([]byte, error) {
 	if b == nil || i >= len(b.offsets)-1 {
 		return nil, errFrame
@@ -71,7 +72,13 @@ func (b *Block) Body(i int) ([]byte, error) {
 	}
 	raw := b.data[start:end:end]
 	if !marked(raw) || b.codec.mode == Raw {
-		return raw, b.codec.CheckSize(raw)
+		if err := b.codec.CheckSize(raw); err != nil {
+			return nil, err
+		}
+		if b.Count > 1 {
+			raw = bytes.Clone(raw)
+		}
+		return raw, nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -82,6 +89,9 @@ func (b *Block) Body(i int) ([]byte, error) {
 		return body, nil
 	}
 	body, err := b.codec.Decode(raw)
+	if err == nil && b.Count > 1 && raw[9] == wireEscaped {
+		body = bytes.Clone(body)
+	}
 	b.decoded[i] = body
 	return body, err
 }

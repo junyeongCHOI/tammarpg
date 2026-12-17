@@ -104,7 +104,25 @@ func (q *Queue) ResumeGroup(ctx context.Context, key string) error {
 }
 
 func (q *Queue) MaintainConsumerEvents(ctx context.Context, max int) (int, error) {
-	return q.count(ctx, "SELECT tammarpg.maintain_consumer_events($1)", max)
+	var changed int
+	var id, mask *int64
+	var wire []byte
+	err := q.pool.QueryRow(ctx, "SELECT * FROM tammarpg.maintain_event_frames($1)", max).Scan(&changed, &id, &mask, &wire)
+	if code := sqlState(err); code == "42883" || code == "42501" {
+		return q.count(ctx, "SELECT tammarpg.maintain_consumer_events($1)", max)
+	}
+	if err != nil || id == nil {
+		return changed, err
+	}
+	next, err := compactFrame(wire, *mask)
+	if err != nil {
+		return changed, err
+	}
+	saved, err := q.count(ctx, "SELECT tammarpg.compact_event_frame($1,$2,$3)", *id, *mask, next)
+	if changed == 0 {
+		changed = saved
+	}
+	return changed, err
 }
 
 func rateWindow(seconds int32) int32 {

@@ -5,7 +5,7 @@ from inspect import isawaitable
 from typing import Self, cast
 from uuid import UUID
 
-from ._base import ACK_TIMEOUT
+from ._base import ACK_TIMEOUT, detached_error
 from ._batches import AutoBatchOptions, Batcher, Bucket, Key, positions_mask
 from ._blocks import BlockQueue, _time
 
@@ -28,7 +28,7 @@ class BufferedLane:
         self._ttl = ttl
         self._timeout = timeout
         self._active: asyncio.Task[int] | None = None
-        self._closing: asyncio.Task[None] | None = None
+        self._closing: asyncio.Task[BaseException | None] | None = None
         options = AutoBatchOptions(max_items, max_wait, (1 << 30) - (1 << 20),
                                    max_items * 4 if max_pending is None else max_pending, max_pending_bytes)
         self._batch = Batcher(options, self._submit)
@@ -114,9 +114,11 @@ class BufferedLane:
     async def close(self) -> None:
         if self._closing is None:
             self._closing = asyncio.create_task(self._drain())
-        await asyncio.shield(self._closing)
+        error = await asyncio.shield(self._closing)
+        if error is not None:
+            raise detached_error(error)
 
-    async def _drain(self) -> None:
+    async def _drain(self) -> BaseException | None:
         try:
             operations: list[Awaitable[object]] = [self.flush()]
             if self._active is not None:
@@ -124,6 +126,9 @@ class BufferedLane:
             results = await asyncio.gather(*operations, return_exceptions=True)
             errors = [error for error in results if isinstance(error, BaseException)]
             if errors:
-                raise BaseExceptionGroup("buffered lane close failed", errors)
+                return detached_error(BaseExceptionGroup("buffered lane close failed", errors))
+            return None
+        except BaseException as error:
+            return detached_error(error)
         finally:
             self._queue._buffered.discard(self)

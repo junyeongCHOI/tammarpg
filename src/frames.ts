@@ -1,7 +1,7 @@
 import { HEADER, bodyDigests, bodyRange, byteaArray, eventTimestamps, textArray, timestamp, unpackBodies, uuidArray } from './arrays.js';
 import { frameReceiptSuffixes, type DeliveredEvent, type DeliveryRow } from './events.js';
 import type { Batch, BatchResult } from './auto-batch.js';
-import { FrameCodec, frameParameter, type CompressedFrame, type PayloadCodec, type CompressionOptions } from './codec.js';
+import { FrameCodec, frameParameter, type CompressedFrame, PayloadCodec, type CompressionOptions } from './codec.js';
 
 // The compact query returns either whole frames or ordinary deliveries, never both.
 export type FrameRow = [null, string, null, string, number, Date | null, Date | null, Date,
@@ -16,6 +16,19 @@ type Submit = (name: string, text: string, args: unknown[]) => Promise<boolean[]
 // Custom pg parsers may return a non-Date. Clone only mutable Date objects.
 function copyDate(value: Date): Date {
   return value instanceof Date ? new Date(value.getTime()) : value;
+}
+
+// Maintenance is database-wide and independent of the caller's codec settings.
+export function compactFrame(wire: Buffer, removed: bigint): Buffer | null {
+  const codec = new PayloadCodec({ thresholdBytes: 0, minSavingsBytes: 0 });
+  const bodies = unpackBodies(codec.decodeFrame(wire), true);
+  const empty = Buffer.alloc(0);
+  for (let i = 0; i < bodies.length; i++) {
+    if (removed & (1n << BigInt(i))) bodies[i] = empty;
+  }
+  const raw = byteaArray(bodies);
+  const next = codec.encode(raw);
+  return next !== raw && next.length < wire.length ? next : null;
 }
 
 export class EventFrames {
@@ -149,8 +162,8 @@ export class EventFrames {
       [...args, digests ?? bodyDigests([b.bodies], count)]);
   }
 
-  private read(data: unknown): Buffer[] {
-    const bodies = unpackBodies(this.frame.decodeFrame(data as Buffer), true);
+  private read(data: unknown, delivered = 64): Buffer[] {
+    const bodies = unpackBodies(this.frame.decodeFrame(data as Buffer), true, delivered);
     for (const body of bodies) this.codec.checkSize(body);
     return bodies;
   }
@@ -188,7 +201,7 @@ export class EventFrames {
     }
     if (first != null && rows[0][offset + 2] != null &&
         rows.every((r, i) => r[offset] === first && r[offset + 1] === i && (!i || r[offset + 2] == null))) {
-      const bodies = this.read(rows[0][offset + 2]);
+      const bodies = this.read(rows[0][offset + 2], rows.length);
       if (rows.length > bodies.length) throw new Error('Missing frame member');
       for (let i = 0; i < rows.length; i++) {
         rows[i][2] = rows.length === bodies.length ? bodies[i] : Buffer.from(bodies[i]);
@@ -216,7 +229,7 @@ export class EventFrames {
     }
     if (!frames) return;
     for (const {wire, members} of frames.values()) {
-      const bodies = this.read(wire);
+      const bodies = this.read(wire, members.length);
       const seen = new Uint8Array(bodies.length);
       for (const row of members) {
         const index = row[offset + 1];

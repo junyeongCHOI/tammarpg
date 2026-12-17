@@ -7,6 +7,7 @@ from tammarpg import AutoBatchOptions, Event, Queue
 COUNT = 128
 BATCH = 64
 EVENT_TYPE = "interop.binary"
+RETAINED_INDEX = 47
 
 
 def event_id(lane, index):
@@ -22,6 +23,17 @@ async def run(mode, lane, group=None):
     lane = int(lane)
     options = AutoBatchOptions(max_items=BATCH, max_wait=1) if mode == "auto" else False
     async with await Queue.connect(auto_batch=options) as queue:
+        if mode == "compact-and-recover":
+            assert await queue.maintain_consumer_events() == 1
+            retained_id = event_id(lane, RETAINED_INDEX)
+            assert await queue.redrive_events(lane, group, [retained_id]) == 1
+            (item,) = await queue.consume_events(lane, group, 1)
+            assert item.event_id == retained_id
+            assert item.type == EVENT_TYPE and item.attempt == 1
+            assert item.payload == payload(RETAINED_INDEX)
+            assert await queue.ack_events(lane, group, [item.receipt]) == 1
+            return
+
         if mode == "read":
             seen = set()
             while len(seen) < COUNT:

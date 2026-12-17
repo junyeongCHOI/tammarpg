@@ -47,20 +47,10 @@ struct Buffered {
 
 #[derive(Default)]
 pub(crate) struct Scope {
-    lanes: Mutex<Vec<Weak<Buffered>>>,
-    batches: Mutex<Vec<Weak<Writer>>>,
+    batches: Mutex<HashMap<usize, Weak<Writer>>>,
     pub(crate) stop: CancellationToken,
     pub(crate) handlers: RwLock<()>,
     pub(crate) writes: RwLock<()>,
-}
-
-// Reclaim dropped handles when growing, without scanning all live lanes on every insert.
-fn register<T>(entries: &mut Vec<Weak<T>>, value: &Arc<T>) {
-    if entries.len() == entries.capacity() {
-        entries.retain(|entry| entry.strong_count() != 0);
-        entries.reserve(entries.len().max(4));
-    }
-    entries.push(Arc::downgrade(value));
 }
 
 impl Scope {
@@ -69,42 +59,34 @@ impl Scope {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        register(&mut batches, &batch.0);
+        batches.insert(Arc::as_ptr(&batch.0) as usize, Arc::downgrade(&batch.0));
         Ok(())
     }
 
-    async fn drain(&self, closing: bool) -> Result<()> {
-        enum Work {
-            Buffer(BufferedLane),
-            Batch(Batcher),
+    pub(crate) fn unregister(&self, writer: &Writer) {
+        let mut batches = self.batches.lock().expect("writer registry poisoned");
+        batches.remove(&(std::ptr::from_ref(writer) as usize));
+        if batches.capacity() > 64 && batches.len() < batches.capacity() / 4 {
+            batches.shrink_to_fit();
         }
-        let mut active = {
-            let mut lanes = self.lanes.lock().expect("buffered lanes poisoned");
-            lanes.retain(|lane| lane.strong_count() != 0);
-            lanes
-                .iter()
+    }
+
+    async fn drain(&self, closing: bool) -> Result<()> {
+        let active = {
+            let batches = self.batches.lock().expect("writer registry poisoned");
+            batches
+                .values()
                 .filter_map(Weak::upgrade)
-                .map(|lane| Work::Buffer(BufferedLane(lane)))
+                .map(Batcher)
                 .collect::<Vec<_>>()
         };
-        {
-            let mut batches = self.batches.lock().expect("writer registry poisoned");
-            batches.retain(|batch| batch.strong_count() != 0);
-            active.extend(
-                batches
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .map(|batch| Work::Batch(Batcher(batch))),
-            );
-        }
         let mut pending: FuturesUnordered<_> = active
             .into_iter()
-            .map(|work| async move {
-                match (closing, work) {
-                    (true, Work::Buffer(lane)) => lane.close().await,
-                    (false, Work::Buffer(lane)) => lane.flush().await,
-                    (true, Work::Batch(batch)) => batch.close().await,
-                    (false, Work::Batch(batch)) => batch.flush().await,
+            .map(|batch| async move {
+                if closing {
+                    batch.close().await
+                } else {
+                    batch.flush().await
                 }
             })
             .collect();
@@ -148,7 +130,6 @@ impl Queue {
         options.batch.check()?;
         options.ttl.map(Interval::positive).transpose()?;
         Interval::positive(options.timeout)?;
-        let mut lanes = self.scope.lanes.lock().expect("buffered lanes poisoned");
         if self.scope.stop.is_cancelled() {
             return Err(Error::Closed);
         }
@@ -161,7 +142,6 @@ impl Queue {
             closed: AtomicBool::new(false),
             processing: AsyncMutex::new(()),
         });
-        register(&mut lanes, &buffered);
         Ok(BufferedLane(buffered))
     }
 }
@@ -222,6 +202,7 @@ impl BufferedLane {
             .processing
             .try_lock()
             .map_err(|_| Error::InvalidInput("a buffered receive is already in progress"))?;
+        let _handler = lane.queue.scope.handlers.read().await;
         if lane.closed.load(Ordering::Acquire) || lane.queue.scope.stop.is_cancelled() {
             return Err(Error::Closed);
         }

@@ -87,7 +87,7 @@ pub(crate) struct SingleCalls {
 pub(crate) struct SingleSlot<'a> {
     calls: &'a SingleCalls,
     key: Key,
-    gate: Arc<Semaphore>,
+    gate: Option<Arc<Semaphore>>,
     permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -114,11 +114,13 @@ impl SingleCalls {
         let mut slot = SingleSlot {
             calls: self,
             key,
-            gate,
+            gate: Some(gate),
             permit: None,
         };
         slot.permit = Some(
             slot.gate
+                .as_ref()
+                .expect("registered single-call gate")
                 .clone()
                 .acquire_owned()
                 .await
@@ -132,8 +134,40 @@ impl Drop for SingleSlot<'_> {
     fn drop(&mut self) {
         drop(self.permit.take());
         let mut gates = self.calls.gates.lock().expect("single-call gates poisoned");
-        if Arc::strong_count(&self.gate) == 1 {
+        // Release this reference before releasing the registry lock. A concurrent
+        // drop can then observe that its reference really is the remaining one.
+        drop(self.gate.take());
+        if gates
+            .get(&self.key)
+            .is_some_and(|gate| gate.strong_count() == 0)
+        {
             gates.remove(&self.key);
+            if gates.capacity() > 64 && gates.len() < gates.capacity() / 4 {
+                gates.shrink_to_fit();
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_single_slots_release_their_gate_key() {
+        let calls = Arc::new(SingleCalls::new(2));
+        for lane in 0..200 {
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let task = |calls: Arc<SingleCalls>, barrier: Arc<tokio::sync::Barrier>| async move {
+                let slot = calls.acquire(Key::Publish(lane)).await.unwrap();
+                barrier.wait().await;
+                drop(slot);
+            };
+            let a = tokio::spawn(task(calls.clone(), barrier.clone()));
+            let b = tokio::spawn(task(calls.clone(), barrier));
+            a.await.unwrap();
+            b.await.unwrap();
+        }
+        assert!(calls.gates.lock().unwrap().is_empty());
     }
 }

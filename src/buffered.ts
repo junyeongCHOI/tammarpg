@@ -1,4 +1,5 @@
 import { readId, type Block } from './arrays.js';
+import type { PublicationBudget } from './auto-batch.js';
 
 export interface BufferedOptions {
   maxItems?: number;
@@ -19,6 +20,8 @@ interface Transport {
   failItem(block: Block, index: number, reason: string): Promise<boolean>;
   decode?(body: Buffer): Buffer;
   detach(): void;
+  attach?(): void;
+  budget?: PublicationBudget;
 }
 
 interface Pending {
@@ -70,7 +73,20 @@ export class BufferedLane {
     if (this.pending >= this.maxPending || this.pendingBytes + payload.length > this.maxPendingBytes) {
       return Promise.reject(new RangeError('Buffered lane capacity exceeded'));
     }
-    const copy = Buffer.from(payload);
+    const charge = payload.length + 24;
+    let copy: Buffer;
+    try {
+      this.transport.budget?.admit(1, charge);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    try {
+      copy = Buffer.from(payload);
+    } catch (error) {
+      this.transport.budget?.release(1, charge);
+      return Promise.reject(error);
+    }
+    if (this.pending === 0) this.transport.attach?.();
     this.pending++;
     this.pendingBytes += copy.length;
     this.queuedBytes += copy.length;
@@ -124,6 +140,8 @@ export class BufferedLane {
     } finally {
       this.pending -= entries.length;
       this.pendingBytes -= bytes;
+      this.transport.budget?.release(entries.length, bytes + 24 * entries.length);
+      if (this.transport.attach && !this.pending && !this.active) this.transport.detach();
     }
   }
 
@@ -140,11 +158,13 @@ export class BufferedLane {
     if (this.closing) throw new Error('Buffered lane closed');
     if (this.active) throw new Error('A receive is already in progress on this lane');
     if (typeof handler !== 'function') throw new TypeError('Expected a message handler');
+    this.transport.attach?.();
     this.active = this.handleRange(handler);
     try {
       return await this.active;
     } finally {
       this.active = undefined;
+      if (this.transport.attach && !this.pending) this.transport.detach();
     }
   }
 

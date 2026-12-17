@@ -219,8 +219,33 @@ impl Queue {
 
     pub async fn maintain_consumer_events(&self, limit: i32) -> Result<i32> {
         check_limit(limit, 50_000)?;
-        self.scalar("SELECT tammarpg.maintain_consumer_events($1)", &[&limit])
+        let row = match self
+            .row(
+                "SELECT * FROM tammarpg.maintain_event_frames($1)",
+                &[&limit],
+            )
             .await
+        {
+            Err(e) if missing_compact_function(&e) => {
+                return self
+                    .scalar("SELECT tammarpg.maintain_consumer_events($1)", &[&limit])
+                    .await;
+            }
+            other => other?,
+        };
+        let changed: i32 = row.try_get(0)?;
+        let Some(id) = row.try_get::<_, Option<i64>>(1)? else {
+            return Ok(changed);
+        };
+        let removed: i64 = row.try_get(2)?;
+        let data = wire::compact_frame(row.try_get(3)?, removed)?;
+        let saved: i32 = self
+            .scalar(
+                "SELECT tammarpg.compact_event_frame($1,$2,$3)",
+                &[&id, &removed, &data],
+            )
+            .await?;
+        Ok(changed.max(saved))
     }
 }
 

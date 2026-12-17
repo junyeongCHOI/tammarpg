@@ -51,17 +51,12 @@ func (q *Queue) buffered(lane int64, at *time.Time, o BufferedOptions) (*Buffere
 		return nil, err
 	}
 	l := &BufferedLane{b: b, lane: lane, at: at, ttl: o.TTL, timeout: o.Timeout}
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	b.owner = l
 	select {
 	case <-q.stopping:
 		return nil, ErrClosed
 	default:
 	}
-	if q.lanes == nil {
-		q.lanes = make(map[*BufferedLane]struct{})
-	}
-	q.lanes[l] = struct{}{}
 	return l, nil
 }
 
@@ -93,7 +88,7 @@ func (l *BufferedLane) startClose() {
 	l.closed = make(chan struct{})
 	pending := l.b.submit(nil, true)
 	if l.active == nil && len(pending) == 0 {
-		l.detach()
+		close(l.closed)
 		return
 	}
 	go func(active chan struct{}) {
@@ -102,16 +97,9 @@ func (l *BufferedLane) startClose() {
 			<-active
 			l.closeErr = errors.Join(l.closeErr, l.processErr)
 		}
-		l.detach()
+		l.processErr = nil
+		close(l.closed)
 	}(l.active)
-}
-
-func (l *BufferedLane) detach() {
-	q := l.b.q
-	q.mu.Lock()
-	delete(q.lanes, l)
-	q.mu.Unlock()
-	close(l.closed)
 }
 
 // Process settles the whole range on success, or each item independently on error.
@@ -133,14 +121,21 @@ func (l *BufferedLane) Process(ctx context.Context, handle func(context.Context,
 		l.mu.Unlock()
 		return 0, errors.New("a receive is already in progress")
 	}
+	if !l.b.q.beginBuffer(l) {
+		l.mu.Unlock()
+		return 0, ErrClosed
+	}
 	l.active = make(chan struct{})
 	l.mu.Unlock()
 	defer func() {
 		l.mu.Lock()
-		l.processErr = err
+		if l.closed != nil {
+			l.processErr = err
+		}
 		close(l.active)
 		l.active = nil
 		l.mu.Unlock()
+		l.b.q.endBuffer(l)
 	}()
 
 	q := l.b.q

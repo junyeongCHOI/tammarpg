@@ -48,15 +48,15 @@ BEGIN
         PERFORM set_config('enable_bitmapscan','off',true);
     END IF;
     -- Use a fixed cutoff for planning and recheck it against newly prepared hours.
-    SELECT least(min(h.starts_at),date_trunc('hour',statement_timestamp())) INTO cutoff FROM tammarpg.s1_hour h;
+    cutoff:=date_trunc('hour',statement_timestamp());
     WITH todo AS MATERIALIZED (
         SELECT j.ctid AS pos
         FROM tammarpg.s1_job j
         WHERE (p_after IS NULL OR j.ctid>p_after)
           AND (j.acked_at IS NOT NULL OR (j.receipt IS NULL AND j.expired AND j.expires_at<=statement_timestamp()))
-          AND (j.slot<cutoff OR (j.slot='infinity' AND j.trimmed))
-          AND ((j.slot='infinity' AND j.trimmed) OR j.slot<(
-              SELECT least(min(h.starts_at),date_trunc('hour',statement_timestamp())) FROM tammarpg.s1_hour h
+          AND NOT j.unordered_v7 AND (j.slot<cutoff OR j.trimmed)
+          AND (j.trimmed OR NOT EXISTS (
+              SELECT FROM tammarpg.s1_hour h WHERE h.starts_at=date_trunc('hour',j.slot)
           ))
         LIMIT p_limit FOR UPDATE OF j SKIP LOCKED
     ), closed AS (
@@ -104,6 +104,34 @@ RETURNS integer LANGUAGE sql SET search_path=pg_catalog,pg_temp AS $$
     SELECT c.moved FROM tammarpg._compact_s1_chunk(p_limit,NULL) c
 $$;
 
+-- A future-skewed key stays under the active primary key. That key still
+-- validates retries and late ACKs without influencing the ordered replay fence.
+CREATE FUNCTION tammarpg.prune_s1_unordered_history(p_hours integer,p_limit integer)
+RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' AS $$
+DECLARE n integer;
+BEGIN
+    IF p_hours IS NULL OR p_hours NOT BETWEEN 24 AND 876000
+       OR p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 10000 THEN
+        RAISE invalid_parameter_value;
+    END IF;
+    WITH old AS MATERIALIZED (
+        SELECT j.event_id FROM tammarpg.s1_job j
+        WHERE j.unordered_v7
+          AND greatest(j.created_at,coalesce(j.acked_at,j.expires_at))<
+              date_trunc('hour',statement_timestamp())-make_interval(hours=>p_hours)
+          AND (j.acked_at IS NOT NULL OR (j.receipt IS NULL AND j.expired))
+          AND (j.trimmed OR (j.slot<>'infinity' AND NOT EXISTS (
+              SELECT FROM tammarpg.s1_hour h WHERE h.starts_at=date_trunc('hour',j.slot))))
+        ORDER BY greatest(j.created_at,coalesce(j.acked_at,j.expires_at))
+        LIMIT p_limit FOR UPDATE SKIP LOCKED
+    )
+    DELETE FROM tammarpg.s1_job j USING old o WHERE j.event_id=o.event_id;
+    GET DIAGNOSTICS n=ROW_COUNT;
+    RETURN n;
+END
+$$;
+REVOKE ALL ON FUNCTION tammarpg.prune_s1_unordered_history(integer,integer) FROM PUBLIC;
+
 -- Repeat full cleanup chunks within budget. Stop on an unsuccessful DROP.
 CREATE PROCEDURE tammarpg.maintain_s1_bodies(p_keep integer,p_keep_all boolean)
 LANGUAGE plpgsql AS $$
@@ -111,6 +139,7 @@ DECLARE
     stop_at timestamptz:=clock_timestamp()+interval '8 seconds';
     n integer;
     saved integer;
+    retired boolean;
 BEGIN
     IF p_keep IS NULL OR p_keep NOT BETWEEN 0 AND 87600 OR p_keep_all IS NULL
        OR current_setting('transaction_isolation')<>'read committed' THEN
@@ -123,9 +152,15 @@ BEGIN
         PERFORM pg_sleep(0.002);
     END LOOP;
     LOOP
-        SELECT r.preserved INTO saved FROM tammarpg.retire_s1_hour(p_keep,2000) r;
+        SELECT r.preserved,r.dropped INTO saved,retired FROM tammarpg.retire_s1_hour(p_keep,2000) r;
         COMMIT;
-        EXIT WHEN coalesce(saved,0)=0 OR clock_timestamp()>=stop_at;
+        EXIT WHEN (coalesce(saved,0)=0 AND NOT coalesce(retired,false)) OR clock_timestamp()>=stop_at;
+        PERFORM pg_sleep(0.002);
+    END LOOP;
+    LOOP
+        n:=tammarpg.prune_s1_future_bodies(p_keep,5000);
+        COMMIT;
+        EXIT WHEN n<5000 OR clock_timestamp()>=stop_at;
         PERFORM pg_sleep(0.002);
     END LOOP;
     IF p_keep_all THEN
@@ -166,6 +201,9 @@ DECLARE
     chunk integer:=5000;
     peak integer:=0;
     transferred integer;
+    unordered_count integer;
+    more_unordered boolean:=true;
+    retired boolean;
     after_pos tid;
     next_pos tid;
     trimmed integer:=0;
@@ -193,19 +231,40 @@ BEGIN
         peak:=greatest(peak,chunk);
         rounds:=rounds+1;
         IF more_cold THEN
-            trimmed:=tammarpg.prune_s1_cold(p_keep_hours,chunk);
+            BEGIN
+                trimmed:=tammarpg.prune_s1_cold(p_keep_hours,chunk);
+            EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+                trimmed:=0;
+                RAISE WARNING 'S1 fallback body cleanup deferred by a concurrent transaction';
+            END;
             COMMIT;
             more_cold:=trimmed=chunk;
             pruned_total:=pruned_total+trimmed;
         END IF;
-        SELECT c.moved,c.next_pos INTO transferred,next_pos
-        FROM tammarpg._compact_s1_chunk(chunk,after_pos) c;
+        BEGIN
+            SELECT c.moved,c.next_pos INTO transferred,next_pos
+            FROM tammarpg._compact_s1_chunk(chunk,after_pos) c;
+        EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+            transferred:=0;
+            RAISE WARNING 'S1 history compaction deferred by a concurrent transaction';
+        END;
         COMMIT;
         moved_total:=moved_total+transferred;
+        IF more_unordered THEN
+            BEGIN
+                unordered_count:=tammarpg.prune_s1_unordered_history(p_history_hours,least(chunk,10000));
+            EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+                unordered_count:=0;
+                RAISE WARNING 'Unordered S1 history cleanup deferred by a concurrent transaction';
+            END;
+            COMMIT;
+            more_unordered:=unordered_count>=chunk;
+            pruned_total:=pruned_total+unordered_count;
+        END IF;
         -- A short hinted scan never proves the earlier pages are empty.
         -- Revisit the prefix once without a cursor, including any skipped
         -- locks or physical positions reused by other transactions.
-        EXIT WHEN transferred<chunk AND NOT more_cold AND after_pos IS NULL;
+        EXIT WHEN transferred<chunk AND NOT more_cold AND NOT more_unordered AND after_pos IS NULL;
         after_pos:=CASE WHEN transferred=chunk AND p_batches=0 THEN next_pos END;
         IF p_batches>0 THEN
             EXIT WHEN rounds>=p_batches;
@@ -228,8 +287,17 @@ BEGIN
             PERFORM pg_sleep(least(0.01,greatest(0.001,cost_ms/10000.0))::double precision);
         END IF;
     END LOOP;
-    PERFORM * FROM tammarpg.retire_s1_history_hour(p_history_hours);
-    COMMIT;
+    -- The floor is monotonic. Retire only consecutive oldest hours, with a
+    -- separate transaction for each drop so each exclusive lock stays short.
+    LOOP
+        BEGIN
+            SELECT r.dropped INTO retired FROM tammarpg.retire_s1_history_hour(p_history_hours) r;
+        EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+            retired:=false;
+        END;
+        COMMIT;
+        EXIT WHEN NOT coalesce(retired,false) OR clock_timestamp()>=started+interval '42 seconds';
+    END LOOP;
 
     IF p_batches=0 THEN
         INSERT INTO tammarpg.s1_compaction(finished_at,elapsed_ms,batches,moved,pruned,peak_chunk,next_chunk,budget_hit)

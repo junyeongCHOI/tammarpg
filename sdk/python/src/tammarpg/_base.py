@@ -1,8 +1,9 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from copy import copy
 from datetime import timedelta
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 from typing import TYPE_CHECKING, Any
 
 import asyncpg
@@ -16,14 +17,48 @@ if TYPE_CHECKING:
 ACK_TIMEOUT = timedelta(minutes=15)
 
 
+def detached_error(error: BaseException) -> BaseException:
+    """Keep the error details without the traceback frames of a finished operation."""
+    copies: dict[int, BaseException] = {}
+    pending: list[tuple[BaseException, BaseException]] = []
+
+    def clone(original: BaseException) -> BaseException:
+        match = copies.get(id(original))
+        if match is not None:
+            return match
+        if isinstance(original, BaseExceptionGroup):
+            result = original.derive(tuple(clone(child) for child in original.exceptions))
+        else:
+            try:
+                result = copy(original)
+            except Exception:
+                result = RuntimeError(str(original))
+        if result is original or not isinstance(result, BaseException):
+            result = RuntimeError(str(original))
+        copies[id(original)] = result
+        pending.append((original, result))
+        return result
+
+    detached = clone(error)
+    # Cloning containment before connecting causes handles cyclic exception chains.
+    for original, result in pending:
+        result.__traceback__ = None
+        result.__cause__ = clone(original.__cause__) if original.__cause__ is not None else None
+        result.__context__ = clone(original.__context__) if original.__context__ is not None else None
+        result.__suppress_context__ = original.__suppress_context__
+        if hasattr(original, "__notes__"):
+            result.__notes__ = list(original.__notes__)
+    return detached
+
+
 class QueueBase:
     _pool: asyncpg.Pool
     _codec: Codec
     _auto: Batcher | None
     _fast: bool
     _write: Callable[..., Awaitable[Any]]
-    _buffered: set["BufferedLane"]
-    _closing: asyncio.Task[None] | None
+    _buffered: WeakSet["BufferedLane"]
+    _closing: asyncio.Task[BaseException | None] | None
     _active: int
     _drained: asyncio.Event
     _concurrency: int

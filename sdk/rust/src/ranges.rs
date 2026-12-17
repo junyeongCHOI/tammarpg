@@ -35,7 +35,11 @@ impl Block {
 
     pub(crate) fn body_with(&self, index: usize, decoder: &mut wire::Decoder) -> Result<Bytes> {
         let span = self.range(index)?;
-        decoder.owned(self.data.slice(span.start + self.prefix..span.end))
+        let payload = span.start + self.prefix..span.end;
+        if self.count() == 1 {
+            return decoder.owned(self.data.slice(payload));
+        }
+        decoder.payload(&self.data[payload])
     }
 
     /// Fixed blocks have range-relative offsets instead of per-event UUIDs.
@@ -56,6 +60,32 @@ impl Block {
         self.first
             .checked_add(index as i32)
             .ok_or(Error::InvalidInput("invalid item offset"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_body_has_independent_storage() {
+        let block = Block {
+            id: Uuid::new_v4(),
+            first: 0,
+            receipt: Uuid::new_v4(),
+            expires_at: None,
+            ack_due_at: DateTime::UNIX_EPOCH,
+            scheduled_at: None,
+            shard: None,
+            data: Bytes::copy_from_slice(b"firstsecond"),
+            ranges: vec![0..5, 5..11],
+            prefix: 0,
+            compression: Compression::Off,
+            codec: CompressionOptions::default(),
+        };
+        let payload = block.body(0).unwrap();
+        assert_eq!(payload.as_ref(), b"first");
+        assert_ne!(payload.as_ptr(), block.data.as_ptr());
     }
 }
 

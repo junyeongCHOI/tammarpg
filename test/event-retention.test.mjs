@@ -1,0 +1,176 @@
+import assert from 'node:assert/strict'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import test from 'node:test'
+import pg from 'pg'
+
+// Use a dedicated database with sql/install.sql already applied.
+const database = process.env.TAMMARPG_EVENT_RETENTION_DATABASE
+const modulePath = name => process.versions.bun ? `../src/${name}.ts` : `../dist/${name}.js`
+const { byteaArray } = await import(modulePath('arrays'))
+const { FrameCodec } = await import(modulePath('codec'))
+
+const first = async (db, sql, values) => (await db.query(sql, values)).rows[0]
+const value = async (db, sql, values) => Object.values(await first(db, sql, values))[0]
+const count = (db, sql, values) => value(db, sql, values).then(Number)
+const connection = () => new pg.Client({ database })
+
+async function lane(db, groups) {
+  const id = randomBytes(5).readUIntBE(0, 5)
+  await db.query('INSERT INTO tammarpg.lane(lane_id) VALUES($1)', [id])
+  for (const [name, required = false, retries = 0] of groups) {
+    await db.query('SELECT tammarpg.create_consumer_group($1,$2,p_required=>$3,p_max_retries=>$4)',
+      [id, name, required, retries])
+  }
+  return id
+}
+
+async function publishFrame(db, id) {
+  const ids = Array.from({ length: 64 }, () => randomUUID())
+  const bodies = Array.from({ length: 64 }, (_, i) => Buffer.alloc(256, i))
+  const signatures = bodies.map(body => createHash('sha256').update(body).digest())
+  const frame = new FrameCodec().encode(byteaArray(bodies))
+  const flags = await value(db, "SELECT tammarpg.publish_frame($1,$2,'event.test',$3,$4)",
+    [id, ids, signatures, frame])
+  assert.deepEqual(flags, Array(64).fill(true))
+  const packId = await value(db, 'SELECT pack_id FROM tammarpg.shared_event WHERE event_id=$1', [ids[0]])
+  return { ids, packId }
+}
+
+async function claim(db, id, name, limit) {
+  const { rows } = await db.query('SELECT * FROM tammarpg.consume_event_frames($1,$2,$3)', [id, name, limit])
+  return rows.map(x => x.receipt)
+}
+
+const ack = (db, id, name, receipts) =>
+  value(db, 'SELECT tammarpg.ack_events($1,$2,$3)', [id, name, receipts])
+
+test('event retention preserves UUID history, resolution and dead-letter ordering', { skip: !database }, async () => {
+  const db = connection()
+  await db.connect()
+  try {
+    await db.query('BEGIN')
+
+    const mixed = await lane(db, [['split'], ['whole']])
+    const { ids, packId } = await publishFrame(db, mixed)
+    assert.equal(await ack(db, mixed, 'split', await claim(db, mixed, 'split', 1)), 1)
+    assert.equal(await ack(db, mixed, 'split', await claim(db, mixed, 'split', 63)), 63)
+    const [wholeReceipt] = await claim(db, mixed, 'whole', 64)
+    assert.equal(await value(db, 'SELECT tammarpg.ack_event_frames($1,$2,$3)', [mixed, 'whole', [wholeReceipt]]), 64)
+    assert.equal(await value(db, 'SELECT tammarpg.fail_events($1,$2,$3,$4)', [mixed, 'whole', [wholeReceipt], 'late']), 0)
+    assert.equal(await count(db, "SELECT count(*) FROM tammarpg.consumer_pack WHERE pack_id=$1 AND state='acked'", [packId]), 1)
+    const prefix = wholeReceipt.slice(0, 33)
+    assert.equal(await ack(db, mixed, 'whole', [wholeReceipt]), 1)
+    assert.equal(await ack(db, mixed, 'whole', [wholeReceipt, wholeReceipt, prefix + '040', prefix + '041', prefix + '000']), 2)
+    assert.equal(await count(db, "SELECT count(*) FROM tammarpg.consumer_pack WHERE pack_id=$1 AND state='acked'", [packId]), 1)
+    const single = await lane(db, [['single']])
+    const singleId = randomUUID()
+    await db.query("SELECT tammarpg.publish_event($1,$2,'event.test','one'::bytea)", [single, singleId])
+    assert.equal(await ack(db, single, 'single', await claim(db, single, 'single', 1)), 1)
+    await db.query('SELECT tammarpg.maintain_consumer_events()')
+    assert.deepEqual(await first(db, `
+        SELECT (SELECT count(*) FROM tammarpg.closed_frame WHERE frame_id=$1)::int AS whole,
+               (SELECT count(*) FROM tammarpg.shared_event
+                  WHERE pack_id=$1 AND closed_at IS NOT NULL)::int AS individual,
+               (SELECT count(*) FROM tammarpg.shared_frame WHERE frame_id=$1)::int AS bodies
+      `, [packId]), { whole: 1, individual: 0, bodies: 0 })
+    await db.query("UPDATE tammarpg.closed_frame SET closed_at=now()-interval '25 hours' WHERE frame_id=$1", [packId])
+    await db.query("UPDATE tammarpg.shared_event SET closed_at=now()-interval '25 hours' WHERE event_id=$1", [singleId])
+    await db.query('SELECT tammarpg._purge_consumer_history(1000,24)')
+    assert.equal(await count(db, 'SELECT count(*) FROM tammarpg.shared_event WHERE event_id=ANY($1)', [[...ids, singleId]]), 0)
+
+    const partial = await lane(db, [['partial']])
+    const pending = await publishFrame(db, partial)
+    const [poison] = await claim(db, partial, 'partial', 64)
+    assert.equal(await value(db, 'SELECT tammarpg.fail_events($1,$2,$3,$4)', [partial, 'partial', [poison], 'failed']), 1)
+    const suffix = Array.from({ length: 63 }, (_, i) => (i + 2).toString(16).padStart(3, '0'))
+    assert.equal(await ack(db, partial, 'partial', suffix.map(i => poison.slice(0, 33) + i)), 63)
+    await db.query('SELECT tammarpg.maintain_consumer_events()')
+    assert.deepEqual(await first(db, 'SELECT remaining,removed,pending FROM tammarpg.shared_frame WHERE frame_id=$1',
+      [pending.packId]), { remaining: 1, removed: '-2', pending: true })
+    assert.equal(await value(db, 'SELECT tammarpg.discard_events($1,$2,$3)', [partial, 'partial', [pending.ids[0]]]), 1)
+    await db.query('SELECT tammarpg.maintain_consumer_events()')
+    assert.equal(await count(db, 'SELECT count(*) FROM tammarpg.shared_frame WHERE frame_id=$1', [pending.packId]), 0)
+
+    const timeout = await lane(db, [['retryable', false, 1]])
+    const retryable = await publishFrame(db, timeout)
+    const [staleReceipt] = await claim(db, timeout, 'retryable', 64)
+    await db.query("UPDATE tammarpg.consumer_pack SET ack_due_at=now()-interval '1 second' WHERE pack_id=$1",
+      [retryable.packId])
+    assert.equal(await value(db, 'SELECT tammarpg.fail_events($1,$2,$3,$4)',
+      [timeout, 'retryable', [staleReceipt], 'expired']), 0)
+    assert.equal(await value(db, 'SELECT tammarpg.discard_events($1,$2,$3)',
+      [timeout, 'retryable', [retryable.ids[0]]]), 0)
+    assert.equal(await count(db, 'SELECT count(*) FROM tammarpg.consumer_pack WHERE pack_id=$1', [retryable.packId]), 1)
+
+    const expired = await lane(db, [['required', true], ['optional']])
+    const at = await value(db, "SELECT now()-interval '1 day'")
+    const batch = Array.from({ length: 25 }, () => Array.from({ length: 8 }, () => randomUUID()))
+    const body = Buffer.from('expired')
+    for (const ids of batch) {
+      assert.equal(await value(db, "SELECT tammarpg.publish_events($1,$2,$3,$4,$5,interval '1 hour')",
+        [expired, ids, Array(8).fill('event.test'), Array(8).fill(body), Array(8).fill(at)]), 8)
+    }
+    assert.equal(await value(db, 'SELECT tammarpg.redrive_events($1,$2,$3)', [expired, 'required', [batch[0][0]]]), 0)
+    assert.equal(await value(db, 'SELECT tammarpg.discard_events($1,$2,$3)', [expired, 'optional', [batch[0][0]]]), 0)
+    assert.equal(await count(db, `
+      SELECT count(*) FROM tammarpg.consumer_pack c JOIN tammarpg.consumer_group g USING(group_id) WHERE g.lane_id=$1
+    `, [expired]), 50)
+    const ordered = batch.flat().sort()
+    for (const reason of ['expired', 'ack_timeout']) {
+      if (reason === 'ack_timeout') {
+        await db.query(`
+          UPDATE tammarpg.consumer_pack c SET state='inflight',ack_due_at=c.expires_at
+          FROM tammarpg.consumer_group g WHERE g.group_id=c.group_id AND g.lane_id=$1 AND g.group_name='required'
+        `, [expired])
+      }
+      for (const size of [1, 13]) {
+        const actual = (await db.query("SELECT event_id,reason FROM tammarpg.consumer_dead_letters_wire($1,'required',$2)",
+          [expired, size])).rows
+        assert.deepEqual(actual, ordered.slice(0, size).map(event_id => ({ event_id, reason })))
+      }
+    }
+
+    const raw = await lane(db, [['raw']])
+    const rawIds = Array.from({ length: 8 }, () => randomUUID())
+    const types = Array(8).fill('event.test')
+    const bodies = Array.from({ length: 8 }, () => randomBytes(32 * 1024))
+    const publish = 'SELECT tammarpg.publish_events_mask($1,$2,$3,$4)'
+    assert.deepEqual(await value(db, publish, [raw, rawIds, types, bodies]), Array(8).fill(true))
+    for (let i = 0; i < 4; i++) {
+      assert.deepEqual(await value(db, publish, [raw, rawIds, types, bodies]), Array(8).fill(false))
+    }
+    const overlap = [...rawIds.slice(0, 6), randomUUID(), randomUUID()]
+    assert.deepEqual(await value(db, publish, [raw, overlap, types, bodies]),
+      [false, false, false, false, false, false, true, true])
+    await db.query('SAVEPOINT conflicting_payload')
+    await assert.rejects(value(db, publish, [raw, rawIds, types, [Buffer.alloc(1), ...bodies.slice(1)]]), { code: '22023' })
+    await db.query('ROLLBACK TO conflicting_payload')
+    assert.equal(await count(db, 'SELECT count(payload) FROM tammarpg.shared_event WHERE lane_id=$1', [raw]), 10)
+  } finally {
+    await db.query('ROLLBACK')
+    await db.end()
+  }
+})
+
+test('event maintenance reclaims the shared member list after concurrent splits', { skip: !database }, async () => {
+  const [admin, a, b] = Array.from({ length: 3 }, connection)
+  await Promise.all([admin.connect(), a.connect(), b.connect()])
+  try {
+    const id = await lane(admin, [['a'], ['b'], ['whole']])
+    const { packId } = await publishFrame(admin, id)
+    const whole = await claim(admin, id, 'whole', 64)
+    assert.equal(await value(admin, 'SELECT tammarpg.ack_event_frames($1,$2,$3)', [id, 'whole', whole]), 64)
+    await Promise.all([a.query('BEGIN'), b.query('BEGIN')])
+    assert.equal((await claim(a, id, 'a', 1)).length, 1)
+    assert.equal((await claim(b, id, 'b', 1)).length, 1)
+    await admin.query('SELECT tammarpg.maintain_consumer_events()')
+    await Promise.all([a.query('COMMIT'), b.query('COMMIT')])
+    assert.equal(await count(admin, 'SELECT count(*) FROM tammarpg.consumer_pack WHERE pack_id=$1', [packId]), 0)
+    assert.equal(await count(admin, 'SELECT count(*) FROM tammarpg.shared_pack WHERE pack_id=$1', [packId]), 1)
+    await admin.query('CALL tammarpg.cron_maintenance(1,6,0,0)')
+    assert.equal(await count(admin, 'SELECT count(*) FROM tammarpg.shared_pack WHERE pack_id=$1', [packId]), 0)
+    assert.equal(await count(admin, 'SELECT remaining FROM tammarpg.shared_frame WHERE frame_id=$1', [packId]), 64)
+  } finally {
+    await Promise.all([admin.end(), a.end(), b.end()])
+  }
+})

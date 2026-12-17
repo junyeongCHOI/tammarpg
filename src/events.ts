@@ -172,13 +172,14 @@ export function failureReason(error: string): string {
 
 /** Split once, snapshot into binary PostgreSQL arrays before any pool or pipeline wait. */
 export function eventBatch(lane: LaneId, events: readonly EventToPublish[], ttl: string | null,
-                           codec?: PayloadCodec, spare?: Buffer): Batch {
+                           codec?: PayloadCodec, admit?: (count: number, bytes: number) => Buffer | undefined): Batch {
   laneParam(lane);
   if (!Array.isArray(events)) throw new TypeError('Expected an array of events');
   const length = eventLimit(events.length);
   const ids = new Array<string>(length);
   const types = new Array<string>(length);
   const payloads = new Array<Buffer>(length);
+  let bytes = 0;
   let dates: (Date | null)[] | undefined;
   for (let i = 0; i < length; i++) {
     const event = events[i];
@@ -186,7 +187,9 @@ export function eventBatch(lane: LaneId, events: readonly EventToPublish[], ttl:
     const type = event.type;
     types[i] = i > 0 && type === types[i - 1] ? type : eventType(type);
     payloads[i] = event.payload;
-    codec?.checkSize(payloads[i]);
+    if (codec) codec.checkSize(payloads[i]);
+    else if (!Buffer.isBuffer(payloads[i])) throw new TypeError('Expected a Buffer payload');
+    bytes += payloads[i].length + 28 + type.length;
     if (event.scheduledAt != null) {
       dates ??= new Array<Date | null>(length).fill(null);
       if (!(event.scheduledAt instanceof Date) || !Number.isFinite(event.scheduledAt.getTime())) {
@@ -195,5 +198,6 @@ export function eventBatch(lane: LaneId, events: readonly EventToPublish[], ttl:
       dates[i] = new Date(event.scheduledAt.getTime());
     }
   }
+  const spare = admit?.(length, bytes + (dates ? 12 * length : 0));
   return { kind: 'event', lane, ids, types, dates, bodies: byteaArray(payloads, spare), ttl };
 }

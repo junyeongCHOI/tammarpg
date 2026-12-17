@@ -94,3 +94,38 @@ SQL
         lane=$((lane + 1))
     done
 done
+
+# Exercise SDK-assisted compaction one frame at a time. SQL settles the
+# acknowledged members first so each SDK's maintenance call has one frame to rewrite.
+query -c 'CALL tammarpg.run_consumer_maintenance(0)' >/dev/null
+frame_size() {
+    query -c "SELECT octet_length(f.data) FROM tammarpg.shared_frame f
+              WHERE f.remaining=1 AND f.pending=$1 AND EXISTS (
+                  SELECT FROM tammarpg.shared_event e WHERE e.lane_id=$lane AND e.pack_id=f.frame_id)"
+}
+for compactor in $sdks; do
+    query -c "INSERT INTO tammarpg.lane(lane_id) VALUES($lane);
+              SELECT tammarpg.create_consumer_group($lane,'$compactor')" >/dev/null
+    run_sdk node prepare-compaction "$lane" "$compactor"
+    query -c 'SELECT tammarpg.maintain_consumer_events()' >/dev/null
+    before=$(frame_size true)
+    if [ -z "$before" ]; then
+        printf '%s has no partial compressed frame pending compaction\n' "$compactor" >&2
+        exit 1
+    fi
+    run_sdk "$compactor" compact-and-recover "$lane" "$compactor"
+    after=$(frame_size false)
+    if [ -z "$after" ] || [ "$after" -ge "$before" ]; then
+        printf '%s expected a compacted frame smaller than %s bytes, got "%s"\n' "$compactor" "$before" "$after" >&2
+        exit 1
+    fi
+    query -c 'SELECT tammarpg.maintain_consumer_events()' >/dev/null
+    remaining=$(query -c "SELECT count(*) FROM tammarpg.shared_frame f WHERE EXISTS (
+                          SELECT FROM tammarpg.shared_event e WHERE e.lane_id=$lane AND e.pack_id=f.frame_id)")
+    if [ "$remaining" != 0 ]; then
+        printf '%s retained %s compressed frames after the last ACK\n' "$compactor" "$remaining" >&2
+        exit 1
+    fi
+    printf 'PASS %s frame compaction %s -> %s bytes and redrive\n' "$compactor" "$before" "$after"
+    lane=$((lane + 1))
+done

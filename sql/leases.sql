@@ -7,6 +7,8 @@ CREATE TABLE tammarpg.job (
     payload text NOT NULL,
     expires_at timestamptz,
     visible_at timestamptz NOT NULL,
+    -- Quota retries can postpone visibility after the actual lease has elapsed.
+    lease_until timestamptz,
     generation bigint NOT NULL DEFAULT 0,
     hibernated boolean NOT NULL DEFAULT false,
     PRIMARY KEY (lane_id, job_id)
@@ -100,7 +102,7 @@ BEGIN
             END IF;
         END IF;
         lease_end := tammarpg._deadline(cutoff, p_lease);
-        RETURN QUERY UPDATE tammarpg.job AS j SET visible_at = lease_end, generation = j.generation + 1
+        RETURN QUERY UPDATE tammarpg.job AS j SET visible_at = lease_end, lease_until = lease_end, generation = j.generation + 1
         WHERE j.lane_id = p_lane AND j.job_id = one_id
         RETURNING j.job_id, j.generation, j.payload, j.expires_at, j.visible_at;
         RETURN;
@@ -123,7 +125,7 @@ BEGIN
         -- can compare a whole backlogged lane against each candidate in turn.
         cutoff := clock_timestamp();
         lease_end := tammarpg._deadline(cutoff, p_lease);
-        RETURN QUERY UPDATE tammarpg.job AS j SET visible_at = lease_end, generation = j.generation + 1
+        RETURN QUERY UPDATE tammarpg.job AS j SET visible_at = lease_end, lease_until = lease_end, generation = j.generation + 1
         WHERE j.lane_id = p_lane AND j.job_id = ANY(ids)
           AND (j.expires_at IS NULL OR j.expires_at > cutoff)
         RETURNING j.job_id, j.generation, j.payload, j.expires_at, j.visible_at;
@@ -148,7 +150,7 @@ BEGIN
     END IF;
     IF grant_count > 0 THEN
         RETURN QUERY
-        UPDATE tammarpg.job AS j SET visible_at = lease_end, generation = j.generation + 1
+        UPDATE tammarpg.job AS j SET visible_at = lease_end, lease_until = lease_end, generation = j.generation + 1
         WHERE j.lane_id = p_lane AND j.job_id = ANY(ids[1:grant_count])
         RETURNING j.job_id, j.generation, j.payload, j.expires_at, j.visible_at;
     END IF;
@@ -197,7 +199,7 @@ BEGIN
     WITH picked AS (
         SELECT j.job_id FROM tammarpg.job AS j
         WHERE j.lane_id = p_lane AND j.expires_at <= cutoff
-          AND (j.visible_at <= cutoff OR j.generation = 0)
+          AND (j.lease_until IS NULL OR j.lease_until <= cutoff)
         ORDER BY j.expires_at LIMIT p_limit FOR UPDATE SKIP LOCKED
     )
     DELETE FROM tammarpg.job AS j USING picked AS p WHERE j.lane_id = p_lane AND j.job_id = p.job_id;
@@ -220,6 +222,7 @@ CREATE TABLE tammarpg.pack_state (
     pack_id bigint GENERATED ALWAYS AS IDENTITY (CACHE 256),
     item_count integer NOT NULL CHECK (item_count BETWEEN 1 AND 1000),
     acked_through integer NOT NULL DEFAULT 0,
+    trimmed_through integer NOT NULL DEFAULT 0,
     issued_through integer NOT NULL DEFAULT 0,
     generation bigint NOT NULL DEFAULT 0,
     visible_at timestamptz NOT NULL,
@@ -227,7 +230,7 @@ CREATE TABLE tammarpg.pack_state (
     expires_at timestamptz,
     hibernated boolean NOT NULL DEFAULT false,
     PRIMARY KEY (lane_id, pack_id),
-    CHECK (0 <= acked_through AND acked_through <= issued_through AND issued_through <= item_count)
+    CHECK (0 <= trimmed_through AND trimmed_through <= acked_through AND acked_through <= issued_through AND issued_through <= item_count)
 );
 
 -- Lease and ACK updates never rewrite the immutable payload array.
@@ -241,6 +244,7 @@ CREATE TABLE tammarpg.pack_data (
 
 CREATE INDEX pack_state_sleeping ON tammarpg.pack_state(lane_id) WHERE hibernated;
 CREATE INDEX pack_due ON tammarpg.pack_state(lane_id, visible_at, pack_id) WHERE NOT hibernated;
+CREATE INDEX pack_body_pending ON tammarpg.pack_state(pack_id) WHERE trimmed_through<acked_through;
 CREATE INDEX pack_expiry ON tammarpg.pack_state(lane_id, expires_at) WHERE expires_at IS NOT NULL;
 
 CREATE FUNCTION tammarpg.enqueue_pack(p_lane bigint, p_payloads text[], p_ttl interval DEFAULT NULL)
@@ -323,7 +327,7 @@ BEGIN
     RETURN QUERY
     SELECT chosen.pack_id, chosen.generation + 1, chosen.acked_through + 1, end_offset,
         CASE WHEN chosen.acked_through = 0 AND end_offset = chosen.item_count THEN d.payloads
-             ELSE d.payloads[chosen.acked_through+1:end_offset] END,
+             ELSE d.payloads[(chosen.acked_through-chosen.trimmed_through+1):(end_offset-chosen.trimmed_through)] END,
         chosen.expires_at, lease_end
     FROM tammarpg.pack_data AS d WHERE d.lane_id = p_lane AND d.pack_id = chosen.pack_id;
 END
@@ -348,6 +352,32 @@ BEGIN
     RETURN true;
 END
 $$;
+
+-- Drop an acknowledged prefix off the hot ACK path. Lock the same state row
+-- as issue/ACK so its offset and the corresponding array version move together.
+CREATE FUNCTION tammarpg.prune_pack_bodies(p_limit integer DEFAULT 500)
+RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+DECLARE n integer;
+BEGIN
+    IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 10000 THEN
+        RAISE invalid_parameter_value;
+    END IF;
+    WITH todo AS MATERIALIZED (
+        SELECT s.lane_id,s.pack_id,s.acked_through,s.trimmed_through
+        FROM tammarpg.pack_state s WHERE s.trimmed_through<s.acked_through
+        ORDER BY s.pack_id LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
+    ), kept AS (
+        UPDATE tammarpg.pack_data d SET payloads=d.payloads[(t.acked_through-t.trimmed_through+1):]
+        FROM todo t WHERE (d.lane_id,d.pack_id)=(t.lane_id,t.pack_id)
+        RETURNING t.lane_id,t.pack_id,t.acked_through
+    )
+    UPDATE tammarpg.pack_state s SET trimmed_through=k.acked_through
+    FROM kept k WHERE (s.lane_id,s.pack_id)=(k.lane_id,k.pack_id);
+    GET DIAGNOSTICS n=ROW_COUNT;
+    RETURN n;
+END
+$$;
+REVOKE ALL ON FUNCTION tammarpg.prune_pack_bodies(integer) FROM PUBLIC;
 
 CREATE FUNCTION tammarpg.prune_expired_packs(p_lane bigint, p_limit integer DEFAULT 1000)
 RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
@@ -510,7 +540,8 @@ BEGIN
         END IF;
         RETURN;
     END IF;
-    RETURN QUERY UPDATE tammarpg.job AS j SET visible_at = tammarpg._deadline(t, p_lease), generation = j.generation + 1
+    RETURN QUERY UPDATE tammarpg.job AS j SET visible_at = tammarpg._deadline(t, p_lease),
+        lease_until = tammarpg._deadline(t, p_lease), generation = j.generation + 1
     WHERE j.lane_id = p_lane AND j.job_id = id
     RETURNING j.job_id, j.generation, j.payload, j.expires_at, j.visible_at;
 END

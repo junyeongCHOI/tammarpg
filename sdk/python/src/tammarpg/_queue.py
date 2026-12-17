@@ -4,12 +4,12 @@ from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Any, Self, cast
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 from uuid import UUID
 
 import asyncpg
 
-from ._base import watch_idle
+from ._base import detached_error, watch_idle
 from ._batches import AutoBatchOptions, Batcher, Bucket, Key, positions_mask
 from ._blocks import BlockQueue, _time
 from ._buffered import BufferedLane
@@ -80,7 +80,7 @@ class Queue(SingleQueue, BlockQueue, TextQueue):
         self._closing = None
         self._active = 0
         self._drained = asyncio.Event()
-        self._buffered = set()
+        self._buffered = WeakSet()
         self._pipeline = None
         if type(pipeline_depth) is not int or not 1 <= pipeline_depth <= 64 or (
             type(pipeline_connections) is not int or not 1 <= pipeline_connections <= 32
@@ -161,17 +161,23 @@ class Queue(SingleQueue, BlockQueue, TextQueue):
         """Drain accepted batches and handlers before closing the pool."""
         if self._closing is None:
             self._closing = asyncio.create_task(self._close())
-        await asyncio.shield(self._closing)
+        error = await asyncio.shield(self._closing)
+        if error is not None:
+            raise detached_error(error)
 
-    async def _close(self) -> None:
+    async def _close(self) -> BaseException | None:
         try:
-            await self._settle(True)
-        finally:
             try:
-                if self._pipeline:
-                    await self._pipeline.close()
+                await self._settle(True)
             finally:
-                await self._pool.close()
+                try:
+                    if self._pipeline:
+                        await self._pipeline.close()
+                finally:
+                    await self._pool.close()
+        except BaseException as error:
+            return detached_error(error)
+        return None
 
     def _gate(self, key: object) -> asyncio.Semaphore:
         gate = self._gates.get(key)
@@ -301,7 +307,18 @@ class Queue(SingleQueue, BlockQueue, TextQueue):
         return GroupMaintenance(*row) if row is not None else None
 
     async def maintain_consumer_events(self, limit: int = 5000) -> int:
-        return await self._pool.fetchval("SELECT tammarpg.maintain_consumer_events($1)", limit)
+        try:
+            changed, frame_id, removed, data = await self._pool.fetchrow(
+                "SELECT * FROM tammarpg.maintain_event_frames($1)", limit)
+        except asyncpg.PostgresError as exc:
+            if exc.sqlstate not in _MISSING_ROUTINE:
+                raise
+            return await self._pool.fetchval("SELECT tammarpg.maintain_consumer_events($1)", limit)
+        if frame_id is None:
+            return changed
+        saved = await self._pool.fetchval(
+            "SELECT tammarpg.compact_event_frame($1,$2,$3)", frame_id, removed, Codec.compact(data, removed))
+        return changed or saved
 
     async def publish_event(self, lane: int, event: Event, ttl: timedelta | None = None) -> bool:
         at = scheduled_utc(event.scheduled_at)

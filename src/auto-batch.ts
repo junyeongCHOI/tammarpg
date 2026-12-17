@@ -29,6 +29,11 @@ export interface Batch {
 // A shared frame commits as a unit. Other writes report one flag per item.
 export type BatchResult = boolean | boolean[];
 
+export interface PublicationBudget {
+  admit(count: number, bytes: number): void;
+  release(count: number, bytes: number): void;
+}
+
 interface Bucket extends Batch {
   key: string;
   size: number;
@@ -81,7 +86,8 @@ export class AutoBatcher {
 
   constructor(options: AutoBatchOptions, private readonly send: (batch: Batch) => Promise<BatchResult>,
               private readonly pack = false,
-              private readonly sendFrames?: (batches: Batch[]) => Promise<boolean | undefined>) {
+              private readonly sendFrames?: (batches: Batch[]) => Promise<boolean | undefined>,
+              private readonly budget?: PublicationBudget) {
     this.items = bound(options.maxItems ?? 64, 1000, 'maxItems');
     this.wait = bound(options.maxWaitMs ?? 2, 2147483647, 'maxWaitMs');
     this.bytes = bound(options.maxBytes ?? 1048576, MAX_ARRAY - HEADER, 'maxBytes');
@@ -94,7 +100,8 @@ export class AutoBatcher {
        ttl: string | null, type?: string): Promise<boolean> {
     if (this.closed) throw new Error('Queue closed');
     const id = uuidParam(uuid).toLowerCase();
-    if (at !== null && (!(at instanceof Date) || !Number.isFinite(at.getTime()))) throw new TypeError('Expected valid Date');
+    const time = at === null ? undefined : at instanceof Date ? Date.prototype.getTime.call(at) : NaN;
+    if (time !== undefined && !Number.isFinite(time)) throw new TypeError('Expected valid Date');
     laneParam(lane);
     if (kind === 'scheduled' && !at) throw new TypeError('Expected valid Date');
     if (typeof body === 'string' && body.includes('\0')) throw new TypeError('Expected text without NUL');
@@ -102,14 +109,15 @@ export class AutoBatcher {
     const charge = length + 24 + (type ? type.length + 4 : 0) + (at ? 12 : 0);
     if (this.pending >= this.maxPending || this.pendingBytes + charge > this.maxPendingBytes ||
         length + HEADER + 4 > MAX_ARRAY) throw new RangeError('Auto batch capacity exceeded');
+    this.budget?.admit(1, charge);
 
     // A run of matching events reuses the open bucket without formatting its key.
     const last = this.recent;
     const key = last && last.lane === lane && last.ttl === ttl && last.kind === kind &&
-        last.types?.[0] === type && last.dates?.[0]?.getTime() === at?.getTime()
+        last.types?.[0] === type && last.dates?.[0]?.getTime() === time
       ? last.key
       : kind + '/' + lane + '/' + (ttl ?? '') +
-        (this.pack && kind === 'event' ? '/' + type + '/' + (at?.getTime() ?? '') : '');
+        (this.pack && kind === 'event' ? '/' + type + '/' + (time ?? '') : '');
     let bucket = last?.key === key ? last : this.buckets.get(key);
     // Repeated IDs need separate statements and independent results.
     if (bucket && ((bucket.unique?.has(id) ?? bucket.ids[0] === id) || bucket.size - HEADER + 4 + length > this.bytes)) {
@@ -148,7 +156,7 @@ export class AutoBatcher {
     else if (b.ids.length === 1) b.unique = new Set([b.ids[0], id]);
     if (type !== undefined) (b.types ??= []).push(type);
     if (at && !b.dates) b.dates = new Array<Date | null>(b.ids.length).fill(null);
-    b.dates?.push(at === null ? null : new Date(at.getTime()));
+    b.dates?.push(time === undefined ? null : new Date(time));
     b.ids.push(id);
     this.pending++;
     this.pendingBytes += charge;
@@ -232,6 +240,7 @@ export class AutoBatcher {
         this.spares.length < FRAMES_PER_REQUEST) this.spares.push(b.bodies);
     this.pending -= b.ids.length;
     this.pendingBytes -= b.bytes;
+    this.budget?.release(b.ids.length, b.bytes);
   }
 
   private reject(b: Bucket, error: unknown): void {

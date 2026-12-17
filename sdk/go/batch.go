@@ -49,7 +49,8 @@ type bucket struct {
 }
 
 type batcher struct {
-	q *Queue
+	q     *Queue
+	owner *BufferedLane
 	AutoBatchOptions
 	mu            sync.Mutex
 	pending       map[bucketKey]*bucket
@@ -118,6 +119,10 @@ func (b *batcher) push(ctx context.Context, kind sendKind, lane int64, ttl time.
 	if b.count >= b.MaxPending || charge > b.MaxPendingBytes-b.charge || size > maxBind {
 		b.mu.Unlock()
 		return false, ErrCapacity
+	}
+	if b.owner != nil && b.count == 0 && !b.q.beginBuffer(b.owner) {
+		b.mu.Unlock()
+		return false, ErrClosed
 	}
 	group := b.pending[key]
 	if group != nil {
@@ -221,6 +226,9 @@ func (b *batcher) write(group *bucket) {
 	b.mu.Lock()
 	b.count -= len(group.events)
 	b.charge -= group.charge
+	if b.owner != nil && b.count == 0 {
+		b.q.endBuffer(b.owner)
+	}
 	delete(b.active, group)
 	group.err = err
 	group.events, group.texts = nil, nil

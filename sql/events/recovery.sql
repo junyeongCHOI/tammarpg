@@ -16,7 +16,9 @@ BEGIN
         RAISE EXCEPTION 'expected receipts and 1..2048 error bytes' USING ERRCODE='22023';
     END IF;
     SELECT * INTO STRICT g FROM tammarpg.consumer_group WHERE lane_id=p_lane AND group_name=p_name;
-    PERFORM tammarpg._expand_tickets(g.group_id,p_receipts);
+    IF EXISTS (SELECT FROM unnest(p_receipts) r WHERE get_byte(uuid_send(r),6)>>4=8) THEN
+        PERFORM tammarpg._expand_tickets(g.group_id,p_receipts);
+    END IF;
     WITH locked AS MATERIALIZED (
         SELECT d.ctid AS pos,d.ack_due_at,d.attempt,d.expires_at FROM tammarpg.consumer_delivery d
         WHERE d.group_id=g.group_id AND d.receipt=ANY(p_receipts) AND d.state='inflight'
@@ -98,22 +100,24 @@ BEGIN
         UNION ALL
         SELECT x.id,1,'ack_timeout',p.ack_due_at,p.worker
         FROM (
-            -- Each pack contributes at least one item. Include tied deadlines for UUID ordering.
-            SELECT b.ack_due_at,b.worker,s.event_ids AS ids
-            FROM tammarpg.consumer_pack b JOIN tammarpg.shared_pack s ON s.pack_id=b.pack_id
+            -- Every skipped pack comes after at least p_limit member UUIDs.
+            SELECT b.pack_id,b.ack_due_at,b.worker
+            FROM tammarpg.consumer_pack b
             WHERE b.group_id=g.group_id AND b.state='inflight' AND (b.group_id,b.ack_due_at)<=(g.group_id,t)
               AND (g.max_retries=0 OR b.expires_at<=greatest(t,b.ack_due_at+g.retry_delay))
-            ORDER BY b.ack_due_at FETCH FIRST (p_limit) ROWS WITH TIES
-        ) p CROSS JOIN LATERAL unnest(p.ids) x(id)
+            ORDER BY b.ack_due_at,b.min_event_id LIMIT p_limit
+        ) p JOIN tammarpg.shared_pack s ON s.pack_id=p.pack_id
+        CROSS JOIN LATERAL unnest(s.event_ids) x(id)
         UNION ALL
         SELECT x.id,0,'expired',p.expires_at,NULL
         FROM (
-            SELECT b.expires_at,s.event_ids AS ids
-            FROM tammarpg.consumer_pack b JOIN tammarpg.shared_pack s ON s.pack_id=b.pack_id
+            SELECT b.pack_id,b.expires_at
+            FROM tammarpg.consumer_pack b
             WHERE g.required AND b.group_id=g.group_id AND b.state='ready' AND b.expires_at IS NOT NULL
               AND (b.group_id,b.expires_at)<=(g.group_id,t)
-            ORDER BY b.expires_at FETCH FIRST (p_limit) ROWS WITH TIES
-        ) p CROSS JOIN LATERAL unnest(p.ids) x(id)
+            ORDER BY b.expires_at,b.min_event_id LIMIT p_limit
+        ) p JOIN tammarpg.shared_pack s ON s.pack_id=p.pack_id
+        CROSS JOIN LATERAL unnest(s.event_ids) x(id)
     ), page AS MATERIALIZED (
         SELECT f.* FROM failed f ORDER BY f.failed_at,f.event_id LIMIT p_limit
     )
@@ -142,18 +146,23 @@ $$;
 -- Redrive one subscription without extending the original TTL.
 CREATE FUNCTION tammarpg._resolve_delivery(p_lane bigint,p_name text,p_ids uuid[],p_replay boolean)
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' AS $$
-DECLARE g tammarpg.consumer_group%ROWTYPE; n integer; pack bigint;
+DECLARE g tammarpg.consumer_group%ROWTYPE; n integer; b record; cutoff timestamptz;
 BEGIN
     IF p_ids IS NULL OR cardinality(p_ids) NOT BETWEEN 1 AND 1000 OR array_ndims(p_ids)<>1
        OR array_position(p_ids,NULL) IS NOT NULL THEN RAISE invalid_parameter_value; END IF;
     SELECT * INTO STRICT g FROM tammarpg.consumer_group WHERE lane_id=p_lane AND group_name=p_name;
-    FOR pack IN SELECT b.pack_id FROM tammarpg.consumer_pack b WHERE b.group_id=g.group_id
-        AND b.pack_id IN (SELECT e.pack_id FROM tammarpg.shared_event e WHERE e.event_id=ANY(p_ids))
-        AND ((b.state='inflight' AND b.ack_due_at<=clock_timestamp()) OR
-             (b.state='ready' AND b.expires_at<=clock_timestamp()))
-        ORDER BY b.pack_id FOR UPDATE
+    cutoff:=clock_timestamp();
+    FOR b IN SELECT c.pack_id,c.expires_at FROM tammarpg.consumer_pack c WHERE c.group_id=g.group_id
+        AND c.pack_id IN (SELECT e.pack_id FROM tammarpg.shared_event e WHERE e.event_id=ANY(p_ids))
+        AND (NOT p_replay OR c.expires_at IS NULL OR c.expires_at>cutoff)
+        AND ((c.state='inflight' AND c.ack_due_at<=cutoff AND
+                (g.max_retries=0 OR c.expires_at<=greatest(cutoff,c.ack_due_at+g.retry_delay)))
+             OR (c.state='ready' AND g.required AND c.expires_at<=cutoff))
+        ORDER BY c.pack_id FOR UPDATE
     LOOP
-        PERFORM tammarpg._expand_delivery(g.group_id,pack);
+        IF NOT p_replay OR b.expires_at IS NULL OR b.expires_at>clock_timestamp() THEN
+            PERFORM tammarpg._expand_delivery(g.group_id,b.pack_id);
+        END IF;
     END LOOP;
     WITH locked AS MATERIALIZED (
         SELECT d.ctid AS pos,d.state,d.ack_due_at,d.attempt,d.expires_at
@@ -225,12 +234,42 @@ END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._purge_consumer_history(integer,integer) FROM PUBLIC;
 
+-- Concurrent subscription splits can both observe the other subscription.
+-- Scan a bounded number of lists per slice and resume after the last one.
+CREATE FUNCTION tammarpg._sweep_orphan_consumer_packs(p_limit integer) RETURNS integer
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+DECLARE last_pack bigint; next_pack bigint; scanned integer; batch_size integer:=least(p_limit,1000);
+BEGIN
+    IF NOT pg_try_advisory_xact_lock(170525,111) THEN RETURN 0; END IF;
+    SELECT after_pack INTO last_pack FROM tammarpg.shared_pack_sweep WHERE singleton;
+    WITH candidates AS MATERIALIZED (
+        SELECT s.pack_id FROM tammarpg.shared_pack s
+        WHERE s.pack_id>coalesce(last_pack,0) ORDER BY s.pack_id LIMIT batch_size
+    ), orphaned AS MATERIALIZED (
+        SELECT s.ctid AS pos FROM candidates k JOIN tammarpg.shared_pack s USING (pack_id)
+        WHERE NOT EXISTS (SELECT FROM tammarpg.consumer_pack c WHERE c.pack_id=s.pack_id)
+        FOR UPDATE OF s SKIP LOCKED
+    ), removed AS (
+        DELETE FROM tammarpg.shared_pack s USING orphaned o WHERE s.ctid=o.pos
+    )
+    SELECT max(pack_id),count(*) INTO next_pack,scanned FROM candidates;
+    IF scanned=batch_size THEN
+        INSERT INTO tammarpg.shared_pack_sweep(after_pack) VALUES(next_pack)
+        ON CONFLICT (singleton) DO UPDATE SET after_pack=EXCLUDED.after_pack;
+    ELSIF last_pack IS NOT NULL THEN
+        DELETE FROM tammarpg.shared_pack_sweep WHERE singleton;
+    END IF;
+    RETURN scanned;
+END
+$$;
+REVOKE ALL ON FUNCTION tammarpg._sweep_orphan_consumer_packs(integer) FROM PUBLIC;
+
 -- Unresolved dead letters still pin the original.
 CREATE FUNCTION tammarpg._maintain_consumer_events(p_limit integer,p_hours integer)
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' AS $$
 DECLARE
     t timestamptz:=clock_timestamp();
-    frames bigint[]; ids uuid[]; packed_ids uuid[]; expired_ids uuid[]; packs bigint[]; b record; expanded integer:=0;
+    ids uuid[]; packed_ids uuid[]; expired_ids uuid[]; packs bigint[]; intact_packs bigint[]; b record; expanded integer:=0;
     whole_packs boolean;
     n integer:=0;
     m integer;
@@ -286,8 +325,8 @@ BEGIN
         RETURNING c.pack_id,c.item_count
     ) SELECT coalesce(sum(item_count),0),array_agg(DISTINCT pack_id)
       INTO m,packs FROM removed;
-    -- On an all-pack slice, retired IDs below already passed the last
-    -- subscriber check. Split deliveries still have to be checked by UUID.
+    -- Retired packs already passed the last packed-subscriber check. Split
+    -- deliveries still have to be checked by UUID.
     whole_packs:=ids IS NULL AND expired_ids IS NULL;
     IF packs IS NOT NULL THEN
         -- Recheck surviving packs in a new statement after DELETE.
@@ -299,13 +338,14 @@ BEGIN
             -- A split subscriber can still hold any member. Check it in the same snapshot.
             INSERT INTO tammarpg.closed_frame(frame_id,closed_at,event_ids)
             SELECT r.pack_id,t,r.event_ids FROM retired r
-            WHERE whole_packs AND r.frame_type IS NOT NULL AND NOT EXISTS
+            JOIN tammarpg.shared_frame f ON f.frame_id=r.pack_id AND f.remaining=cardinality(r.event_ids)
+            WHERE r.frame_type IS NOT NULL AND NOT EXISTS
                 (SELECT FROM tammarpg.consumer_delivery d WHERE d.event_id=ANY(r.event_ids))
             RETURNING frame_id
         ), released AS (
             DELETE FROM tammarpg.shared_frame f USING intact i WHERE f.frame_id=i.frame_id
         )
-        SELECT array_agg(x.id) INTO packed_ids
+        SELECT array_agg(x.id),(SELECT array_agg(frame_id) FROM intact) INTO packed_ids,intact_packs
         FROM retired r CROSS JOIN LATERAL unnest(r.event_ids) x(id)
         WHERE NOT EXISTS(SELECT FROM intact i WHERE i.frame_id=r.pack_id);
     END IF;
@@ -317,24 +357,21 @@ BEGIN
             UPDATE tammarpg.shared_event e SET payload=NULL,closed_at=t
             WHERE e.event_id=ANY(ids) AND e.closed_at IS NULL AND NOT EXISTS
               (SELECT FROM tammarpg.consumer_delivery d WHERE d.event_id=e.event_id)
+              AND (intact_packs IS NULL OR e.pack_id IS NULL OR e.pack_id<>ALL(intact_packs))
               AND (whole_packs OR e.pack_id IS NULL OR NOT EXISTS(SELECT FROM tammarpg.consumer_pack c WHERE c.pack_id=e.pack_id))
             RETURNING e.pack_id,e.frame_index
-        ), released AS (
-            DELETE FROM tammarpg.shared_pack s
-            WHERE NOT whole_packs AND s.pack_id IN (SELECT pack_id FROM closed WHERE pack_id IS NOT NULL)
-        )
-        SELECT array_agg(pack_id) FILTER (WHERE frame_index IS NOT NULL) INTO frames FROM closed;
-        IF frames IS NOT NULL THEN
+        ), delta AS MATERIALIZED (
             -- Update each frame once per cleanup slice.
-            WITH delta AS MATERIALIZED (
-                SELECT id,count(*)::integer AS n FROM unnest(frames) id GROUP BY id
-            ), partial AS (
-                UPDATE tammarpg.shared_frame f SET remaining=f.remaining-d.n
-                FROM delta d WHERE f.frame_id=d.id AND f.remaining>d.n
-            )
-            DELETE FROM tammarpg.shared_frame f USING delta d WHERE f.frame_id=d.id AND f.remaining=d.n;
-        END IF;
+            SELECT pack_id,count(*)::integer AS n,bit_or(1::bigint << frame_index::integer) AS mask
+            FROM closed WHERE frame_index IS NOT NULL GROUP BY pack_id
+        ), partial AS (
+            UPDATE tammarpg.shared_frame f SET remaining=f.remaining-d.n,
+                removed=f.removed|d.mask,pending=true
+            FROM delta d WHERE f.frame_id=d.pack_id AND f.remaining>d.n
+        )
+        DELETE FROM tammarpg.shared_frame f USING delta d WHERE f.frame_id=d.pack_id AND f.remaining=d.n;
     END IF;
+    PERFORM tammarpg._sweep_orphan_consumer_packs(p_limit);
     IF p_hours>0 THEN
         m:=tammarpg._purge_consumer_history(p_limit,p_hours);
         n:=n+m;

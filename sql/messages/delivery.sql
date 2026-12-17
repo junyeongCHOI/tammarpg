@@ -9,10 +9,9 @@ DECLARE
     id_bytes bytea := uuid_send(p_id);
     n integer := get_byte(sha256(id_bytes),0) & 15;
     sig bytea := sha256(p_payload);
-    id_ms bigint := CASE WHEN get_byte(id_bytes,6)>>4=7 AND get_byte(id_bytes,8)>>6=2 THEN
-        (get_byte(id_bytes,0)::bigint<<40) | (get_byte(id_bytes,1)::bigint<<32)
-        | (get_byte(id_bytes,2)::bigint<<24) | (get_byte(id_bytes,3)::bigint<<16)
-        | (get_byte(id_bytes,4)::bigint<<8) | get_byte(id_bytes,5)::bigint ELSE -1 END;
+    id_ms bigint := tammarpg._s1_id_ms(p_id);
+    ahead_ms bigint := floor(extract(epoch FROM statement_timestamp()+interval '5 minutes')*1000);
+    unordered boolean := id_ms>ahead_ms;
     id_hour timestamptz;
     old record;
     lower_ms bigint;
@@ -30,10 +29,10 @@ BEGIN
     END IF;
     -- Pick the expiry partition and serialize concurrent publishers on
     -- the active UUID in one executor call. Only sparse schedules need DDL.
-    INSERT INTO tammarpg.s1_job(shard,lane_id,event_id,scheduled_at,expires_at,slot,signature,hibernated)
+    INSERT INTO tammarpg.s1_job(shard,lane_id,event_id,scheduled_at,expires_at,slot,signature,hibernated,unordered_v7)
     SELECT n,p_lane,p_id,p_at,expiry,coalesce(
         (SELECT expiry FROM tammarpg.s1_hour h WHERE h.starts_at=date_trunc('hour',expiry,'UTC')),
-        'infinity'::timestamptz),sig,CASE WHEN l.hibernate THEN tammarpg._still_cold(l.quota_keys) ELSE false END
+        'infinity'::timestamptz),sig,CASE WHEN l.hibernate THEN tammarpg._still_cold(l.quota_keys) ELSE false END,unordered
     FROM tammarpg.lane l WHERE l.lane_id=p_lane AND l.accepting FOR KEY SHARE OF l
     ON CONFLICT(event_id) DO NOTHING RETURNING slot INTO bucket;
     won:=FOUND;
@@ -46,7 +45,7 @@ BEGIN
         -- Publication observed a locked lane before choosing the index.
         -- This second statement MUST have a fresh snapshot after the active
         -- UUID lock. The bounds and insertion share the same snapshot.
-        IF id_ms>=0 THEN
+        IF id_ms>=0 AND NOT unordered THEN
             INSERT INTO tammarpg.s1_body(slot,event_id,payload)
             SELECT bucket,p_id,p_payload FROM tammarpg.s1_floor f
             WHERE f.singleton AND f.first_v7_ms<=id_ms AND (f.max_v7 IS NULL OR p_id>f.max_v7);
@@ -71,7 +70,7 @@ BEGIN
     LIMIT 1;
     IF won AND old.event_id IS NOT NULL THEN
         DELETE FROM tammarpg.s1_job j WHERE j.event_id=p_id;
-    ELSIF won AND id_ms>=0 THEN
+    ELSIF won AND id_ms>=0 AND NOT unordered THEN
         -- DROP may have advanced the floor while this session was blocked.
         SELECT first_v7_ms INTO STRICT lower_ms FROM tammarpg.s1_floor WHERE singleton;
         IF id_ms<lower_ms THEN
@@ -221,6 +220,7 @@ SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' SET plan_cache_mode=force_
 DECLARE
     n integer:=cardinality(p_ids);
     t timestamptz:=statement_timestamp();
+    ahead_ms bigint:=floor(extract(epoch FROM t+interval '5 minutes')*1000);
     cold boolean;
     signatures bytea[];
     fresh uuid[];
@@ -259,10 +259,10 @@ BEGIN
     -- Acquire overlapping unique keys in a common order. Do not write a
     -- payload until the active and compacted versions have been reconciled.
     WITH added AS (
-        INSERT INTO tammarpg.s1_job(shard,lane_id,event_id,scheduled_at,expires_at,slot,signature,hibernated)
+        INSERT INTO tammarpg.s1_job(shard,lane_id,event_id,scheduled_at,expires_at,slot,signature,hibernated,unordered_v7)
         SELECT get_byte(sha256(uuid_send(i.id)),0)&15,p_lane,i.id,i.due,coalesce(i.due,t)+p_ttl,
                CASE WHEN b.starts_at IS NULL THEN 'infinity'::timestamptz ELSE coalesce(i.due,t)+p_ttl END,
-               i.sig,cold
+               i.sig,cold,tammarpg._s1_id_ms(i.id)>ahead_ms
         FROM unnest(p_ids,signatures,p_at) i(id,sig,due)
         LEFT JOIN tammarpg.s1_hour b ON b.starts_at=date_trunc('hour',coalesce(i.due,t)+p_ttl)
         ORDER BY i.id ON CONFLICT(event_id) DO NOTHING
@@ -273,7 +273,7 @@ BEGIN
     -- or the history compactor. Only wholly new UUIDv7s can skip reconciliation.
     IF cardinality(fresh)=n AND EXISTS (
         SELECT FROM tammarpg.s1_floor f WHERE f.singleton AND NOT EXISTS (
-            SELECT FROM unnest(p_ids) id WHERE tammarpg._s1_id_ms(id)<greatest(0,f.first_v7_ms) OR id<=f.max_v7
+            SELECT FROM unnest(p_ids) id WHERE tammarpg._s1_id_ms(id) NOT BETWEEN greatest(0,f.first_v7_ms) AND ahead_ms OR id<=f.max_v7
         )
     ) THEN
         mask:=array_fill(true,ARRAY[n]);
@@ -299,7 +299,7 @@ BEGIN
             array_agg(id) FILTER (WHERE won AND prev IS NOT NULL),
             bool_and(CASE WHEN prev IS NULL THEN won ELSE old_lane=p_lane AND old_due IS NOT DISTINCT FROM due
                                                    AND old_sig=sig END),
-            bool_or(prev IS NULL AND ms>=0 AND ms<first_v7_ms)
+            bool_or(prev IS NULL AND ms BETWEEN 0 AND ahead_ms AND ms<first_v7_ms)
           INTO mask,historical,ok,expired_key FROM matched;
         IF ok IS DISTINCT FROM true OR expired_key OR cardinality(mask)<>n THEN
             RAISE EXCEPTION 'event ID conflict or retired UUIDv7 in batch' USING ERRCODE='22023';

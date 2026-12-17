@@ -163,6 +163,20 @@ class Codec:
             start += count
         return frames
 
+    @staticmethod
+    def compact(frame: bytes, removed: int) -> bytes | None:
+        codec = Codec(threshold_bytes=0, min_savings_bytes=0)
+        bodies = codec.unpack(frame)
+        parts = [_ARRAY.pack(*_ARRAY_HEADER, len(bodies), 1)]
+        for i, body in enumerate(bodies):
+            if removed & (1 << i):
+                parts.append(_U32.pack(0))
+            else:
+                parts.extend((_U32.pack(len(body)), bytes(body)))
+        raw = b''.join(parts)
+        wire = codec.encode(raw)
+        return wire if wire is not raw and len(wire) < len(frame) else None
+
     def unpack(self, frame: bytes) -> list[memoryview]:
         view = memoryview(self.decode(frame, frame=True))
         if len(view) < _ARRAY.size:

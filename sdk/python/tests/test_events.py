@@ -1,9 +1,13 @@
+import asyncio
+import gc
+import tracemalloc
 import unittest
 from datetime import UTC, datetime
 from struct import pack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
+from weakref import ref
 
 import asyncpg
 
@@ -47,6 +51,68 @@ class FrameTests(unittest.TestCase):
 
 
 class QueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_buffer_is_released_and_canceled_caller_still_flushes(self):
+        pool = SimpleNamespace(fetchval=AsyncMock(return_value=[1]), close=AsyncMock())
+        queue = Queue(pool, auto_batch=False)
+        for i in range(1000):
+            queue.buffered(i)
+        gc.collect()
+        self.assertEqual(len(queue._buffered), 0)
+
+        lane = queue.buffered(1, max_wait=100)
+        remaining = ref(lane)
+        send = asyncio.create_task(lane.enqueue(UUID(int=1), b"accepted"))
+        await asyncio.sleep(0)
+        send.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await send
+        del lane, send
+        await asyncio.sleep(0)
+        gc.collect()
+        self.assertIsNotNone(remaining())
+        await queue.flush()
+        pool.fetchval.assert_awaited_once()
+        await queue.close()
+        await asyncio.sleep(0)
+        gc.collect()
+        self.assertIsNone(remaining())
+
+    async def test_close_error_survives_without_retaining_inflight_payload(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fail(*args):
+            started.set()
+            await release.wait()
+            raise RuntimeError("synthetic write failure")
+
+        pool = SimpleNamespace(fetchval=fail, close=AsyncMock())
+        queue = Queue(pool, compression=False)
+
+        async def publish():
+            with self.assertRaisesRegex(RuntimeError, "synthetic"):
+                await queue.publish_event(1, Event(UUID(int=1), "probe", b"x" * (4 << 20)))
+
+        tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            send = asyncio.create_task(publish())
+            await started.wait()
+            closing = asyncio.create_task(queue.close())
+            for _ in range(5):
+                await asyncio.sleep(0)
+            release.set()
+            with self.assertRaises(BaseExceptionGroup):
+                await closing
+            await send
+            del send, closing
+            gc.collect()
+            self.assertLess(tracemalloc.get_traced_memory()[0] - before, 1 << 20)
+            with self.assertRaises(BaseExceptionGroup):
+                await queue.close()
+        finally:
+            tracemalloc.stop()
+
     async def test_compact_claim_preserves_metadata_and_receipts(self):
         due = datetime(2027, 1, 1, tzinfo=UTC)
         ids = [UUID(int=n) for n in range(1, 65)]
