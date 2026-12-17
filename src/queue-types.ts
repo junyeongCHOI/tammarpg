@@ -1,0 +1,89 @@
+import type pg from 'pg';
+import type { Block, ScheduledBlock } from './arrays.js';
+import type { AutoBatchOptions } from './auto-batch.js';
+import type { CompressionOptions } from './codec.js';
+import type { ConsumeEventOptions } from './events.js';
+
+export interface Ticket {
+  readonly eventId: string;
+  readonly receipt: string;
+}
+
+export interface Message extends Ticket {
+  readonly payload: string;
+  readonly expiresAt: Date | null;
+  readonly ackDueAt: Date;
+}
+
+export interface Turn {
+  readonly acknowledged: boolean;
+  readonly message: Message | null;
+}
+
+export interface OneMessage extends Ticket {
+  readonly payload: Buffer;
+  readonly scheduledAt: Date | null;
+  readonly expiresAt: Date | null;
+  readonly ackDueAt: Date;
+}
+
+export interface OneTurn {
+  readonly acknowledged: boolean;
+  readonly message: OneMessage | null;
+}
+
+export interface ScheduledTurn {
+  /** True only when this call newly acknowledged the previous range. */
+  readonly acknowledged: boolean;
+  readonly group: ScheduledBlock | null;
+}
+
+export interface ShardBlock extends Block {
+  readonly scheduledAt: Date | null;
+  readonly shard: number;
+  eventId(index: number): string | null;
+}
+
+export interface ShardOptions {
+  scheduled?: boolean;
+  buffered?: boolean;
+  limit?: number;
+  timeoutMs?: number;
+}
+
+export interface QueueOptions extends Omit<pg.PoolConfig, 'onConnect' | 'Client' | 'types'> {
+  /** Use the opt-in single-message SQL functions. */
+  fastSingle?: boolean;
+  /** Concurrent single SQL calls per lane for publishing and per subscription for claims and ACKs.
+   * Defaults to 2. Set to max to use the full pool on one lane. Does not limit batches or explicit pipelines. */
+  singleConcurrency?: number;
+  /** Automatic microbatching (64 items or 2 ms). Compatible full event frames can share
+   * one SQL request in the same turn unless maxItems is explicitly configured. */
+  autoBatch?: boolean | AutoBatchOptions;
+  /** Default 'pack' for matching events. True compresses each body independently.
+   * 'decode' only reads compressed data. False disables the codec in both directions. */
+  compression?: boolean | (CompressionOptions & { mode?: 'individual' | 'pack' }) | 'decode' | 'pack';
+  /** Optional producer-only PostgreSQL pipeline. Each operation has its own Sync. */
+  pipelineDepth?: number;
+  pipelineConnections?: number;
+  onIdleError?: (error: Error) => void;
+}
+
+export interface ScheduledWaitOptions {
+  limit?: number;
+  timeoutMs?: number;
+  /** True for per-event UUIDs, false for sendAtBlock. */
+  buffered?: boolean;
+  /** Omit to consume any shard, otherwise 0..15. */
+  shard?: number;
+  /** Only caps idle sleep. Database and handler time are separate. */
+  maxPollMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface ProcessEventsOptions extends ConsumeEventOptions {
+  /** Maximum number of committed deliveries claimed by this call. */
+  readonly limit?: number;
+  /** Maximum handlers running in parallel within this batch. */
+  readonly concurrency?: number;
+}
