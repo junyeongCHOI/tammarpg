@@ -36,15 +36,18 @@ func ShardFor(id UUID) int {
 // PutOne publishes one message to the independent single-message queue.
 // Retries must preserve the same body encoding, lane and schedule.
 func (q *Queue) PutOne(ctx context.Context, lane int64, id UUID, payload []byte, at *time.Time, ttl time.Duration) (bool, error) {
-	if len(payload) > maxPayloadBytes {
+	if len(payload) > q.codec.max {
 		return false, errPayloadSize
 	}
 	if err := checkTTL(ttl); err != nil {
 		return false, err
 	}
-	body, _ := encodePayload(payload, q.compression)
+	if q.auto != nil {
+		return q.auto.push(ctx, singleSend, lane, ttl, Event{ID: id, Payload: payload, ScheduledAt: at}, "")
+	}
+	body, _ := q.codec.encode(payload)
 	var added bool
-	err := q.pool.QueryRow(ctx, "SELECT tammarpg.s1_put($1,$2,$3,$4,$5)", lane, id, body, at, ttlInterval(ttl)).Scan(&added)
+	err := q.send(ctx, &added, "SELECT tammarpg.s1_put($1,$2,$3,$4,$5)", lane, id, body, at, ttlInterval(ttl))
 	return added, err
 }
 
@@ -70,7 +73,7 @@ func (q *Queue) TurnOne(ctx context.Context, lane int64, shard int, scheduled bo
 		return turn, err
 	}
 	next.ID, next.Receipt, next.AckDueAt = id.Bytes, receipt.Bytes, *deadline
-	next.Payload, err = decodePayload(next.Payload)
+	next.Payload, err = q.codec.Decode(next.Payload)
 	if err != nil {
 		return turn, err
 	}

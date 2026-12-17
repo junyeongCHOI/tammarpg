@@ -1,0 +1,302 @@
+package tammarpg
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"sync"
+	"time"
+)
+
+// AutoBatchOptions groups concurrent calls. Limits include in-flight writes.
+type AutoBatchOptions struct {
+	MaxItems, MaxBytes          int
+	MaxWait                     time.Duration
+	MaxPending, MaxPendingBytes int
+}
+
+type sendKind uint8
+
+const (
+	eventSend sendKind = iota
+	textSend
+	singleSend
+	scheduledSend
+	bufferedSend
+)
+
+type bucketKey struct {
+	kind      sendKind
+	lane      int64
+	ttl       time.Duration
+	typ       string
+	date      time.Time
+	scheduled bool
+}
+
+type bucket struct {
+	bucketKey
+	events       []Event
+	texts        []string
+	size, charge int
+	ids          map[UUID]struct{}
+	timer        *time.Timer
+	done         chan struct{}
+	mask         []bool
+	err          error
+}
+
+type batcher struct {
+	q *Queue
+	AutoBatchOptions
+	mu            sync.Mutex
+	pending       map[bucketKey]*bucket
+	active        map[*bucket]struct{}
+	count, charge int
+	closed        bool
+	combineFrames bool
+}
+
+func newBatcher(q *Queue, o AutoBatchOptions) (*batcher, error) {
+	combine := o.MaxItems == 0 && q.codec.mode == Pack
+	if o.MaxItems == 0 {
+		o.MaxItems = 64
+	}
+	if o.MaxWait == 0 {
+		o.MaxWait = 2 * time.Millisecond
+	}
+	if o.MaxBytes == 0 {
+		o.MaxBytes = 1 << 20
+	}
+	if o.MaxPending == 0 {
+		o.MaxPending = 8192
+	}
+	if o.MaxPendingBytes == 0 {
+		o.MaxPendingBytes = 64 << 20
+	}
+	if limit(o.MaxItems) != nil || o.MaxWait < 0 || o.MaxWait > 2147483647*time.Millisecond || o.MaxPending < o.MaxItems || o.MaxPending > 1000000 || o.MaxBytes < 1 || o.MaxBytes > maxBind || o.MaxPendingBytes < 1 {
+		return nil, errors.New("invalid batch limits")
+	}
+	return &batcher{q: q, combineFrames: combine, AutoBatchOptions: o, pending: make(map[bucketKey]*bucket), active: make(map[*bucket]struct{})}, nil
+}
+
+func (b *batcher) push(ctx context.Context, kind sendKind, lane int64, ttl time.Duration, event Event, text string) (bool, error) {
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-b.q.stopping:
+		return false, ErrClosed
+	default:
+	}
+	key := bucketKey{lane: lane, kind: kind, ttl: ttl}
+	size := len(event.Payload) + len(text) + 4
+	charge := size + 20
+	if event.ScheduledAt != nil {
+		t := event.ScheduledAt.UTC()
+		event.ScheduledAt = &t
+		charge += 12
+	}
+	if kind == bufferedSend {
+		// An explicit lane accounts only for the caller's payload bytes.
+		charge = len(event.Payload)
+	} else if kind == eventSend {
+		charge += len(event.Type) + 4
+	}
+	if kind == eventSend && b.q.codec.mode == Pack {
+		key.typ = event.Type
+		if event.ScheduledAt != nil {
+			key.date, key.scheduled = *event.ScheduledAt, true
+		}
+	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return false, ErrClosed
+	}
+	if b.count >= b.MaxPending || charge > b.MaxPendingBytes-b.charge || size > maxBind {
+		b.mu.Unlock()
+		return false, ErrCapacity
+	}
+	group := b.pending[key]
+	if group != nil {
+		_, dup := group.ids[event.ID]
+		if dup || group.events[0].ID == event.ID || group.size+size > b.MaxBytes {
+			b.dispatch(group)
+			group = nil
+		}
+	}
+	if group == nil {
+		group = &bucket{bucketKey: key, done: make(chan struct{})}
+		b.pending[key] = group
+	}
+	index := len(group.events)
+	if index > 0 {
+		if group.ids == nil {
+			group.ids = make(map[UUID]struct{})
+		}
+		group.ids[event.ID] = struct{}{}
+	}
+	// The caller can return early on cancellation, so snapshot borrowed bytes.
+	event.Payload = bytes.Clone(event.Payload)
+	group.events = append(group.events, event)
+	if kind == textSend {
+		group.texts = append(group.texts, text)
+	}
+	group.charge += charge
+	group.size += size
+	b.count++
+	b.charge += charge
+	// Dispatch a full frame on the next scheduler turn so a burst can share
+	// one SQL call. An explicit MaxItems always wins.
+	combine := b.combineFrames && kind == eventSend
+	limit := b.MaxItems
+	if combine {
+		limit = frameMembers * 8
+	}
+	if group.size >= b.MaxBytes || len(group.events) == limit {
+		b.dispatch(group)
+	} else if combine && len(group.events) == frameMembers {
+		group.timer.Reset(0)
+	} else if index == 0 {
+		group.timer = time.AfterFunc(b.MaxWait, func() {
+			b.mu.Lock()
+			if b.pending[key] == group {
+				b.dispatch(group)
+			}
+			b.mu.Unlock()
+		})
+	}
+	b.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-group.done:
+		if group.err != nil {
+			return false, group.err
+		}
+		return group.mask[index], nil
+	}
+}
+
+// Caller holds mu. One completion wakes all callers in the batch.
+func (b *batcher) dispatch(group *bucket) {
+	delete(b.pending, group.bucketKey)
+	if group.timer != nil {
+		group.timer.Stop()
+	}
+	group.ids = nil
+	b.active[group] = struct{}{}
+	go func() {
+		err := group.commit(b.q)
+		if err == nil && len(group.mask) != len(group.events) {
+			err = errors.New("invalid publication mask")
+		}
+		b.mu.Lock()
+		b.count -= len(group.events)
+		b.charge -= group.charge
+		delete(b.active, group)
+		group.err = err
+		group.events, group.texts = nil, nil
+		close(group.done)
+		b.mu.Unlock()
+	}()
+}
+
+type submissions []*bucket
+
+func (b *batcher) submit(waiting submissions, closing bool) submissions {
+	b.mu.Lock()
+	if closing {
+		b.closed = true
+	}
+	for _, g := range b.pending {
+		b.dispatch(g)
+	}
+	if waiting == nil && len(b.active) > 1 {
+		waiting = make(submissions, 0, len(b.active))
+	}
+	for g := range b.active {
+		waiting = append(waiting, g)
+	}
+	b.mu.Unlock()
+	return waiting
+}
+
+func (waiting submissions) wait(ctx context.Context) error {
+	var err error
+	for _, g := range waiting {
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-g.done:
+			if g.err != nil {
+				err = errors.Join(err, g.err)
+			}
+		}
+	}
+	return err
+}
+
+func (g *bucket) commit(q *Queue) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if g.kind == eventSend {
+		_, err := q.publish(ctx, g.lane, g.events, g.ttl, &g.mask)
+		return err
+	}
+	n := len(g.events)
+	ids := make([]UUID, n)
+	for i := range ids {
+		ids[i] = g.events[i].ID
+	}
+	if g.kind == textSend {
+		return q.send(ctx, &g.mask, "SELECT tammarpg.enqueue_once_mask($1,$2,$3,$4)", g.lane, ids, g.texts, ttlInterval(g.ttl))
+	}
+	bodies := make([][]byte, n)
+	for i := range bodies {
+		bodies[i] = g.events[i].Payload
+	}
+	if g.kind == singleSend {
+		wire, err := q.encodeBodies(bodies, g.ttl)
+		if err != nil {
+			return err
+		}
+		var dates []*time.Time
+		for i, e := range g.events {
+			if e.ScheduledAt != nil {
+				if dates == nil {
+					dates = make([]*time.Time, n)
+				}
+				dates[i] = e.ScheduledAt
+			}
+		}
+		return q.send(ctx, &g.mask, "SELECT tammarpg.s1_put_batch($1,$2,$3,$4,$5)", g.lane, ids, wire, dates, ttlInterval(g.ttl))
+	}
+
+	at := g.events[0].ScheduledAt
+	var times []time.Time
+	if g.kind == scheduledSend {
+		for _, e := range g.events {
+			if !sameSchedule(e.ScheduledAt, at) {
+				times = make([]time.Time, n)
+				for i := range times {
+					times[i] = *g.events[i].ScheduledAt
+				}
+				at = nil
+				break
+			}
+		}
+	}
+	positions, err := q.sendBuffered(ctx, g.lane, ids, bodies, at, times, g.ttl)
+	if err != nil {
+		return err
+	}
+	g.mask = make([]bool, n)
+	for _, p := range positions {
+		if p < 1 || int(p) > n || g.mask[p-1] {
+			return errors.New("invalid insert positions")
+		}
+		g.mask[p-1] = true
+	}
+	return nil
+}

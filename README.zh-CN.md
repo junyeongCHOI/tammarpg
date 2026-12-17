@@ -14,6 +14,10 @@ tammarpg 是基于 PostgreSQL 15 及以上版本的后台任务队列。你可�
 
 [Node.js (TypeScript)](#nodejs-快速开始) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md) · [常见问题](#常见问题) · [基准测试](#基准测试)
 
+Go、Python 和 Rust SDK 使用各自的数据库驱动直接连接 PostgreSQL。五种 SDK 都支持单条和批量发送、定时投递、消费组，以及根据负载自动调整并发工作进程数。
+
+Node.js、Bun 和 Python 默认会合并同时收到的发布请求。Go 可通过 `Options.AutoBatch` 开启，Rust 可通过 `with_auto_batch` 开启。默认情况下，攒够 64 条或等待 2 毫秒就会发送。
+
 ## Node.js 快速开始
 
 需要 PostgreSQL 15 或更高版本。Node.js 22.x 需使用 22.15 以上版本，其他版本需为 23.8 或更高。设置 `PGHOST`、`PGPORT` 和 `PGUSER`，确保连接到可写实例。在 Node.js 项目中以数据库所有者身份执行以下命令一次。通道（lane）是用编号区分的队列。以下命令会创建编号为 42 的队列。
@@ -101,7 +105,7 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 
 ### 可以用 Go 发布事件，再用 Python 处理吗？
 
-可以。Node.js、Bun、Go、Python 和 Rust 共用相同的消费组表和消息格式，也能读取批量压缩的事件。请在发布事件前创建消费组。Node.js 和 Bun 共用同一套 TypeScript API。
+可以。请在发布事件前创建消费组。五种 SDK 共用相同的表和消息格式，也能读取其他 SDK 批量压缩的事件。Node.js 和 Bun 共用同一套 TypeScript API。
 
 ### 同一个任务可能执行两次吗？
 

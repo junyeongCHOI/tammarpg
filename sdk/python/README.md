@@ -16,8 +16,9 @@ psql -X -v ON_ERROR_STOP=1 -f sql/install.sql
 
 `Queue.connect()` uses PostgreSQL connection environment variables such as `PGHOST`,
 `PGPORT`, `PGUSER`, and `PGDATABASE`. It also accepts a DSN or asyncpg connection
-options. Await active `process_events` and worker tasks before leaving the queue
-context or calling `close()`. Closing the queue closes its pool.
+options. Stop workers before leaving the queue context. Closing the queue drains
+pending batches and active handlers, then closes its pool. Pass `on_idle_error`
+to receive a `ConnectionError` when an idle asyncpg connection drops.
 
 ```python
 import asyncio
@@ -40,6 +41,8 @@ asyncio.run(main())
 
 Provision lanes and groups with the database owner. Read the [database operations
 guide](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md#operations) for service roles and periodic maintenance.
+
+## Consumer groups
 
 - `publish_events` writes 1–1,000 events atomically and returns the number inserted.
   Split large batches to keep the uncompressed payloads and bind overhead within
@@ -67,7 +70,58 @@ guide](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md#operations) 
   Configure lane hibernation with `set_group_hibernation` and inspect its progress
   with `group_hibernation`. Maintenance can run from the database scheduler or
   via `maintain_groups` and `maintain_consumer_events`.
-- For the independent binary single-message queue, publish with `put_one` and
-  claim from shard `shard_for(event_id)` with `turn_one`. Pass the previous message
-  to `turn_one` to acknowledge it in the same call, or use `ack_one` and `fail_one`
-  directly. Keep write compression settings consistent when retrying a publication.
+
+## Other queue APIs
+
+| Payload | Publish | Claim | Complete |
+| --- | --- | --- | --- |
+| Text | `enqueue`, `enqueue_batch` | `consume`, `consume_batch` | `ack`, `ack_batch`, `fail` |
+| Binary, one UUID per message | `put_one` | `turn_one` on `shard_for(event_id)` | `ack_one`, `fail_one` |
+| Binary, one UUID per block | `enqueue_block` | `consume_block` | `ack_block`, `ack_item`, `fail_item` |
+| Buffered binary | `enqueue_buffered`, `buffered(lane).enqueue` | `turn_block_shard`, `BufferedLane.process` | Range, item or automatic |
+| Scheduled binary | `send_at`, `send_at_batch`, `send_at_block` | `consume_scheduled`, `wait_scheduled` | Range or item |
+
+`turn`, `turn_shard`, `turn_one`, `turn_block_shard` and `turn_scheduled` can acknowledge
+the previous claim while fetching the next. Omit `previous` on the first call.
+Use zero-based indices with `block.body(i)`, `block.event_id(i)`, `ack_item` and
+`fail_item`. A fixed block has one ID and returns `None` for each item ID.
+
+`send_at_batch` accepts a shared timezone-aware datetime or one per UUID.
+Pass `buffered=False` to claim fixed blocks from `send_at_block`.
+`wait_scheduled` polls using `schedule_wait_ms` until a claim or a stop signal.
+
+Inside the queue context above, use a sequence of `bytes` named `bodies` and a
+handler named `handle` to publish and drain a buffered lane.
+
+```python
+async with queue.buffered(42, max_items=128) as lane:
+    inserted = await asyncio.gather(*(lane.enqueue(uuid4(), body) for body in bodies))
+    while await lane.process(handle):
+        pass
+```
+
+`handle(event_id, body)` can be synchronous or async. Failed items are settled
+individually before `process` raises an `ExceptionGroup`. Use
+`queue.buffered_at(42, at)` for scheduled writes.
+
+## Throughput controls
+
+- Concurrent calls to `publish_event`, `enqueue`, `put_one` and `send_at` batch
+  automatically. Each returns its own insertion flag after commit. Use
+  `auto_batch=AutoBatchOptions(max_items=64, max_wait=0.002)` to set a two
+  millisecond window. `flush()` sends pending calls early. Full buffers raise
+  `BufferError`. Use `auto_batch=False, fast_single=True` for single-message SQL.
+- `compression="pack"` shares Zstandard frames across compatible events.
+  Choose `True` for individual compression, `"decode"` for read-only decoding or
+  `False` for raw bytes. Pass a `PayloadCodec` for custom thresholds and limits.
+  Keep settings consistent across retries.
+- For pipelined writes, install `python -m pip install './sdk/python[pipeline]'`
+  and use `Queue.connect(dsn, pipeline_depth=8, pipeline_connections=1)`.
+  Each write commits independently. One pool slot must remain for reads.
+  Supply `pipeline_dsn` explicitly with an existing pool or asyncpg-specific
+  options. The client never replays a write after a lost connection.
+- `run_event_workers` adjusts concurrency between `min_workers` and `max_workers`
+  unless `workers` is fixed. `run_workers` polls the 16 shards directly.
+  Both accept `read_load` returning `WorkerLoad` and `on_sample(sample, workers)`.
+  For Aurora, `aurora_writer_load(instance_id, fallback_capacity, get_metric_statistics)`
+  wraps an async CloudWatch callback. Timing options use seconds.

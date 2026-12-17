@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -109,39 +111,208 @@ type DeadLetter struct {
 	Worker    *string
 }
 
-// Options configures a Queue. Reads always recognize the tammarpg wire encoding.
+// Options configures a Queue. A nil AutoBatch sends each single call directly.
 type Options struct {
-	// DisableCompression keeps new payloads uncompressed. Reserved payload
-	// prefixes are still escaped.
-	DisableCompression bool
+	DisableCompression                 bool
+	Compression                        CompressionOptions
+	FastSingle                         bool
+	AutoBatch                          *AutoBatchOptions
+	SingleConcurrency                  int
+	PipelineDepth, PipelineConnections int
+	PipelineTimeout                    time.Duration
+	// Open calls OnIdleError when an idle connection fails a health check.
+	OnIdleError func(error)
 }
 
 // Queue is safe for concurrent use.
 type Queue struct {
-	pool        *pgxpool.Pool
-	compression bool
+	pool                      *pgxpool.Pool
+	codec                     *PayloadCodec
+	fastSingle                bool
+	singles                   singleLimiter
+	pipeline                  *publisher
+	auto                      *batcher
+	legacyReader, legacyAcker atomic.Bool
+
+	mu               sync.Mutex
+	lanes            map[*BufferedLane]struct{}
+	processing       sync.WaitGroup
+	stopping, closed chan struct{}
+	closeErr         error
 }
+
+var (
+	ErrClosed   = errors.New("tammarpg queue closed")
+	ErrCapacity = errors.New("tammarpg producer capacity exceeded")
+	errBind     = errors.New("publication exceeds PostgreSQL's message size")
+)
+
+const maxBind = (1 << 30) - (1 << 20)
 
 // Open creates a queue and checks the database connection.
 // An empty connString uses pgx's PostgreSQL environment defaults.
 func Open(ctx context.Context, connString string, options Options) (*Queue, error) {
-	pool, err := pgxpool.New(ctx, connString)
+	config, err := pgxpool.ParseConfig(connString)
 	if err != nil {
 		return nil, err
 	}
-	if err := pool.Ping(ctx); err != nil {
+	if report := options.OnIdleError; report != nil {
+		timeout := config.PingTimeout
+		config.ShouldPing = func(ctx context.Context, p pgxpool.ShouldPingParams) bool {
+			if p.IdleDuration <= time.Second {
+				return false
+			}
+			probe := ctx
+			if timeout > 0 {
+				var cancel context.CancelFunc
+				probe, cancel = context.WithTimeout(ctx, timeout)
+				defer cancel()
+			}
+			if err := p.Conn.Ping(probe); err != nil {
+				if ctx.Err() == nil {
+					report(err)
+				}
+				return true // Let pgx discard the failed connection.
+			}
+			return false
+		}
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		return nil, err
+	}
+	if err = pool.Ping(ctx); err != nil {
 		pool.Close()
 		return nil, err
 	}
-	return New(pool, options), nil
+	q, err := NewWithOptions(pool, options)
+	if err != nil {
+		pool.Close()
+	}
+	return q, err
 }
 
-// New uses an existing pool. Closing the queue closes the pool.
+// New uses an existing pool. It panics on invalid options. Closing the queue closes the pool.
 func New(pool *pgxpool.Pool, options Options) *Queue {
-	return &Queue{pool: pool, compression: !options.DisableCompression}
+	q, err := NewWithOptions(pool, options)
+	if err != nil {
+		panic(err)
+	}
+	return q
 }
 
-func (q *Queue) Close() { q.pool.Close() }
+func NewWithOptions(pool *pgxpool.Pool, options Options) (*Queue, error) {
+	if options.DisableCompression {
+		options.Compression.Mode = DecodeOnly
+	}
+	codec, err := NewPayloadCodec(options.Compression)
+	if err != nil {
+		return nil, err
+	}
+	if options.SingleConcurrency < 0 {
+		return nil, errors.New("invalid single concurrency")
+	}
+	if options.SingleConcurrency == 0 {
+		options.SingleConcurrency = 2
+	}
+	q := &Queue{pool: pool, codec: codec, fastSingle: options.FastSingle, stopping: make(chan struct{}), closed: make(chan struct{})}
+	if pool != nil && options.SingleConcurrency < int(pool.Config().MaxConns) {
+		q.singles.limit = options.SingleConcurrency
+		q.singles.gates = make(map[gateKey]*singleGate)
+	}
+	if options.AutoBatch != nil {
+		q.auto, err = newBatcher(q, *options.AutoBatch)
+		if err != nil {
+			return nil, err
+		}
+	}
+	q.pipeline, err = newPublisher(pool, options)
+	if err != nil {
+		return nil, err
+	}
+	return q, nil
+}
+
+func (q *Queue) beginProcess() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	select {
+	case <-q.stopping:
+		return ErrClosed
+	default:
+	}
+	q.processing.Add(1)
+	return nil
+}
+
+func (q *Queue) buffers() []*BufferedLane {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	lanes := make([]*BufferedLane, 0, len(q.lanes))
+	for lane := range q.lanes {
+		lanes = append(lanes, lane)
+	}
+	return lanes
+}
+
+// Flush dispatches accepted automatic and buffered writes and waits for their commits.
+func (q *Queue) Flush(ctx context.Context) error {
+	var pending submissions
+	if q.auto != nil {
+		pending = q.auto.submit(pending, false)
+	}
+	for _, l := range q.buffers() {
+		pending = l.b.submit(pending, false)
+	}
+	return pending.wait(ctx)
+}
+
+func (q *Queue) Close() { _ = q.Shutdown(context.Background()) }
+
+// Shutdown stops accepting buffered writes and drains accepted work. Cancellation
+// stops waiting for shutdown without abandoning a committed delivery.
+func (q *Queue) Shutdown(ctx context.Context) error {
+	q.mu.Lock()
+	select {
+	case <-q.stopping:
+	default:
+		close(q.stopping)
+		go q.drain()
+	}
+	q.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-q.closed:
+		return q.closeErr
+	}
+}
+
+func (q *Queue) drain() {
+	var pending submissions
+	if q.auto != nil {
+		pending = q.auto.submit(nil, true)
+	}
+	lanes := q.buffers()
+	for _, l := range lanes {
+		l.startClose()
+	}
+	q.closeErr = pending.wait(context.Background())
+	for _, l := range lanes {
+		<-l.closed
+		if l.closeErr != nil {
+			q.closeErr = errors.Join(q.closeErr, l.closeErr)
+		}
+	}
+	q.processing.Wait()
+	if q.pipeline != nil {
+		q.pipeline.close()
+	}
+	if q.pool != nil {
+		q.pool.Close()
+	}
+	close(q.closed)
+}
 
 // CreateLane initializes a lane using the schema owner's connection.
 func (q *Queue) CreateLane(ctx context.Context, lane int64) error {

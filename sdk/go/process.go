@@ -29,6 +29,10 @@ func (q *Queue) ProcessEvents(ctx context.Context, lane int64, group string, han
 	if err := options.defaults(); err != nil {
 		return 0, err
 	}
+	if err := q.beginProcess(); err != nil {
+		return 0, err
+	}
+	defer q.processing.Done()
 	return q.process(ctx, ctx, lane, group, handle, options)
 }
 
@@ -89,7 +93,7 @@ func (q *Queue) process(claimCtx, ctx context.Context, lane int64, group string,
 		}
 	}
 	if len(success) != 0 {
-		count, err := q.AckEvents(ctx, lane, group, success)
+		count, err := q.ackEvents(ctx, lane, group, success)
 		if err := settlementError("ACK", count, len(success), err); err != nil {
 			errs = append(errs, err)
 		}
@@ -119,6 +123,8 @@ func handlerReason(err error) string {
 }
 
 type WorkerOptions struct {
+	// Pool configures adaptive concurrency. A zero value preserves a fixed width.
+	Pool WorkerPoolOptions
 	ProcessOptions
 	// MaxWorkers defaults to 16 concurrent batches.
 	MaxWorkers int
@@ -141,6 +147,9 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 	if err := options.ProcessOptions.defaults(); err != nil {
 		return err
 	}
+	if options.Pool.Max != 0 {
+		options.MaxWorkers = options.Pool.Max
+	}
 	if options.MaxWorkers == 0 {
 		options.MaxWorkers = 16
 	}
@@ -149,6 +158,9 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 	}
 	if options.Burst == 0 {
 		options.Burst = 8
+	}
+	if options.Pool.IdleWait != 0 {
+		options.IdleWait = options.Pool.IdleWait
 	}
 	if options.IdleWait == 0 {
 		options.IdleWait = 25 * time.Millisecond
@@ -160,8 +172,24 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 		return fmt.Errorf("discovery page size: %w", err)
 	}
 
-	control, stop := context.WithCancelCause(ctx)
-	defer stop(nil)
+	pool := options.Pool
+	if pool.ScalingOptions == (ScalingOptions{}) && pool.ReadLoad == nil && pool.OnSample == nil {
+		pool.Min = options.MaxWorkers
+	}
+	pool.Max, pool.IdleWait = options.MaxWorkers, options.IdleWait
+	if err := q.beginProcess(); err != nil {
+		return err
+	}
+	defer q.processing.Done()
+	control, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go func() {
+		select {
+		case <-control.Done():
+		case <-q.stopping:
+			cancel(ErrClosed)
+		}
+	}()
 	active := context.WithoutCancel(ctx)
 
 	// Slots share one discovery page. Once a page is assigned, even a slow
@@ -171,7 +199,7 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 	var after int64
 	var cursor, turns int
 	var idleUntil time.Time
-	takeLane := func() (int64, bool, error) {
+	takeLane := func(control context.Context) (int64, bool, error) {
 		discovery.Lock()
 		defer discovery.Unlock()
 		for cursor == turns && control.Err() == nil {
@@ -204,42 +232,27 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 		return lane, true, nil
 	}
 
-	var workers sync.WaitGroup
-	for range options.MaxWorkers {
-		workers.Go(func() {
-			for control.Err() == nil {
-				lane, ready, err := takeLane()
-				if err != nil {
-					stop(err)
-					return
-				}
-				worked := false
-				if ready {
-					for i := 0; i < options.Burst && control.Err() == nil; i++ {
-						n, err := q.process(control, active, lane, group, func(ctx context.Context, event DeliveredEvent) error {
-							return handle(ctx, lane, event)
-						}, options.ProcessOptions)
-						if err != nil {
-							stop(err)
-							return
-						}
-						worked = worked || n > 0
-						if n < options.Limit {
-							break
-						}
-					}
-				}
-				if !worked && control.Err() == nil {
-					timer := time.NewTimer(options.IdleWait)
-					select {
-					case <-timer.C:
-					case <-control.Done():
-						timer.Stop()
-					}
-				}
-			}
-		})
+	type slot struct {
+		lane      int64
+		remaining int
 	}
-	workers.Wait()
-	return context.Cause(control)
+	slots := make([]slot, options.MaxWorkers)
+	return runPool(control, options.MaxWorkers, func(claim context.Context, id int) (int, error) {
+		state := &slots[id]
+		if state.remaining == 0 {
+			lane, ready, err := takeLane(claim)
+			if !ready || err != nil {
+				return 0, err
+			}
+			state.lane, state.remaining = lane, options.Burst
+		}
+		n, err := q.process(claim, active, state.lane, group, func(ctx context.Context, event DeliveredEvent) error {
+			return handle(ctx, state.lane, event)
+		}, options.ProcessOptions)
+		state.remaining--
+		if n < options.Limit {
+			state.remaining = 0
+		}
+		return n, err
+	}, pool)
 }

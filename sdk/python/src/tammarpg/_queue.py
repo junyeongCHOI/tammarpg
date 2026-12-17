@@ -1,11 +1,19 @@
-from collections.abc import Sequence
-from datetime import timedelta
+import asyncio
+import re
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime, timedelta
 from hashlib import sha256
-from typing import Any, Self
+from typing import Any, Self, cast
+from weakref import WeakValueDictionary
 from uuid import UUID
 
 import asyncpg
 
+from ._base import watch_idle
+from ._batches import AutoBatchOptions, Batcher, Bucket, Key, positions_mask
+from ._blocks import BlockQueue, _time
+from ._buffered import BufferedLane
+from ._text import TextQueue
 from ._codec import ENVELOPE_OVERHEAD, FRAME_LIMIT, MAGIC, Codec
 from ._single import SingleQueue
 from ._types import (
@@ -14,6 +22,7 @@ from ._types import (
 )
 from ._workers import process_events
 
+_EVENT_TYPE = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 _ONE_SECOND = timedelta(seconds=1)
 _MISSING_ROUTINE = ("42883", "42501")
 _BIND_LIMIT = (1 << 30) - 1
@@ -44,25 +53,79 @@ def _frame_starts(receipts: tuple[UUID, ...]) -> list[UUID] | None:
     return starts
 
 
-class Queue(SingleQueue):
+class Queue(SingleQueue, BlockQueue, TextQueue):
     """Async event client backed by an asyncpg pool."""
 
     def __init__(
         self, pool: asyncpg.Pool, *, compress: bool = True, max_payload_bytes: int = FRAME_LIMIT,
+        compression: Codec | str | bool | None = None, fast_single: bool = False,
+        auto_batch: bool | AutoBatchOptions = True, single_concurrency: int = 2,
+        pipeline_depth: int = 1, pipeline_connections: int = 1, pipeline_dsn: str | None = None,
     ):
+        if type(single_concurrency) is not int or single_concurrency < 1:
+            raise ValueError("single_concurrency must be a positive integer")
+        if not isinstance(auto_batch, (bool, AutoBatchOptions)) or type(fast_single) is not bool:
+            raise TypeError("invalid auto_batch or fast_single")
         self._pool = pool
-        self._codec = Codec(compress, max_payload_bytes)
+        if isinstance(compression, Codec):
+            self._codec = compression
+        else:
+            mode = ("pack" if compression is None else "raw" if compression is False
+                    else "individual" if compression is True else compression)
+            self._codec = Codec(compress, max_payload_bytes, mode=mode)
+        self._fast = fast_single
+        self._concurrency = single_concurrency
+        self._gates = WeakValueDictionary()
+        self._closing = None
+        self._active = 0
+        self._drained = asyncio.Event()
+        self._buffered = set()
+        self._pipeline = None
+        if type(pipeline_depth) is not int or not 1 <= pipeline_depth <= 64 or (
+            type(pipeline_connections) is not int or not 1 <= pipeline_connections <= 32
+        ):
+            raise ValueError("expected pipeline_depth 1..64 and pipeline_connections 1..32")
+        if pipeline_depth > 1:
+            if pipeline_dsn is None:
+                raise ValueError("provide pipeline_dsn for an external pool")
+            try:
+                from ._pipeline import Pipeline
+            except ImportError as exc:
+                raise ImportError("install tammarpg[pipeline] for pipelined writes") from exc
+            self._pipeline = Pipeline(pipeline_dsn, pipeline_depth, pipeline_connections)
+        self._write = self._pipeline.fetchval if self._pipeline else pool.fetchval
+        self._auto = None
+        if auto_batch:
+            opts = auto_batch if isinstance(auto_batch, AutoBatchOptions) else AutoBatchOptions()
+            self._auto = Batcher(opts, self._commit, pack=self._codec.shared, merge_frames=auto_batch is True)
         self._compact = True
         self._compact_ack = True
 
     @classmethod
     async def connect(
         cls, dsn: str | None = None, *, min_size: int = 1, max_size: int = 10,
-        compress: bool = True, max_payload_bytes: int = FRAME_LIMIT, **kwargs: Any,
+        compress: bool = True, max_payload_bytes: int = FRAME_LIMIT, compression: Codec | str | bool | None = None,
+        fast_single: bool = False, auto_batch: bool | AutoBatchOptions = True, single_concurrency: int = 2,
+        pipeline_depth: int = 1, pipeline_connections: int = 1, pipeline_dsn: str | None = None,
+        on_idle_error: Callable[[Exception], None] | None = None, **kwargs: Any,
     ) -> Self:
+        if pipeline_depth > 1:
+            if pipeline_connections >= max_size:
+                raise ValueError("reserve at least one regular pool connection")
+            if pipeline_dsn is None:
+                if kwargs:
+                    raise ValueError("provide pipeline_dsn when using asyncpg connection options")
+                pipeline_dsn = dsn or ""
+            max_size -= pipeline_connections
+        if on_idle_error is not None:
+            base = kwargs.get("connection_class", asyncpg.Connection)
+            kwargs["connection_class"] = watch_idle(base, on_idle_error)
         pool = await asyncpg.create_pool(dsn, min_size=min_size, max_size=max_size, **kwargs)
         try:
-            return cls(pool, compress=compress, max_payload_bytes=max_payload_bytes)
+            return cls(pool, compress=compress, max_payload_bytes=max_payload_bytes, compression=compression,
+                       fast_single=fast_single, auto_batch=auto_batch, single_concurrency=single_concurrency,
+                       pipeline_depth=pipeline_depth, pipeline_connections=pipeline_connections,
+                       pipeline_dsn=pipeline_dsn)
         except BaseException:
             await pool.close()
             raise
@@ -73,9 +136,64 @@ class Queue(SingleQueue):
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
 
+    def buffered(self, lane: int, **options: Any) -> BufferedLane:
+        return BufferedLane(self, lane, **options)
+
+    def buffered_at(self, lane: int, at: datetime, **options: Any) -> BufferedLane:
+        return BufferedLane(self, lane, at=_time(at), **options)
+
+    async def _settle(self, closing: bool) -> None:
+        ops: list[Awaitable[object]] = [b.close() if closing else b.flush() for b in self._buffered]
+        if self._auto:
+            ops.append(self._auto.flush())
+        if closing and self._active:
+            ops.append(self._drained.wait())
+        results = await asyncio.gather(*ops, return_exceptions=True)
+        errors = [e for e in results if isinstance(e, BaseException)]
+        if errors:
+            raise BaseExceptionGroup("queue flush failed", errors)
+
+    async def flush(self) -> None:
+        await self._settle(False)
+
     async def close(self) -> None:
-        """Close the pool after awaiting processing and worker tasks."""
-        await self._pool.close()
+        """Drain accepted batches and handlers before closing the pool."""
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._close())
+        await asyncio.shield(self._closing)
+
+    async def _close(self) -> None:
+        try:
+            await self._settle(True)
+        finally:
+            try:
+                if self._pipeline:
+                    await self._pipeline.close()
+            finally:
+                await self._pool.close()
+
+    def _gate(self, key: object) -> asyncio.Semaphore:
+        gate = self._gates.get(key)
+        if gate is None:
+            self._gates[key] = gate = asyncio.Semaphore(self._concurrency)
+        return gate
+
+    async def _commit(self, key: Key, bucket: Bucket) -> bool | Sequence[bool]:
+        kind, lane, ttl, _, _ = key
+        if kind == "event":
+            events = tuple(cast(Event, item[1]) for item in bucket.items)
+            result = await self._publish(lane, events, ttl, mask=True)
+            return cast(bool | Sequence[bool], result)
+        ids, wires, dates = zip(*bucket.items)
+        if kind == "text":
+            return await self._write("SELECT tammarpg.enqueue_once_mask($1,$2,$3,$4)", lane, ids, wires, ttl)
+        if kind == "s1":
+            return await self._write(
+                "SELECT tammarpg.s1_put_batch($1,$2,$3,$4,$5)", lane, ids, wires, dates if any(dates) else None, ttl,
+            )
+        shared = all(at == dates[0] for at in dates)
+        positions = await self._schedule(lane, ids, wires, dates[0] if shared else dates, ttl)
+        return positions_mask(len(ids), positions)
 
     async def create_lane(self, lane: int) -> bool:
         created = await self._pool.fetchval(
@@ -167,7 +285,7 @@ class Queue(SingleQueue):
     async def configure_group_scale(self, key: str, quantum: int) -> None:
         await self._pool.execute("SELECT tammarpg.configure_group_scale($1,$2)", key, quantum)
 
-    async def set_group_hibernation(self, key: str, after: timedelta | None) -> None:
+    async def set_group_hibernation(self, key: str, after: timedelta | None = timedelta(hours=1)) -> None:
         await self._pool.execute("SELECT tammarpg.set_group_hibernation($1,$2)", key, after)
 
     async def group_hibernation(self, key: str) -> GroupHibernation | None:
@@ -188,13 +306,28 @@ class Queue(SingleQueue):
         at = scheduled_utc(event.scheduled_at)
         body = event.payload
         self._codec.check(body)
+        self._check_open()
+        if len(event.type) > 128 or not _EVENT_TYPE.fullmatch(event.type):
+            raise ValueError("expected a dotted event type of 1..128 ASCII characters")
+        if self._auto:
+            return await self._auto.push("event", lane, event.event_id, event, at, ttl)
+        with self._track():
+            if self._pipeline:
+                return await self._publish_one(lane, event, at, ttl)
+            async with self._gate(lane):
+                return await self._publish_one(lane, event, at, ttl)
+
+    async def _publish_one(
+        self, lane: int, event: Event, at: datetime | None, ttl: timedelta | None,
+    ) -> bool:
+        body = event.payload
         wire = self._codec.encode(body)
         if wire is body:
-            return await self._pool.fetchval(
+            return await self._write(
                 "SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)",
                 lane, event.event_id, event.type, body, at, ttl,
             )
-        flags = await self._pool.fetchval(
+        flags = await self._write(
             "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)",
             lane, [event.event_id], [event.type], [wire], [at] if at is not None else None, ttl,
             [sha256(body).digest()],
@@ -205,7 +338,16 @@ class Queue(SingleQueue):
         self, lane: int, events: Sequence[Event], ttl: timedelta | None = None,
     ) -> int:
         """Publish up to 1,000 events atomically and return the inserted count."""
-        batch = tuple(events)
+        with self._track():
+            batch = tuple(events)
+            if len(batch) == 1 and not self._pipeline:
+                async with self._gate(lane):
+                    return cast(int, await self._publish(lane, batch, ttl, mask=False))
+            return cast(int, await self._publish(lane, batch, ttl, mask=False))
+
+    async def _publish(
+        self, lane: int, batch: tuple[Event, ...], ttl: timedelta | None, *, mask: bool,
+    ) -> int | Sequence[bool]:
         count = _limit(len(batch))
         ids = [event.event_id for event in batch]
         types = [event.type for event in batch]
@@ -229,29 +371,31 @@ class Queue(SingleQueue):
                 signatures = [sha256(body).digest() for body in bodies]
                 try:
                     if len(frames) == 1:
-                        first = await self._pool.fetchval(
+                        first = await self._write(
                             "SELECT (tammarpg.publish_frame($1,$2,$3,$4,$5,$6,$7))[1]",
                             lane, ids, types[0], signatures, frames[0], dates[0], ttl,
                         )
                     else:
-                        first = await self._pool.fetchval(
+                        first = await self._write(
                             "SELECT (tammarpg.publish_frames($1,$2,$3,$4,$5,$6,$7))[1]",
                             lane, ids, types[0], signatures, frames, dates[0], ttl,
                         )
-                    return count if first else 0
-                except asyncpg.PostgresError as error:
+                    return first if mask else count if first else 0
+                except Exception as error:
                     # SQL uses TP001 only after rolling back a mixed frame insert.
-                    if error.sqlstate != "TP001":
+                    if getattr(error, "sqlstate", None) != "TP001":
                         raise
         wire = [self._codec.encode(body) for body in bodies]
         args = (lane, ids, types, wire, dates if any(dates) else None, ttl)
         if all(encoded is body for encoded, body in zip(wire, bodies)):
-            return await self._pool.fetchval("SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6)", *args)
-        flags = await self._pool.fetchval(
+            if mask:
+                return await self._write("SELECT tammarpg.publish_events_mask($1,$2,$3,$4,$5,$6)", *args)
+            return await self._write("SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6)", *args)
+        flags = await self._write(
             "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)", *args,
             signatures if signatures is not None else [sha256(body).digest() for body in bodies],
         )
-        return sum(flags)
+        return flags if mask else sum(flags)
 
     def _payloads(self, rows: list[asyncpg.Record], offset: int) -> list[bytes]:
         payloads = [b""] * len(rows)
@@ -304,6 +448,15 @@ class Queue(SingleQueue):
         scheduled: bool = False, worker: str | None = None,
     ) -> list[DeliveredEvent]:
         args = (lane, group, _limit(limit), scheduled, worker)
+        if limit == 1:
+            async with self._gate((lane, group)):
+                return await self._consume(args)
+        return await self._consume(args)
+
+    async def _consume(self, args: tuple[Any, ...]) -> list[DeliveredEvent]:
+        if self._codec.raw:
+            rows = await self._pool.fetch("SELECT * FROM tammarpg.consume_events($1,$2,$3,$4,$5)", *args)
+            return [DeliveredEvent(*row) for row in rows]
         if self._compact:
             try:
                 rows = await self._pool.fetch("SELECT * FROM tammarpg.consume_event_frames($1,$2,$3,$4,$5)", *args)
@@ -323,8 +476,16 @@ class Queue(SingleQueue):
         return events[0] if events else None
 
     async def ack_events(self, lane: int, group: str, receipts: Sequence[UUID]) -> int:
+        # A split frame can require a second query before the pool can close.
+        with self._track():
+            return await self._ack_events(lane, group, receipts)
+
+    async def _ack_events(self, lane: int, group: str, receipts: Sequence[UUID]) -> int:
         batch = tuple(receipts)
         _limit(len(batch))
+        if len(batch) == 1:
+            async with self._gate((lane, group)):
+                return await self._pool.fetchval("SELECT tammarpg.ack_events($1,$2,$3)", lane, group, batch)
         starts = _frame_starts(batch) if self._compact_ack else None
         if starts:
             try:
@@ -349,6 +510,11 @@ class Queue(SingleQueue):
         return await self.fail_events(lane, group, (receipt,), reason) == 1
 
     async def dead_letters(self, lane: int, group: str, limit: int = 100) -> list[DeadLetter]:
+        if self._codec.raw:
+            rows = await self._pool.fetch(
+                "SELECT * FROM tammarpg.consumer_dead_letters($1,$2,$3)", lane, group, _limit(limit),
+            )
+            return [DeadLetter(*row) for row in rows]
         rows = await self._pool.fetch(
             "SELECT * FROM tammarpg.consumer_dead_letters_wire($1,$2,$3)", lane, group, _limit(limit),
         )
@@ -385,4 +551,7 @@ class Queue(SingleQueue):
         self, lane: int, group: str, handler: EventHandler, *, limit: int = 64,
         concurrency: int = 1, scheduled: bool = False, worker: str | None = None,
     ) -> int:
-        return await process_events(self, lane, group, handler, _limit(limit), _limit(concurrency), scheduled, worker)
+        with self._track():
+            return await process_events(
+                self, lane, group, handler, _limit(limit), _limit(concurrency), scheduled, worker,
+            )

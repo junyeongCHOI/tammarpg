@@ -56,8 +56,28 @@ func run(ctx context.Context) error {
 }
 ```
 
-- `PublishEvents` writes up to 1,000 events atomically. Reuse the same UUID and original bytes on retries. Set `ScheduledAt` to schedule an event and use `ClaimOptions{Scheduled: true}` on scheduled consumers. A zero TTL means no expiry.
-- Use `ConsumeEvents`, `AckEvents`, and `FailEvents` for explicit claims and settlement. `RunEventWorkers` polls ready lanes until its context is canceled or processing fails, then lets active batches finish and settle.
-- Manage per-subscription rate limits, shared lane quotas, pauses, hibernation, and dead-letter recovery with the queue's administration methods. Use database [maintenance](../../README.md#operations) to process timeouts and retention.
-- Payloads are bytes, including empty and non-UTF-8 data, up to 16 MiB each. Reads accept raw payloads, escaped payloads, and individual or shared Zstandard frames from the TypeScript SDK. Eligible writes are compressed by default. Set `Options{DisableCompression: true}` to write uncompressed payloads.
-- For independent, single-message queues, use `PutOne`, `TurnOne`, `AckOne`, and `FailOne`. Use `ShardFor` to find a message's shard. Preserve the payload encoding when replaying an ID in this queue.
+## Publishing and consuming
+
+Reuse the same UUID and payload on retries. A zero TTL means no expiry. For a scheduled job, the TTL starts at its scheduled time. A zero receipt timeout uses 15 minutes.
+
+| Delivery | Publish | Receive and settle |
+| --- | --- | --- |
+| Consumer groups | `PublishEvent`, `PublishEvents` | `ProcessEvents` or `ConsumeEvents`, `AckEvents`, `FailEvents` |
+| Independent bytes | `PutOne` | `TurnOne`, `AckOne`, `FailOne` |
+| Text | `Enqueue`, `EnqueueBatch` | `Consume`, `ConsumeBatch`, `Ack`, `AckBatch`, `Fail` |
+| Fixed blocks | `EnqueueBlock`, `SendAtBlock` | `ConsumeBlock`, `ConsumeScheduled` with `Fixed: true` |
+| One UUID per item | `EnqueueBuffered`, `SendAt`, `SendAtBatch`, `SendAtTimes` | `ConsumeBuffered`, `ConsumeScheduled`, `WaitScheduled` |
+
+- `PublishEvents` commits up to 1,000 events atomically. Set `ScheduledAt` and use `ClaimOptions{Scheduled: true}` for scheduled events. Use `DeadLetters`, `RedriveEvents`, and `DiscardEvents` to manage exhausted retries.
+- `Turn`, `TurnOne`, `TurnShard`, `TurnBlockShard`, and `TurnScheduled` acknowledge the previous receipt and claim the next job in one query. Pass `nil` to start. Keep the lane and delivery mode constant. Use `ShardFor` or `WorkerShards` to select shards.
+- `Block.Body(i)` decodes only the requested item. `EventID(i)`, `AckItem`, and `FailItem` use the same zero-based index within the received range. Use `AckBlock` when the entire range succeeds. `WaitScheduled` respects context cancellation and uses the database clock.
+- `q.Buffered(lane, options)` and `q.BufferedAt(lane, at, options)` group concurrent `Enqueue` calls. `Process` handles one range, settling each item separately if a handler fails. Call `Close(ctx)` when done.
+
+## Throughput and shutdown
+
+- Singles send immediately by default. Set `Options{AutoBatch: &tammarpg.AutoBatchOptions{}}` to group concurrent calls by lane, API, and TTL. The defaults are 64 items or 2 ms. Compatible full frames can share a request. Each caller gets its own insertion result. Pending limits include in-flight writes and return `ErrCapacity` when full.
+- `PipelineDepth` above one pipelines independent producer commits. Reserve at least one pool connection for consumers. `FastSingle` selects the optimized text and scheduled single-item functions. `SingleConcurrency` bounds competing single-event operations.
+- The default codec packs matching events into shared Zstandard frames. The default limit is 16 MiB per message. Set `Compression.Mode` to `Individual`, `DecodeOnly`, or `Raw` to change encoding. Use `Raw` only with peers that also bypass the codec. Keep the encoding stable when replaying a text, byte or block UUID.
+- `RunEventWorkers` polls ready lanes. Set `WorkerOptions.Pool.ScalingOptions` to vary concurrency. Supply `Pool.ReadLoad` and `Pool.OnSample` for capacity and metrics. `AuroraWriterLoad` adapts your CloudWatch callback. `RunWorkers` runs a custom shard handler.
+- Use group methods for rates, pauses, and hibernation. Schedule [database maintenance](../../README.md#operations) for timeouts and retention.
+- `Flush(ctx)` waits for accepted batches. Canceling a waiting producer can leave its write in flight. Retry with the original UUID. `Shutdown(ctx)` drains buffered writes and active handlers, then closes the pool. `Close()` waits without a deadline.

@@ -9,20 +9,54 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+func checkEventType(name string) error {
+	if len(name) == 0 || len(name) > 128 || name[0] == '.' || name[len(name)-1] == '.' {
+		return errEventType
+	}
+	for i := range len(name) {
+		switch c := name[i]; {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_':
+		case c == '.' && name[i-1] != '.':
+		default:
+			return errEventType
+		}
+	}
+	return nil
+}
+
+var errEventType = errors.New("expected a dotted event type of 1..128 ASCII characters")
+
 // PublishEvent returns false when the matching event ID was already published.
 // A zero TTL has no expiry. For scheduled events, TTL starts at ScheduledAt.
 func (q *Queue) PublishEvent(ctx context.Context, lane int64, event Event, ttl time.Duration) (bool, error) {
-	if len(event.Payload) > maxPayloadBytes {
+	if err := checkEventType(event.Type); err != nil {
+		return false, err
+	}
+	if len(event.Payload) > q.codec.max {
 		return false, errPayloadSize
 	}
 	if err := checkTTL(ttl); err != nil {
 		return false, err
 	}
-	body, changed := encodePayload(event.Payload, q.compression)
+	if q.auto != nil {
+		return q.auto.push(ctx, eventSend, lane, ttl, event, "")
+	}
+	return q.publishOne(ctx, lane, event, ttl)
+}
+
+func (q *Queue) publishOne(ctx context.Context, lane int64, event Event, ttl time.Duration) (bool, error) {
+	if q.pipeline == nil {
+		release, err := q.acquireSingle(ctx, lane, "")
+		if err != nil {
+			return false, err
+		}
+		defer release()
+	}
+	body, changed := q.codec.encode(event.Payload)
 	var added bool
 	if !changed {
-		err := q.pool.QueryRow(ctx, "SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)",
-			lane, event.ID, event.Type, body, event.ScheduledAt, ttlInterval(ttl)).Scan(&added)
+		err := q.send(ctx, &added, "SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)",
+			lane, event.ID, event.Type, body, event.ScheduledAt, ttlInterval(ttl))
 		return added, err
 	}
 	hash := sha256.Sum256(event.Payload)
@@ -30,32 +64,54 @@ func (q *Queue) PublishEvent(ctx context.Context, lane int64, event Event, ttl t
 	if event.ScheduledAt != nil {
 		dates = []*time.Time{event.ScheduledAt}
 	}
-	err := q.pool.QueryRow(ctx, `SELECT (tammarpg.publish_encoded_events($1,
+	err := q.send(ctx, &added, `SELECT (tammarpg.publish_encoded_events($1,
 		ARRAY[$2::uuid],ARRAY[$3::text],ARRAY[$4::bytea],$5,$6,ARRAY[$7::bytea]))[1]`,
-		lane, event.ID, event.Type, body, dates, ttlInterval(ttl), hash[:]).Scan(&added)
+		lane, event.ID, event.Type, body, dates, ttlInterval(ttl), hash[:])
 	return added, err
 }
 
 // PublishEvents writes 1..1000 events atomically and returns the number inserted.
 func (q *Queue) PublishEvents(ctx context.Context, lane int64, events []Event, ttl time.Duration) (int, error) {
-	if err := limit(len(events)); err != nil {
-		return 0, err
-	}
-	if len(events) == 1 {
-		added, err := q.PublishEvent(ctx, lane, events[0], ttl)
-		if added {
-			return 1, err
+	// A mixed replay may need a second statement before the pool can close.
+	if q.codec.mode == Pack && len(events) > 1 {
+		if err := q.beginProcess(); err != nil {
+			return 0, err
 		}
+		defer q.processing.Done()
+	}
+	return q.publish(ctx, lane, events, ttl, nil)
+}
+
+func (q *Queue) publish(ctx context.Context, lane int64, events []Event, ttl time.Duration, mask *[]bool) (int, error) {
+	if err := limit(len(events)); err != nil {
 		return 0, err
 	}
 	if err := checkTTL(ttl); err != nil {
 		return 0, err
 	}
+	if len(events) == 1 && mask == nil {
+		if err := checkEventType(events[0].Type); err != nil {
+			return 0, err
+		}
+		if err := q.codec.CheckSize(events[0].Payload); err != nil {
+			return 0, err
+		}
+		added, err := q.publishOne(ctx, lane, events[0], ttl)
+		if added {
+			return 1, err
+		}
+		return 0, err
+	}
 	ids := make([]UUID, len(events))
-	homogeneous := q.compression
+	homogeneous := q.codec.mode == Pack && len(events) > 1
 	for i, event := range events {
-		if len(event.Payload) > maxPayloadBytes {
+		if len(event.Payload) > q.codec.max {
 			return 0, errPayloadSize
+		}
+		if i == 0 || event.Type != events[0].Type {
+			if err := checkEventType(event.Type); err != nil {
+				return 0, err
+			}
 		}
 		ids[i] = event.ID
 		if homogeneous && (event.Type != events[0].Type || !sameSchedule(event.ScheduledAt, events[0].ScheduledAt)) {
@@ -65,10 +121,16 @@ func (q *Queue) PublishEvents(ctx context.Context, lane int64, events []Event, t
 	var hashes [][]byte
 	keep := ttlInterval(ttl)
 	if homogeneous {
-		if frames := packFrames(events); frames != nil {
+		if frames := q.codec.packFrames(events); frames != nil {
 			hashes = eventDigests(events)
 			n, err := q.publishFrames(ctx, lane, events[0], ids, hashes, frames, keep)
 			if sqlState(err) != "TP001" {
+				if err == nil && mask != nil {
+					*mask = make([]bool, len(events))
+					for i := range *mask {
+						(*mask)[i] = n != 0
+					}
+				}
 				return n, err
 			}
 			// A mixed replay falls back to per-event conflict checks.
@@ -81,11 +143,11 @@ func (q *Queue) PublishEvents(ctx context.Context, lane int64, events []Event, t
 	var size int64
 	for i, event := range events {
 		types[i] = event.Type
-		body, changed := encodePayload(event.Payload, q.compression)
+		body, changed := q.codec.encode(event.Payload)
 		size += int64(len(body))
 		// Leave room for the array headers and remaining query arguments.
-		if size > (1<<30)-(1<<20) {
-			return 0, errors.New("publication exceeds PostgreSQL's message size")
+		if size > maxBind {
+			return 0, errBind
 		}
 		bodies[i] = body
 		encoded = encoded || changed
@@ -97,14 +159,29 @@ func (q *Queue) PublishEvents(ctx context.Context, lane int64, events []Event, t
 		}
 	}
 	if !encoded {
-		return q.count(ctx, "SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6)", lane, ids, types, bodies, dates, keep)
+		if mask != nil {
+			return 0, q.send(ctx, mask, "SELECT tammarpg.publish_events_mask($1,$2,$3,$4,$5,$6)", lane, ids, types, bodies, dates, keep)
+		}
+		var count int
+		err := q.send(ctx, &count, "SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6)", lane, ids, types, bodies, dates, keep)
+		return count, err
 	}
 	if hashes == nil {
 		hashes = eventDigests(events)
 	}
-	return q.count(ctx, `SELECT count(*)::integer FROM
-		unnest(tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)) AS inserted(value) WHERE value`,
-		lane, ids, types, bodies, dates, keep, hashes)
+	var result []bool
+	err := q.send(ctx, &result, "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)", lane, ids, types, bodies, dates, keep, hashes)
+	if mask != nil {
+		*mask = result
+		return 0, err
+	}
+	count := 0
+	for _, added := range result {
+		if added {
+			count++
+		}
+	}
+	return count, err
 }
 
 func checkTTL(ttl time.Duration) error {
@@ -132,7 +209,7 @@ func eventDigests(events []Event) [][]byte {
 	return digests
 }
 
-func packFrames(events []Event) [][]byte {
+func (c *PayloadCodec) packFrames(events []Event) [][]byte {
 	frames := make([][]byte, 0, (len(events)+frameMembers-1)/frameMembers)
 	var scratch []byte
 	for start := 0; start < len(events); {
@@ -140,7 +217,7 @@ func packFrames(events []Event) [][]byte {
 		if len(events)-end == 1 {
 			end-- // The final two frames contain 63 and 2 members.
 		}
-		frame, spare := encodeFrame(events[start:end], scratch)
+		frame, spare := c.encodeFrame(events[start:end], scratch)
 		if frame == nil {
 			return nil
 		}
@@ -155,11 +232,11 @@ func (q *Queue) publishFrames(ctx context.Context, lane int64, first Event, ids 
 	var added bool
 	var err error
 	if len(frames) == 1 {
-		err = q.pool.QueryRow(ctx, "SELECT (tammarpg.publish_frame($1,$2,$3,$4,$5,$6,$7))[1]",
-			lane, ids, first.Type, hashes, frames[0], first.ScheduledAt, ttl).Scan(&added)
+		err = q.send(ctx, &added, "SELECT (tammarpg.publish_frame($1,$2,$3,$4,$5,$6,$7))[1]",
+			lane, ids, first.Type, hashes, frames[0], first.ScheduledAt, ttl)
 	} else {
-		err = q.pool.QueryRow(ctx, "SELECT (tammarpg.publish_frames($1,$2,$3,$4,$5,$6,$7))[1]",
-			lane, ids, first.Type, hashes, frames, first.ScheduledAt, ttl).Scan(&added)
+		err = q.send(ctx, &added, "SELECT (tammarpg.publish_frames($1,$2,$3,$4,$5,$6,$7))[1]",
+			lane, ids, first.Type, hashes, frames, first.ScheduledAt, ttl)
 	}
 	if added {
 		return len(ids), err

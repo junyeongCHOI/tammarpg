@@ -3,7 +3,7 @@ use std::error::Error as StdError;
 use bytes::{BufMut, BytesMut};
 use tokio_postgres::types::{FromSql, IsNull, Type, to_sql_checked};
 
-use crate::wire::{Decoder, Encoder, Interval};
+use crate::wire::Interval;
 use crate::*;
 
 pub const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(900);
@@ -12,7 +12,7 @@ pub const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(900);
 pub struct OneTicket {
     pub id: Uuid,
     pub receipt: Uuid,
-    hint: Option<TupleId>,
+    pub(crate) hint: Option<TupleId>,
 }
 
 impl OneTicket {
@@ -55,14 +55,42 @@ impl Queue {
         at: Option<DateTime<Utc>>,
         ttl: Option<Duration>,
     ) -> Result<bool> {
-        if payload.len() > crate::wire::MAX_BYTES {
-            return Err(Error::InvalidInput("payload exceeds 16 MiB"));
+        if let Some(batch) = &self.batch {
+            self.codec_options.payload(payload.len())?;
+            return batch
+                .submit(self, lane, id, batching::Input::One(payload, at), ttl)
+                .await;
         }
+        let _write = self.start_write().await?;
+        let _slot = self.single_publish(lane).await?;
         let ttl = ttl.map(Interval::positive).transpose()?;
-        let encoded = Encoder::new(self.compression != Compression::Disabled).encode(payload)?;
-        self.scalar(
+        let encoded = self.encoder().encode(payload)?;
+        self.producer_scalar(
             "SELECT tammarpg.s1_put($1,$2,$3,$4,$5)",
             &[&lane, &id, &encoded.as_ref(), &at, &ttl],
+        )
+        .await
+    }
+
+    pub async fn put_one_batch(
+        &self,
+        lane: LaneId,
+        ids: &[Uuid],
+        bodies: &[&[u8]],
+        times: Option<&[Option<DateTime<Utc>>]>,
+        ttl: Option<Duration>,
+    ) -> Result<Vec<bool>> {
+        let _write = self.start_write().await?;
+        crate::text::pairs(ids.len(), bodies.len(), 1000)?;
+        if let Some(times) = times {
+            crate::text::pairs(ids.len(), times.len(), 1000)?;
+        }
+        let ttl = ttl.map(Interval::positive).transpose()?;
+        let encoded = self.encode_bodies(bodies)?;
+        let wire: Vec<_> = encoded.iter().map(Cow::as_ref).collect();
+        self.producer_scalar(
+            "SELECT tammarpg.s1_put_batch($1,$2,$3,$4,$5)",
+            &[&lane, &ids, &wire, &times, &ttl],
         )
         .await
     }
@@ -96,7 +124,7 @@ impl Queue {
                     receipt: row.try_get(2)?,
                     hint: row.try_get(7)?,
                 },
-                payload: Decoder::default().payload(row.try_get(3)?)?,
+                payload: self.decoder().payload(row.try_get(3)?)?,
                 scheduled_at: row.try_get(4)?,
                 expires_at: row.try_get(5)?,
                 ack_due_at: row.try_get(6)?,
@@ -129,7 +157,7 @@ impl Queue {
 
 // PostgreSQL tuple IDs are optional location hints, guarded by UUID and receipt in SQL.
 #[derive(Debug, Clone, Copy)]
-struct TupleId([u8; 6]);
+pub(crate) struct TupleId([u8; 6]);
 
 impl<'a> FromSql<'a> for TupleId {
     fn from_sql(

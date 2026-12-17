@@ -44,19 +44,30 @@ func (q *Queue) ConsumeEvents(ctx context.Context, lane int64, group string, max
 	if err := limit(max); err != nil {
 		return nil, err
 	}
+	if max == 1 {
+		release, err := q.acquireSingle(ctx, lane, group)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	worker := pgtype.Text{String: options.Worker, Valid: options.Worker != ""}
 	if worker.Valid {
 		if err := checkConsumerName(options.Worker); err != nil {
 			return nil, err
 		}
 	}
-	events, err := q.consumeEvents(ctx, "SELECT * FROM tammarpg.consume_event_frames($1,$2,$3,$4,$5)",
-		lane, group, max, options.Scheduled, worker)
-	if code := sqlState(err); code == "42883" || code == "42501" {
-		return q.consumeEvents(ctx, "SELECT w.*,NULL::uuid[] FROM tammarpg.consume_events_wire($1,$2,$3,$4,$5) w",
-			lane, group, max, options.Scheduled, worker)
+	if q.codec.mode == Raw {
+		return q.consumeEvents(ctx, "SELECT w.*,NULL::bigint,NULL::int,NULL::bytea,NULL::uuid[] FROM tammarpg.consume_events($1,$2,$3,$4,$5) w", lane, group, max, options.Scheduled, worker)
 	}
-	return events, err
+	if !q.legacyReader.Load() {
+		events, err := q.consumeEvents(ctx, "SELECT * FROM tammarpg.consume_event_frames($1,$2,$3,$4,$5)", lane, group, max, options.Scheduled, worker)
+		if code := sqlState(err); code != "42883" && code != "42501" {
+			return events, err
+		}
+		q.legacyReader.Store(true)
+	}
+	return q.consumeEvents(ctx, "SELECT w.*,NULL::uuid[] FROM tammarpg.consume_events_wire($1,$2,$3,$4,$5) w", lane, group, max, options.Scheduled, worker)
 }
 
 func (q *Queue) consumeEvents(ctx context.Context, sql string, lane int64, group string, max int, scheduled bool, worker pgtype.Text) ([]DeliveredEvent, error) {
@@ -85,7 +96,7 @@ func (q *Queue) consumeEvents(ctx context.Context, sql string, lane int64, group
 		}
 		if len(members) != 0 {
 			var frame frameBodies
-			if err := decodeFrame(packed, &frame); err != nil {
+			if err := q.codec.decodeFrame(packed, &frame); err != nil {
 				return nil, err
 			}
 			if frame.count != len(members) {
@@ -117,7 +128,7 @@ func (q *Queue) consumeEvents(ctx context.Context, sql string, lane int64, group
 				return nil, err
 			}
 		} else {
-			item.Payload, err = decodePayload(item.Payload)
+			item.Payload, err = q.codec.Decode(item.Payload)
 			if err != nil {
 				return nil, err
 			}
@@ -127,7 +138,7 @@ func (q *Queue) consumeEvents(ctx context.Context, sql string, lane int64, group
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if err := frames.fill(func(i int, payload []byte) { events[i].Payload = payload }); err != nil {
+	if err := frames.fill(q.codec, func(i int, payload []byte) { events[i].Payload = payload }); err != nil {
 		return nil, err
 	}
 	return events, nil
@@ -189,10 +200,10 @@ func (frames *receivedFrames) add(id int64, index pgtype.Int4, wire []byte, row 
 	return nil
 }
 
-func (frames receivedFrames) fill(set func(int, []byte)) error {
+func (frames receivedFrames) fill(codec *PayloadCodec, set func(int, []byte)) error {
 	for _, received := range frames {
 		var frame frameBodies
-		if err := decodeFrame(received.wire, &frame); err != nil {
+		if err := codec.decodeFrame(received.wire, &frame); err != nil {
 			return err
 		}
 		for _, member := range received.members {
@@ -210,17 +221,32 @@ func (frames receivedFrames) fill(set func(int, []byte)) error {
 }
 
 func (q *Queue) AckEvent(ctx context.Context, lane int64, group string, receipt UUID) (bool, error) {
+	release, err := q.acquireSingle(ctx, lane, group)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	n, err := q.count(ctx, "SELECT tammarpg.ack_events($1,$2,ARRAY[$3::uuid])", lane, group, receipt)
 	return n == 1, err
 }
 
 // AckEvents returns the number of valid receipts, including retained ACKs.
 func (q *Queue) AckEvents(ctx context.Context, lane int64, group string, receipts []UUID) (int, error) {
+	if len(receipts)%frameMembers == 0 && !q.legacyAcker.Load() {
+		if err := q.beginProcess(); err != nil {
+			return 0, err
+		}
+		defer q.processing.Done()
+	}
+	return q.ackEvents(ctx, lane, group, receipts)
+}
+
+func (q *Queue) ackEvents(ctx context.Context, lane int64, group string, receipts []UUID) (int, error) {
 	if err := limit(len(receipts)); err != nil {
 		return 0, err
 	}
 	var starts [1000 / frameMembers]UUID
-	if n := frameReceiptStarts(receipts, starts[:]); n != 0 {
+	if n := frameReceiptStarts(receipts, starts[:]); n != 0 && !q.legacyAcker.Load() {
 		var count pgtype.Int4
 		err := q.pool.QueryRow(ctx, "SELECT tammarpg.ack_event_frames($1,$2,$3)", lane, group, starts[:n]).Scan(&count)
 		if err == nil && count.Valid {
@@ -228,6 +254,9 @@ func (q *Queue) AckEvents(ctx context.Context, lane int64, group string, receipt
 		}
 		if code := sqlState(err); err != nil && code != "42883" && code != "42501" {
 			return 0, err
+		}
+		if err != nil {
+			q.legacyAcker.Store(true)
 		}
 		// A peer may have split the frame while its receipts were in use.
 	}
@@ -277,7 +306,11 @@ func (q *Queue) DeadLetters(ctx context.Context, lane int64, group string, max i
 	if err := limit(max); err != nil {
 		return nil, err
 	}
-	rows, err := q.pool.Query(ctx, "SELECT * FROM tammarpg.consumer_dead_letters_wire($1,$2,$3)", lane, group, max)
+	sql := "SELECT * FROM tammarpg.consumer_dead_letters_wire($1,$2,$3)"
+	if q.codec.mode == Raw {
+		sql = "SELECT w.*,NULL::bigint,NULL::int,NULL::bytea FROM tammarpg.consumer_dead_letters($1,$2,$3) w"
+	}
+	rows, err := q.pool.Query(ctx, sql, lane, group, max)
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +334,7 @@ func (q *Queue) DeadLetters(ctx context.Context, lane int64, group string, max i
 				return nil, err
 			}
 		} else {
-			item.Payload, err = decodePayload(item.Payload)
+			item.Payload, err = q.codec.Decode(item.Payload)
 			if err != nil {
 				return nil, err
 			}
@@ -311,7 +344,7 @@ func (q *Queue) DeadLetters(ctx context.Context, lane int64, group string, max i
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if err := frames.fill(func(i int, payload []byte) { letters[i].Payload = payload }); err != nil {
+	if err := frames.fill(q.codec, func(i int, payload []byte) { letters[i].Payload = payload }); err != nil {
 		return nil, err
 	}
 	return letters, nil

@@ -24,11 +24,24 @@ impl Queue {
     ) -> Result<Vec<Delivery>> {
         check_name(group, 128)?;
         check_limit(limit, 1000)?;
+        let _slot = if limit == 1 {
+            Some(
+                self.single_calls
+                    .acquire(pipeline::Key::Subscription(lane, group.to_owned()))
+                    .await?,
+            )
+        } else {
+            None
+        };
         if let Some(worker) = options.worker {
             check_name(worker, 128)?;
         }
         let params: [&(dyn ToSql + Sync); 5] =
             [&lane, &group, &limit, &options.scheduled, &options.worker];
+        if self.compression == Compression::Off {
+            let rows = self.rows("SELECT w.*,NULL::bigint,NULL::integer,NULL::bytea FROM tammarpg.consume_events($1,$2,$3,$4,$5) w", &params).await?;
+            return individual_rows(&rows, self.decoder());
+        }
         if !self.inner.row_reader.load(Ordering::Relaxed) {
             match self
                 .rows(
@@ -41,9 +54,9 @@ impl Queue {
                     if let Some(row) = rows.first()
                         && row.try_get::<_, Option<Uuid>>(0)?.is_none()
                     {
-                        return whole_frames(&rows);
+                        return whole_frames(&rows, self.decoder());
                     }
-                    return individual_rows(&rows);
+                    return individual_rows(&rows, self.decoder());
                 }
                 Err(error) if missing_compact_function(&error) => {
                     self.inner.row_reader.store(true, Ordering::Relaxed)
@@ -57,7 +70,7 @@ impl Queue {
                 &params,
             )
             .await?;
-        individual_rows(&rows)
+        individual_rows(&rows, self.decoder())
     }
 
     pub async fn ack_event(&self, lane: LaneId, group: &str, receipt: Uuid) -> Result<bool> {
@@ -66,8 +79,27 @@ impl Queue {
 
     /// Returns the number of valid receipts, including ACKs repeated during retention.
     pub async fn ack_events(&self, lane: LaneId, group: &str, receipts: &[Uuid]) -> Result<i32> {
+        let _write = self.start_write().await?;
+        self.settle_acks(lane, group, receipts).await
+    }
+
+    pub(crate) async fn settle_acks(
+        &self,
+        lane: LaneId,
+        group: &str,
+        receipts: &[Uuid],
+    ) -> Result<i32> {
         check_name(group, 128)?;
         check_count(receipts.len(), 1000)?;
+        let _slot = if receipts.len() == 1 {
+            Some(
+                self.single_calls
+                    .acquire(pipeline::Key::Subscription(lane, group.to_owned()))
+                    .await?,
+            )
+        } else {
+            None
+        };
         if !self.inner.row_acker.load(Ordering::Relaxed)
             && let Some(starts) = frame_starts(receipts)
         {
@@ -132,13 +164,13 @@ impl Queue {
     ) -> Result<Vec<DeadLetter>> {
         check_name(group, 128)?;
         check_limit(limit, 1000)?;
-        let rows = self
-            .rows(
-                "SELECT * FROM tammarpg.consumer_dead_letters_wire($1,$2,$3)",
-                &[&lane, &group, &limit],
-            )
-            .await?;
-        let payloads = payloads(&rows, 9)?;
+        let sql = if self.compression == Compression::Off {
+            "SELECT w.*,NULL::bigint,NULL::integer,NULL::bytea FROM tammarpg.consumer_dead_letters($1,$2,$3) w"
+        } else {
+            "SELECT * FROM tammarpg.consumer_dead_letters_wire($1,$2,$3)"
+        };
+        let rows = self.rows(sql, &[&lane, &group, &limit]).await?;
+        let payloads = payloads(&rows, 9, self.decoder())?;
         rows.iter()
             .zip(payloads)
             .map(|(row, payload)| {
@@ -192,9 +224,8 @@ impl Queue {
     }
 }
 
-fn whole_frames(rows: &[Row]) -> Result<Vec<Delivery>> {
+fn whole_frames(rows: &[Row], mut decoder: Decoder) -> Result<Vec<Delivery>> {
     let mut delivered = Vec::with_capacity(rows.len() * FRAME_COUNT);
-    let mut decoder = Decoder::default();
     for row in rows {
         let ids: Vec<Uuid> = row.try_get(11)?;
         let frame = decoder.frame(row.try_get(10)?)?;
@@ -226,8 +257,8 @@ fn whole_frames(rows: &[Row]) -> Result<Vec<Delivery>> {
     Ok(delivered)
 }
 
-fn individual_rows(rows: &[Row]) -> Result<Vec<Delivery>> {
-    let payloads = payloads(rows, 8)?;
+fn individual_rows(rows: &[Row], decoder: Decoder) -> Result<Vec<Delivery>> {
+    let payloads = payloads(rows, 8, decoder)?;
     rows.iter()
         .zip(payloads)
         .map(|(row, payload)| {
@@ -252,10 +283,9 @@ struct Members<'a> {
     seen: u64,
 }
 
-fn payloads(rows: &[Row], offset: usize) -> Result<Vec<Bytes>> {
+fn payloads(rows: &[Row], offset: usize, mut decoder: Decoder) -> Result<Vec<Bytes>> {
     let mut frames = HashMap::<i64, Members<'_>>::new();
     let mut output = Vec::with_capacity(rows.len());
-    let mut decoder = Decoder::default();
     for (i, row) in rows.iter().enumerate() {
         let Some(id) = row.try_get::<_, Option<i64>>(offset)? else {
             output.push(decoder.payload(row.try_get(2)?)?);

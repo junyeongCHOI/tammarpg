@@ -1,10 +1,14 @@
 package tammarpg
 
 import (
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"math/bits"
+	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -21,28 +25,170 @@ const (
 )
 
 var (
-	errPayloadSize = errors.New("payload exceeds 16 MiB")
+	errPayloadSize = errors.New("payload exceeds configured maximum")
 	errEnvelope    = errors.New("invalid tammarpg payload envelope")
 	errFrame       = errors.New("invalid tammarpg shared frame")
 )
 
-var encoder = sync.OnceValue(func() *zstd.Encoder {
-	c, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest),
-		zstd.WithEncoderCRC(true), zstd.WithSingleSegment(true), zstd.WithLowerEncoderMem(true), zstd.WithWindowSize(128<<10))
+// CompressionOptions uses nil for the default 512-byte threshold and 32-byte saving.
+type CompressionOptions struct {
+	Mode                            CompressionMode
+	Level                           int
+	ThresholdBytes, MinSavingsBytes *int
+	MaxBytes                        int
+}
+
+type CompressionMode uint8
+
+const (
+	Pack CompressionMode = iota
+	Individual
+	DecodeOnly
+	Raw
+)
+
+type PayloadCodec struct {
+	mode                    CompressionMode
+	threshold, savings, max int
+	encoder                 func() *zstd.Encoder
+}
+
+const maxBody = (1 << 30) - 1 - wireOverhead
+
+func NewPayloadCodec(opts CompressionOptions) (*PayloadCodec, error) {
+	c := &PayloadCodec{mode: opts.Mode, threshold: 512, savings: 32, max: opts.MaxBytes}
+	if c.max == 0 {
+		c.max = maxPayloadBytes
+	}
+	if opts.Level == 0 {
+		opts.Level = 1
+	}
+	if opts.ThresholdBytes != nil {
+		c.threshold = *opts.ThresholdBytes
+	}
+	if opts.MinSavingsBytes != nil {
+		c.savings = *opts.MinSavingsBytes
+	}
+	if c.mode > Raw || opts.Level < 1 || opts.Level > 9 || c.max < 1 || c.max > maxBody || c.threshold < 0 || c.threshold > maxBody || c.savings < 0 || c.savings > maxBody {
+		return nil, errors.New("invalid compression mode, level or byte limit")
+	}
+	c.encoder = encoders[zstd.EncoderLevelFromZstd(opts.Level)]
+	return c, nil
+}
+
+// Codec instances share lazy, concurrency-safe Zstandard workspaces by level.
+var encoders = func() map[zstd.EncoderLevel]func() *zstd.Encoder {
+	enc := make(map[zstd.EncoderLevel]func() *zstd.Encoder)
+	for level := zstd.SpeedFastest; level <= zstd.SpeedBestCompression; level++ {
+		enc[level] = sync.OnceValue(func() *zstd.Encoder {
+			z, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(level), zstd.WithEncoderCRC(true), zstd.WithSingleSegment(true), zstd.WithLowerEncoderMem(true), zstd.WithWindowSize(128<<10))
+			if err != nil {
+				panic(err)
+			}
+			return z
+		})
+	}
+	return enc
+}()
+
+var decoder = sync.OnceValue(func() *zstd.Decoder {
+	c, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true),
+		zstd.WithDecoderMaxWindow(1<<30), zstd.WithDecoderMaxMemory(1<<30), zstd.WithDecodeAllCapLimit(true))
 	if err != nil {
 		panic(err)
 	}
 	return c
 })
 
-var decoder = sync.OnceValue(func() *zstd.Decoder {
-	c, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true),
-		zstd.WithDecoderMaxWindow(maxPayloadBytes), zstd.WithDecoderMaxMemory(maxPayloadBytes), zstd.WithDecodeAllCapLimit(true))
-	if err != nil {
-		panic(err)
+func (c *PayloadCodec) CheckSize(body []byte) error {
+	if len(body) > c.max {
+		return errPayloadSize
 	}
-	return c
-})
+	return nil
+}
+
+func (c *PayloadCodec) CanStoreRaw(body []byte) bool {
+	return c.mode == Raw || (!marked(body) && (len(body) < c.threshold || c.mode == DecodeOnly))
+}
+
+func (c *PayloadCodec) Encode(body []byte) ([]byte, error) {
+	if err := c.CheckSize(body); err != nil {
+		return nil, err
+	}
+	wire, _ := c.encode(body)
+	return wire, nil
+}
+
+const textMarker = "~pqz1:"
+
+func (c *PayloadCodec) EncodeText(value string) (string, error) {
+	if len(value) > c.max {
+		return "", errPayloadSize
+	}
+	if !utf8.ValidString(value) || strings.IndexByte(value, 0) >= 0 {
+		return "", errors.New("expected UTF-8 text without NUL")
+	}
+	if c.mode == Raw {
+		return value, nil
+	}
+	if c.mode != DecodeOnly && len(value) >= c.threshold {
+		wire := c.compress([]byte(value), c.savings)
+		if wire != nil && 7+base64.StdEncoding.EncodedLen(len(wire))+c.savings <= len(value) {
+			return textMarker + "z" + base64.StdEncoding.EncodeToString(wire), nil
+		}
+	}
+	if strings.HasPrefix(value, textMarker) {
+		return textMarker + "r" + value, nil
+	}
+	return value, nil
+}
+
+func (c *PayloadCodec) DecodeText(value string) (string, error) {
+	if c.mode != Raw && strings.HasPrefix(value, textMarker) {
+		switch {
+		case strings.HasPrefix(value, textMarker+"z"):
+			encoded := value[7:]
+			if len(encoded) > base64.StdEncoding.EncodedLen(c.max+wireOverhead) || strings.ContainsAny(encoded, "\r\n") {
+				return "", errEnvelope
+			}
+			wire, err := base64.StdEncoding.Strict().DecodeString(encoded)
+			if err != nil {
+				return "", err
+			}
+			plain, err := c.DecodeFrame(wire)
+			if err != nil {
+				return "", err
+			}
+			text := string(plain)
+			if !utf8.ValidString(text) || strings.IndexByte(text, 0) >= 0 {
+				return "", errEnvelope
+			}
+			return text, nil
+		case strings.HasPrefix(value, textMarker+"r"+textMarker):
+			value = value[7:]
+		default:
+			return "", errEnvelope
+		}
+	}
+	if len(value) > c.max {
+		return "", errPayloadSize
+	}
+	return value, nil
+}
+
+func (c *PayloadCodec) DecodeFrame(wire []byte) ([]byte, error) {
+	if len(wire) < wireOverhead || !marked(wire) || wire[9] != wireCompressed {
+		return nil, errFrame
+	}
+	return decodePayload(wire, c.max)
+}
+
+func (c *PayloadCodec) Decode(wire []byte) ([]byte, error) {
+	if c.mode == Raw {
+		return wire, c.CheckSize(wire)
+	}
+	return decodePayload(wire, c.max)
+}
 
 func marked(body []byte) bool {
 	return len(body) >= len(wireMagic) && string(body[:len(wireMagic)]) == wireMagic
@@ -56,24 +202,24 @@ func seal(wire []byte, kind byte, originalSize int) []byte {
 	return binary.BigEndian.AppendUint32(wire, crc32.ChecksumIEEE(wire))
 }
 
-func compress(body []byte, savings int) []byte {
-	if len(body) < 512 || len(body) <= wireOverhead+savings {
+func (c *PayloadCodec) compress(body []byte, savings int) []byte {
+	if len(body) < c.threshold || len(body) <= wireOverhead+savings {
 		return nil
 	}
-	wire := encoder().EncodeAll(body, make([]byte, wireHeader, 128))
+	wire := c.encoder().EncodeAll(body, make([]byte, wireHeader, 128))
 	if len(wire)+4+savings > len(body) {
 		return nil
 	}
 	return seal(wire, wireCompressed, len(body))
 }
 
-func encodePayload(body []byte, compression bool) ([]byte, bool) {
-	if compression {
-		if wire := compress(body, 32); wire != nil {
+func (c *PayloadCodec) encode(body []byte) ([]byte, bool) {
+	if c.mode < DecodeOnly {
+		if wire := c.compress(body, c.savings); wire != nil {
 			return wire, true
 		}
 	}
-	if marked(body) {
+	if c.mode != Raw && marked(body) {
 		wire := make([]byte, wireHeader, len(body)+wireOverhead)
 		return seal(append(wire, body...), wireEscaped, len(body)), true
 	}
@@ -83,9 +229,9 @@ func encodePayload(body []byte, compression bool) ([]byte, bool) {
 	return body, false
 }
 
-func decodePayload(wire []byte) ([]byte, error) {
+func decodePayload(wire []byte, maxBytes int) ([]byte, error) {
 	if !marked(wire) {
-		if len(wire) > maxPayloadBytes {
+		if len(wire) > maxBytes {
 			return nil, errPayloadSize
 		}
 		return wire, nil
@@ -94,7 +240,7 @@ func decodePayload(wire []byte) ([]byte, error) {
 		return nil, errEnvelope
 	}
 	size := int(binary.BigEndian.Uint32(wire[10:wireHeader]))
-	if size < 0 || size > maxPayloadBytes || len(wire) > maxPayloadBytes+wireOverhead {
+	if size < 0 || size > maxBytes || len(wire) > maxBytes+wireOverhead {
 		return nil, errPayloadSize
 	}
 	end := len(wire) - 4
@@ -109,7 +255,7 @@ func decodePayload(wire []byte) ([]byte, error) {
 		}
 		return body, nil
 	case wireCompressed:
-		if len(wire) > size || !validZstdFrame(body, size) {
+		if len(wire) > size || !validZstdFrame(body, size, maxBytes) {
 			return nil, errEnvelope
 		}
 		data, err := decoder().DecodeAll(body, make([]byte, 0, size))
@@ -127,10 +273,10 @@ func decodePayload(wire []byte) ([]byte, error) {
 
 // A payload envelope contains exactly one Zstandard frame with a checksum,
 // known content size and no dictionary.
-func validZstdFrame(body []byte, size int) bool {
+func validZstdFrame(body []byte, size, maxBytes int) bool {
 	var header zstd.Header
 	if len(body) < 13 || body[4]&31 != 4 || body[4]>>6 == 3 ||
-		header.Decode(body) != nil || header.Skippable || !header.HasFCS || header.FrameContentSize != uint64(size) {
+		header.Decode(body) != nil || header.Skippable || !header.HasFCS || header.FrameContentSize != uint64(size) || header.WindowSize > (uint64(1)<<max(10, bits.Len(uint(maxBytes-1)))) {
 		return false
 	}
 	end := len(body) - 4
@@ -157,11 +303,11 @@ type frameBodies struct {
 	count  int
 }
 
-func decodeFrame(wire []byte, frame *frameBodies) error {
+func (c *PayloadCodec) decodeFrame(wire []byte, frame *frameBodies) error {
 	if len(wire) < wireOverhead || !marked(wire) || wire[9] != wireCompressed {
 		return errFrame
 	}
-	data, err := decodePayload(wire)
+	data, err := decodePayload(wire, maxPayloadBytes)
 	if err != nil {
 		return err
 	}
@@ -184,6 +330,9 @@ func decodeFrame(wire []byte, frame *frameBodies) error {
 		if size < 0 || size > len(data) {
 			return errFrame
 		}
+		if size > c.max {
+			return errPayloadSize
+		}
 		frame.bodies[i] = data[:size:size]
 		data = data[size:]
 	}
@@ -194,7 +343,7 @@ func decodeFrame(wire []byte, frame *frameBodies) error {
 	return nil
 }
 
-func encodeFrame(events []Event, scratch []byte) (wire, spare []byte) {
+func (c *PayloadCodec) encodeFrame(events []Event, scratch []byte) (wire, spare []byte) {
 	size := arrayHeader + 4*len(events)
 	for _, event := range events {
 		if len(event.Payload) > maxPayloadBytes-size {
@@ -214,5 +363,5 @@ func encodeFrame(events []Event, scratch []byte) (wire, spare []byte) {
 		raw = binary.BigEndian.AppendUint32(raw, uint32(len(event.Payload)))
 		raw = append(raw, event.Payload...)
 	}
-	return compress(raw, 36*len(events)+1), scratch
+	return c.compress(raw, max(c.savings, 36*len(events)+1)), scratch
 }

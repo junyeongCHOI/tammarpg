@@ -9,13 +9,14 @@ repository = "https://github.com/junyeongCHOI/tammarpg"
 readme = "README.md"
 
 [dependencies]
+base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 crc32fast = "1"
 futures-util = "0.3"
 sha2 = "0.11"
 thiserror = "2"
-tokio = { version = "1", features = ["sync", "time", "macros"] }
+tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
 tokio-postgres = { version = "0.7", features = ["array-impls", "with-chrono-0_4", "with-uuid-1"] }
 tokio-util = "0.7"
 uuid = { version = "1", features = ["v4"] }

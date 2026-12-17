@@ -1,3 +1,4 @@
+from base64 import b64decode, b64encode
 from struct import Struct
 from zlib import crc32
 
@@ -10,8 +11,6 @@ _U32 = Struct("!I")
 _ARRAY = Struct("!5i")
 _ARRAY_HEADER = (1, 0, 17)  # One-dimensional PostgreSQL bytea[] without NULLs.
 ENVELOPE_OVERHEAD = _ENVELOPE.size + _U32.size
-_THRESHOLD = 512
-_SAVINGS = 32
 
 
 def _envelope(kind: int, size: int, body: bytes) -> bytes:
@@ -20,11 +19,28 @@ def _envelope(kind: int, size: int, body: bytes) -> bytes:
 
 
 class Codec:
-    def __init__(self, compress: bool, max_bytes: int):
+    def __init__(
+        self, compress: bool = True, max_bytes: int = FRAME_LIMIT, *,
+        level: int = 1, threshold_bytes: int = 512, min_savings_bytes: int = 32,
+        mode: str = "pack",
+    ):
+        if mode not in ("pack", "individual", "decode", "raw"):
+            raise ValueError("invalid compression mode")
+        if type(level) is not int or not 1 <= level <= 9:
+            raise ValueError("Zstandard level must be 1..9")
+        if any(type(n) is not int or not 0 <= n <= 0x3FFFFFFF - ENVELOPE_OVERHEAD
+               for n in (threshold_bytes, min_savings_bytes, max_bytes)):
+            raise ValueError("invalid compression size")
+        self.raw = mode == "raw"
+        self._passthrough = mode in ("raw", "decode")
+        self.shared = mode == "pack" and compress
+        self.threshold = threshold_bytes
+        self.savings = min_savings_bytes
         if not 1 <= max_bytes <= 0x3FFFFFFF - ENVELOPE_OVERHEAD:
             raise ValueError("max_payload_bytes is outside the PostgreSQL bytea range")
         self.max_bytes = max_bytes
-        self._writer = zstd.ZstdCompressor(level=1, write_checksum=True) if compress else None
+        self._writer = (zstd.ZstdCompressor(level=level, write_checksum=True)
+                        if compress and mode in ("pack", "individual") else None)
         self._reader = zstd.ZstdDecompressor()
 
     def check(self, body: bytes) -> None:
@@ -33,18 +49,36 @@ class Codec:
         if len(body) > self.max_bytes:
             raise ValueError("payload exceeds max_payload_bytes")
 
+    check_size = check
+
+    def can_store_raw(self, body: bytes) -> bool:
+        self.check(body)
+        return self._passthrough or (len(body) < self.threshold and not body.startswith(MAGIC))
+
     def encode(self, body: bytes) -> bytes:
-        if self._writer is not None and len(body) >= _THRESHOLD:
+        self.check(body)
+        if self._passthrough:
+            return body
+        if self._writer is not None and len(body) >= self.threshold:
             packed = self._writer.compress(body)
-            if len(packed) + ENVELOPE_OVERHEAD + _SAVINGS <= len(body):
+            if len(packed) + ENVELOPE_OVERHEAD + self.savings <= len(body):
                 return _envelope(1, len(body), packed)
         if body.startswith(MAGIC):
             return _envelope(0, len(body), body)
         return body
 
+    def decode_frame(self, wire: bytes) -> bytes:
+        if not isinstance(wire, bytes) or len(wire) < ENVELOPE_OVERHEAD or wire[9] != 1 or self.raw:
+            raise ValueError("invalid compressed frame")
+        if not wire.startswith(MAGIC):
+            raise ValueError("invalid frame signature")
+        return self.decode(wire)
+
     def decode(self, wire: bytes, *, frame: bool = False) -> bytes:
+        if not isinstance(wire, bytes):
+            raise TypeError("expected bytes")
         limit = FRAME_LIMIT if frame else self.max_bytes
-        if not wire.startswith(MAGIC) and not frame:
+        if not frame and (self.raw or not wire.startswith(MAGIC)):
             self.check(wire)
             return wire
         if len(wire) < ENVELOPE_OVERHEAD or len(wire) > limit + ENVELOPE_OVERHEAD:
@@ -72,9 +106,41 @@ class Codec:
             raise ValueError("compressed payload length mismatch")
         return decoded
 
+    def encode_text(self, text: str) -> str:
+        if not isinstance(text, str) or "\x00" in text:
+            raise ValueError("expected text without NUL")
+        body = text.encode()
+        self.check(body)
+        if self._passthrough:
+            return text
+        if self._writer is not None and len(body) >= self.threshold:
+            wire = self.encode(body)
+            if wire is not body and 7 + 4 * ((len(wire) + 2) // 3) + self.savings <= len(body):
+                return "~pqz1:z" + b64encode(wire).decode("ascii")
+        return "~pqz1:r" + text if text.startswith("~pqz1:") else text
+
+    def decode_text(self, text: str) -> str:
+        if not self.raw and text.startswith("~pqz1:"):
+            if text.startswith("~pqz1:z"):
+                data = text[7:]
+                if len(data) > 4 * ((self.max_bytes + ENVELOPE_OVERHEAD + 2) // 3):
+                    raise ValueError("encoded text exceeds max_bytes")
+                wire = b64decode(data, validate=True)
+                if b64encode(wire).decode("ascii") != data or len(wire) < 10 or wire[9] != 1:
+                    raise ValueError("invalid compressed text")
+                body = self.decode_frame(wire)
+                if b"\x00" in body:
+                    raise ValueError("invalid text body")
+                return body.decode()
+            if not text.startswith("~pqz1:r~pqz1:"):
+                raise ValueError("invalid escaped text")
+            text = text[7:]
+        self.check(text.encode())
+        return text
+
     def pack(self, bodies: list[bytes]) -> list[bytes] | None:
         writer = self._writer
-        if writer is None or len(bodies) < 2:
+        if not self.shared or writer is None or len(bodies) < 2:
             return None
         frames = []
         start = 0
@@ -83,8 +149,8 @@ class Codec:
             count = 63 if left == 65 else min(64, left)
             part = bodies[start:start + count]
             size = _ARRAY.size + sum(4 + len(body) for body in part)
-            overhead = ENVELOPE_OVERHEAD + max(_SAVINGS, 36 * count + 1)
-            if size > FRAME_LIMIT or size < max(_THRESHOLD, overhead):
+            overhead = ENVELOPE_OVERHEAD + max(self.savings, 36 * count + 1)
+            if size > FRAME_LIMIT or size < max(self.threshold, overhead):
                 return None
             raw = bytearray(size)
             _ARRAY.pack_into(raw, 0, *_ARRAY_HEADER, count, 1)

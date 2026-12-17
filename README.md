@@ -14,6 +14,10 @@ tammarpg runs background jobs on PostgreSQL 15+. Schedule jobs, retry failures a
 
 [Node.js (TypeScript)](#getting-started-with-nodejs) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md) · [FAQ](#faq) · [Benchmarks](#benchmarks)
 
+Go, Python and Rust connect directly to PostgreSQL with their own drivers. All five SDKs support single jobs, batches, scheduled delivery, consumer groups and workers that adjust concurrency to the load.
+
+Node.js, Bun and Python batch concurrent publishes by default. In Go, set `Options.AutoBatch`. In Rust, use `with_auto_batch`. The default batch closes at 64 jobs or after 2 ms, whichever comes first.
+
 ## Getting started with Node.js
 
 Use PostgreSQL 15 or later and Node.js 22.15+ on the 22.x line, or 23.8+. Run this once in a Node.js project as the database owner. Set `PGHOST`, `PGPORT` and `PGUSER` for the writer. A lane is a numbered queue. The following commands create lane 42.
@@ -101,7 +105,7 @@ No. PostgreSQL stores the jobs and application workers run them. You can use `pg
 
 ### Can I publish in Go and consume in Python?
 
-Yes. Node.js, Bun, Go, Python and Rust share the same consumer group tables and payload format, including compressed batches. Create the group before publishing. Node.js and Bun share the TypeScript API.
+Yes. Create the consumer group before publishing. All five SDKs use the same tables and payload format, including compressed batches. Node.js and Bun share the TypeScript API.
 
 ### Can a job run twice?
 

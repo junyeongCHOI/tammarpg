@@ -3,9 +3,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from uuid import UUID
 
-import asyncpg
-
-from ._codec import Codec
+from ._base import QueueBase
 from ._types import scheduled_utc
 
 
@@ -34,19 +32,18 @@ def shard_for(event_id: UUID) -> int:
     return sha256(event_id.bytes).digest()[0] & 15
 
 
-class SingleQueue:
-    _pool: asyncpg.Pool
-    _codec: Codec
+class SingleQueue(QueueBase):
 
     async def put_one(
         self, lane: int, event_id: UUID, body: bytes, scheduled_at: datetime | None = None,
         ttl: timedelta | None = None,
     ) -> bool:
-        self._codec.check(body)
-        return await self._pool.fetchval(
-            "SELECT tammarpg.s1_put($1,$2,$3,$4,$5)",
-            lane, event_id, self._codec.encode(body), scheduled_utc(scheduled_at), ttl,
-        )
+        at = scheduled_utc(scheduled_at)
+        wire = self._codec.encode(body)
+        self._check_open()
+        if self._auto:
+            return await self._auto.push("s1", lane, event_id, wire, at, ttl)
+        return await self._write("SELECT tammarpg.s1_put($1,$2,$3,$4,$5)", lane, event_id, wire, at, ttl)
 
     async def turn_one(
         self, lane: int, shard: int, scheduled: bool = False, previous: Ticket | None = None,

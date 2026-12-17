@@ -1,10 +1,10 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
 from inspect import isawaitable
-from math import isfinite
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from ._scaling import LoadReader, SampleHandler, run_pool
 from ._types import DeliveredEvent, EventHandler, LanePage, WorkerHandler
 
 if TYPE_CHECKING:
@@ -63,7 +63,7 @@ async def process_events(
     successes = [ticket for ticket in tickets if ticket is not None]
     if successes:
         try:
-            if await queue.ack_events(lane, group, successes) != len(successes):
+            if await queue._ack_events(lane, group, successes) != len(successes):
                 raise RuntimeError("one or more event ACKs were rejected")
         except Exception as error:
             errors.append(error)
@@ -80,29 +80,32 @@ async def process_events(
 
 async def run_event_workers(
     queue: "Queue", group: str, handler: WorkerHandler, *, stop: asyncio.Event | None = None,
-    workers: int = 16, limit: int = 64, concurrency: int = 1, scheduled: bool = False,
+    workers: int | None = None, limit: int = 64, concurrency: int = 1, scheduled: bool = False,
     worker: str | None = None, page_size: int = 128, burst: int = 8, idle_delay: float = 0.025,
+    min_workers: int = 1, max_workers: int = 16, initial: int | None = None,
+    workers_per_unit: float = 1, target_latency: float = 0.025, interval: float = 1,
+    read_load: LoadReader | None = None, on_sample: SampleHandler | None = None,
 ) -> None:
     """Poll ready lanes and finish in-flight batches when stop is set."""
     if not callable(handler):
         raise TypeError("handler must be callable")
-    for value, high in ((workers, 1024), (limit, 1000), (concurrency, 1000), (page_size, 1000), (burst, 1024)):
+    for value, high in ((limit, 1000), (concurrency, 1000), (page_size, 1000), (burst, 1024)):
         if type(value) is not int or not 1 <= value <= high:
             raise ValueError(f"worker count, batch, concurrency, page and burst must be from 1 to {high}")
-    if not isfinite(idle_delay) or idle_delay <= 0:
-        raise ValueError("idle_delay must be a positive number of seconds")
-    if stop is not None and stop.is_set():
-        return
-
-    halt = asyncio.Event()
+    if workers is not None:
+        min_workers = max_workers = workers
+    ceiling = 1024 if workers is not None else 256
+    if type(max_workers) is not int or not 1 <= max_workers <= ceiling:
+        raise ValueError(f"expected 1..{ceiling} worker slots")
+    lanes: list[int | None] = [None] * max_workers
+    remaining = [0] * max_workers
     discovery = asyncio.Lock()
     page = LanePage([], None)
     cursor = available = 0
     idle_until = 0.0
-    errors: list[Exception] = []
     loop = asyncio.get_running_loop()
 
-    async def next_lane() -> int | None:
+    async def next_lane(halt: asyncio.Event) -> int | None:
         nonlocal page, cursor, available, idle_until
         async with discovery:
             while not halt.is_set() and loop.time() >= idle_until:
@@ -121,46 +124,31 @@ async def run_event_workers(
                         idle_until = loop.time() + idle_delay
                     elif first:
                         # Let workers share lanes when the whole scan fits on one page.
-                        available = max(available, workers)
+                        available = max(available, max_workers)
             return None
 
-    async def work() -> None:
-        try:
-            while not halt.is_set():
-                lane = await next_lane()
-                if lane is not None:
-                    def handle(event: DeliveredEvent, selected: int = lane) -> Awaitable[None] | None:
-                        return handler(event, selected)
+    async def poll(slot: int, halt: asyncio.Event) -> int:
+        lane = lanes[slot]
+        if lane is None:
+            lane = await next_lane(halt)
+            if lane is None or halt.is_set():
+                return 0
+            lanes[slot] = lane
+            remaining[slot] = burst
 
-                    for _ in range(burst):
-                        if halt.is_set():
-                            return
-                        count = await queue.process_events(
-                            lane, group, handle, scheduled=scheduled, worker=worker,
-                            limit=limit, concurrency=concurrency,
-                        )
-                        if count < limit:
-                            break
-                    if count:
-                        continue
-                try:
-                    await asyncio.wait_for(halt.wait(), idle_delay)
-                except TimeoutError:
-                    pass
-        except Exception as error:
-            errors.append(error)
-            halt.set()
+        def handle(event: DeliveredEvent, selected: int = lane) -> Awaitable[None] | None:
+            return handler(event, selected)
 
-    async def watch_stop(signal: asyncio.Event) -> None:
-        await signal.wait()
-        halt.set()
+        count = await queue.process_events(
+            lane, group, handle, scheduled=scheduled, worker=worker, limit=limit, concurrency=concurrency,
+        )
+        remaining[slot] -= 1
+        if not count or not remaining[slot] or (count < limit and cursor < len(page.lanes)):
+            lanes[slot] = None
+        return count
 
-    watcher = asyncio.create_task(watch_stop(stop)) if stop is not None else None
-    try:
-        await _run(work, workers)
-    finally:
-        if watcher is not None:
-            watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
-    if errors:
-        raise ExceptionGroup("event workers failed", errors)
+    await run_pool(
+        poll, max_workers, min_workers=min_workers, max_workers=max_workers, initial=initial,
+        workers_per_unit=workers_per_unit, target_latency=target_latency, interval=interval,
+        idle_delay=idle_delay, stop=stop, read_load=read_load, on_sample=on_sample,
+    )

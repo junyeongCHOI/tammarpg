@@ -53,6 +53,7 @@ impl Queue {
     /// Requires write access to the lane table.
     pub async fn create_lane(&self, lane: LaneId) -> Result<bool> {
         let statement = self
+            .inner
             .statement("INSERT INTO tammarpg.lane(lane_id) VALUES ($1) ON CONFLICT DO NOTHING")
             .await?;
         Ok(self.inner.client.execute(&statement, &[&lane]).await? == 1)

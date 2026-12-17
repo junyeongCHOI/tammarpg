@@ -69,6 +69,10 @@ impl Queue {
         E: Display,
     {
         check_count(options.concurrency, 1000)?;
+        let _processing = self.scope.handlers.read().await;
+        if self.scope.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
         let events = self
             .consume_events(lane, group, options.limit, options.consume)
             .await?;
@@ -98,7 +102,7 @@ impl Queue {
             settle(
                 "ACK",
                 &successes,
-                self.ack_events(lane, group, &successes).await,
+                self.settle_acks(lane, group, &successes).await,
                 &mut settlements,
             );
         }
@@ -132,59 +136,19 @@ impl Queue {
         Fut: Future<Output = std::result::Result<(), E>>,
         E: Display,
     {
-        check_name(group, 128)?;
-        check_limit(options.page_size, 1000)?;
-        check_count(options.max_lanes, 1000)?;
-        check_count(options.burst, 1024)?;
-        check_limit(options.process.limit, 1000)?;
-        check_count(options.process.concurrency, 1000)?;
-        if let Some(worker) = options.process.consume.worker {
-            check_name(worker, 128)?;
-        }
-
+        check_worker_options(group, options)?;
         let stop = stop.child_token();
         let discovery = AsyncMutex::new(Discovery::new(options.max_lanes));
-        let run_lane = |lane| {
-            let stop = &stop;
-            let handler = &handler;
-            async move {
-                let mut count = 0;
-                for _ in 0..options.burst {
-                    if stop.is_cancelled() {
-                        break;
-                    }
-                    let n = self
-                        .process_events(lane, group, |event| handler(event, lane), options.process)
-                        .await?;
-                    count += n;
-                    if n < options.process.limit as usize {
-                        break;
-                    }
-                }
-                Ok(count)
-            }
-        };
         let work = || async {
-            while !stop.is_cancelled() {
-                let lane = discovery
-                    .lock()
-                    .await
-                    .next(self, group, options, &stop)
-                    .await?;
-                if let Some(lane) = lane {
-                    let result: Result<usize> = run_lane(lane).await;
-                    if result.is_err() {
-                        stop.cancel();
-                    }
-                    let mut discovery = discovery.lock().await;
-                    discovery.release(lane);
-                    if result? > 0 {
-                        discovery.progress = true;
-                        discovery.idle_until = Instant::now();
-                    }
-                } else {
+            while !stop.is_cancelled() && !self.scope.stop.is_cancelled() {
+                if self
+                    .poll_event_lane(group, &handler, options, &stop, &discovery)
+                    .await?
+                    == 0
+                {
                     tokio::select! {
                         _ = stop.cancelled() => break,
+                        _ = self.scope.stop.cancelled() => break,
                         _ = tokio::time::sleep(options.idle) => {}
                     }
                 }
@@ -206,6 +170,102 @@ impl Queue {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Polls event lanes with the measured concurrency set by the adaptive pool.
+    pub async fn run_adaptive_event_workers<F, Fut, E>(
+        &self,
+        group: &str,
+        handler: F,
+        worker: WorkerOptions<'_>,
+        pool: WorkerPoolOptions,
+        stop: CancellationToken,
+    ) -> Result<()>
+    where
+        F: Fn(Delivery, LaneId) -> Fut,
+        Fut: Future<Output = std::result::Result<(), E>>,
+        E: Display,
+    {
+        let options = WorkerOptions {
+            max_lanes: pool.scaling.max,
+            idle: pool.idle,
+            ..worker
+        };
+        check_worker_options(group, options)?;
+        let discovery = AsyncMutex::new(Discovery::new(options.max_lanes));
+        let stop = stop.child_token();
+        let run = scaling::run_pool(
+            options.max_lanes,
+            |_, control| {
+                let handler = &handler;
+                let discovery = &discovery;
+                async move {
+                    self.poll_event_lane(group, handler, options, &control, discovery)
+                        .await
+                }
+            },
+            stop.clone(),
+            pool,
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => result,
+            _ = self.scope.stop.cancelled() => { stop.cancel(); run.await }
+        }
+    }
+
+    async fn poll_event_lane<F, Fut, E>(
+        &self,
+        group: &str,
+        handler: &F,
+        options: WorkerOptions<'_>,
+        stop: &CancellationToken,
+        discovery: &AsyncMutex<Discovery>,
+    ) -> Result<usize>
+    where
+        F: Fn(Delivery, LaneId) -> Fut,
+        Fut: Future<Output = std::result::Result<(), E>>,
+        E: Display,
+    {
+        let Some(lane) = discovery
+            .lock()
+            .await
+            .next(self, group, options, stop)
+            .await?
+        else {
+            return Ok(0);
+        };
+        let mut count = 0;
+        let mut failure = None;
+        for _ in 0..options.burst {
+            if stop.is_cancelled() || self.scope.stop.is_cancelled() {
+                break;
+            }
+            match self
+                .process_events(lane, group, |event| handler(event, lane), options.process)
+                .await
+            {
+                Ok(n) => {
+                    count += n;
+                    if n < options.process.limit as usize {
+                        break;
+                    }
+                }
+                Err(Error::Closed) if self.scope.stop.is_cancelled() => break,
+                Err(error) => {
+                    stop.cancel();
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        let mut discovery = discovery.lock().await;
+        discovery.release(lane);
+        if count > 0 {
+            discovery.progress = true;
+            discovery.idle_until = Instant::now();
+        }
+        failure.map_or(Ok(count), Err)
     }
 }
 
@@ -241,7 +301,10 @@ impl Discovery {
         options: WorkerOptions<'_>,
         stop: &CancellationToken,
     ) -> Result<Option<LaneId>> {
-        while !stop.is_cancelled() && Instant::now() >= self.idle_until {
+        while !stop.is_cancelled()
+            && !queue.scope.stop.is_cancelled()
+            && Instant::now() >= self.idle_until
+        {
             if let Some(lane) = self.assign() {
                 return Ok(Some(lane));
             }
@@ -258,6 +321,7 @@ impl Discovery {
             // Active lanes remain reserved across subsequent scans.
             let page = tokio::select! {
                 _ = stop.cancelled() => return Ok(None),
+                _ = queue.scope.stop.cancelled() => return Ok(None),
                 page = queue.ready_event_lanes(group, options.process.consume.scheduled, after, options.page_size) => page?,
             };
             self.next = page.next;
@@ -303,7 +367,23 @@ impl Discovery {
     }
 }
 
-fn reason(error: impl Display) -> String {
+fn check_worker_options(group: &str, options: WorkerOptions<'_>) -> Result<()> {
+    check_name(group, 128)?;
+    check_limit(options.page_size, 1000)?;
+    check_count(options.max_lanes, 1000)?;
+    check_count(options.burst, 1024)?;
+    check_limit(options.process.limit, 1000)?;
+    check_count(options.process.concurrency, 1000)?;
+    if options.idle.is_zero() || options.idle > Duration::from_millis(i32::MAX as u64) {
+        return Err(Error::InvalidInput("invalid worker idle timer"));
+    }
+    if let Some(worker) = options.process.consume.worker {
+        check_name(worker, 128)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn reason(error: impl Display) -> String {
     let message = error.to_string().replace('\0', "");
     let mut end = message.len().min(2048);
     while !message.is_char_boundary(end) {

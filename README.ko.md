@@ -14,6 +14,10 @@ tammarpg는 PostgreSQL 15 이상에서 백그라운드 작업을 처리하는 �
 
 [Node.js (TypeScript)](#nodejs로-시작하기) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md) · [자주 묻는 질문](#자주-묻는-질문) · [벤치마크](#벤치마크)
 
+Go, Python, Rust SDK는 각 언어의 드라이버로 PostgreSQL에 직접 연결합니다. 다섯 SDK 모두 작업을 한 건씩 보내거나 묶어서 보낼 수 있습니다. 예약 발행과 소비자 그룹을 지원하고, 부하에 따라 동시에 일하는 워커 수도 조절할 수 있습니다.
+
+Node.js, Bun, Python은 동시에 들어온 발행 요청을 기본으로 묶어 보냅니다. Go는 `Options.AutoBatch`를 설정하고 Rust는 `with_auto_batch`를 호출하면 됩니다. 기본 설정에서는 64건이 모이거나 2ms가 지나면 바로 보냅니다.
+
 ## Node.js로 시작하기
 
 PostgreSQL 15 이상과 Node.js가 필요합니다. Node.js는 22.x에서 22.15 이상, 그 외에는 23.8 이상을 지원합니다. Node.js 프로젝트에서 쓰기용 DB에 맞게 `PGHOST`, `PGPORT`, `PGUSER`를 설정하고 DB 소유자 계정으로 한 번만 실행하세요. 레인(lane)은 번호로 구분하는 큐입니다. 아래 명령은 42번 큐를 만듭니다.
@@ -101,7 +105,7 @@ Aurora Serverless에서는 워커의 `readLoad`에 `auroraWriterLoad(...)`를 �
 
 ### Go에서 발행한 이벤트를 Python에서 처리할 수 있나요?
 
-네. Node.js, Bun, Go, Python, Rust는 소비자 그룹 테이블과 본문 형식을 공유합니다. 여러 건을 묶어 압축한 이벤트도 읽을 수 있습니다. 이벤트를 발행하기 전에 소비자 그룹을 만드세요. Node.js와 Bun은 같은 TypeScript API를 씁니다.
+네. 이벤트를 발행하기 전에 소비자 그룹을 만드세요. 다섯 SDK는 같은 테이블과 본문 형식을 쓰므로 여러 건을 묶어 압축한 이벤트도 서로 읽을 수 있습니다. Node.js와 Bun은 같은 TypeScript API를 씁니다.
 
 ### 같은 작업이 두 번 실행될 수 있나요?
 
