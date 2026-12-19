@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import time
 import tracemalloc
 import unittest
 from datetime import UTC, datetime
@@ -11,7 +12,7 @@ from weakref import ref
 
 import asyncpg
 
-from tammarpg import DeliveredEvent, Event, PayloadCodec, Queue
+from tammarpg import DeliveredEvent, Event, PayloadCodec, Queue, uuid7
 from tammarpg._queue import _BIND_HEADERS, _BIND_PER_EVENT, _frame_starts
 
 
@@ -20,6 +21,16 @@ PREFIX = UUID("3ea99a49-da57-8d26-9252-134fe88bb000").int
 
 def receipts(count, prefix=PREFIX):
     return tuple(UUID(int=prefix + member) for member in range(1, count + 1))
+
+
+class IdTests(unittest.TestCase):
+    def test_uuid7_is_time_ordered(self):
+        first = uuid7()
+        time.sleep(0.002)
+        second = uuid7()
+        self.assertEqual((first.version, first.variant), (7, "specified in RFC 4122"))
+        self.assertLess(first.bytes[:6], second.bytes[:6])
+        self.assertLess(abs(int.from_bytes(first.bytes[:6], "big") - time.time_ns() // 1_000_000), 1000)
 
 
 class FrameTests(unittest.TestCase):

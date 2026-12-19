@@ -9,6 +9,7 @@ const { AutoBatcher } = await import(modulePath('auto-batch'))
 const { PayloadCodec } = await import(modulePath('codec'))
 const { eventBatch, frameReceiptStarts, expandFrameReceiptStarts } = await import(modulePath('events'))
 const { EventFrames } = await import(modulePath('frames'))
+const { uuidv7 } = await import(modulePath('ids'))
 
 test('buffered IDs round-trip without retaining a mutable view', () => {
   const ids = ['00000000-0000-0000-0000-000000000000', 'abcdef01-2345-6789-abcd-ef0123456789']
@@ -100,4 +101,13 @@ test('overlapping SQL calls keep their digests and compressed bytes until the re
 test('invalid event types are rejected inside a homogeneous run', () => {
   const event = { eventId: randomUUID(), type: 'ok', payload: Buffer.alloc(1) }
   assert.throws(() => eventBatch(1, [event, event, { ...event, type: 'a..b' }], null))
+})
+
+test('uuidv7 returns time-ordered version-7 IDs', async () => {
+  const first = uuidv7()
+  await new Promise(resolve => setTimeout(resolve, 2))
+  const second = uuidv7()
+  assert.match(first, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.ok(first.slice(0, 13) < second.slice(0, 13))
+  assert.ok(Math.abs(parseInt(first.slice(0, 8) + first.slice(9, 13), 16) - Date.now()) < 1000)
 })

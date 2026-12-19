@@ -1,4 +1,5 @@
 export { Queue } from './queue.js';
+export { uuidv7 } from './ids.js';
 export type { Message, OneMessage, OneTurn, ProcessEventsOptions, QueueOptions, ScheduledTurn,
   ScheduledWaitOptions, ShardBlock, ShardOptions, Ticket, Turn } from './queue-types.js';
 export { PayloadCodec, type CompressionOptions } from './codec.js';

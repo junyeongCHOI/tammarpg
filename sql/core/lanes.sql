@@ -13,6 +13,19 @@ LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
     SELECT pg_catalog.get_byte(pg_catalog.sha256(pg_catalog.uuid_send(id)),0) & 15
 $$;
 
+-- Internal receipts and batch IDs: 48-bit UTC milliseconds, then 74 random
+-- bits (UUIDv7 layout). New B-tree keys land near the right edge instead of on
+-- a random leaf, so a large index needs far fewer full-page images in WAL.
+CREATE FUNCTION tammarpg._uuid7() RETURNS uuid
+LANGUAGE sql VOLATILE PARALLEL SAFE AS $$
+    SELECT overlay(overlay(pg_catalog.gen_random_uuid()::text
+        PLACING pg_catalog.concat(
+            pg_catalog.lpad(pg_catalog.to_hex(pg_catalog.floor(extract(epoch FROM pg_catalog.statement_timestamp())*1000)::bigint >> 16),8,'0'),'-',
+            pg_catalog.lpad(pg_catalog.to_hex(pg_catalog.floor(extract(epoch FROM pg_catalog.statement_timestamp())*1000)::bigint & 65535),4,'0'))
+        FROM 1 FOR 13) PLACING '7' FROM 15 FOR 1)::uuid
+$$;
+REVOKE ALL ON FUNCTION tammarpg._uuid7() FROM PUBLIC;
+
 CREATE FUNCTION tammarpg._deadline(p_now timestamptz, p_duration interval)
 RETURNS timestamptz LANGUAGE plpgsql STABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
 DECLARE

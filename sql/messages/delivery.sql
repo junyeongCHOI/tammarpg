@@ -196,7 +196,7 @@ BEGIN
         FROM tammarpg._scale_take(p_lane,p_shard,1,due,until_at) a;
         IF granted=0 THEN RETURN NEXT; RETURN; END IF;
     END IF;
-    receipt:=gen_random_uuid();
+    receipt:=tammarpg._uuid7();
     ack_due_at:=admitted+p_timeout;
     IF ack_due_at<=admitted THEN RAISE invalid_parameter_value; END IF;
     UPDATE tammarpg.s1_job j SET issued_at=admitted,receipt=s1_turn.receipt,ack_due_at=s1_turn.ack_due_at

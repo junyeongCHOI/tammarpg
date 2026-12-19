@@ -5,7 +5,7 @@ as Node.js. Bun uses its built-in SHA-256 implementation. Use a Bun release with
 in `node:zlib`. Tested on Bun 1.4.5.
 
 ```sh
-bun add git+https://github.com/junyeongCHOI/tammarpg.git#v1.3.0
+bun add git+https://github.com/junyeongCHOI/tammarpg.git#v1.4.0
 ```
 
 The SDK runs directly from source. If your project enables
@@ -27,13 +27,13 @@ psql -X -c 'INSERT INTO tammarpg.lane (lane_id) VALUES (42)'
 Save this as `demo.ts` and run `bun run demo.ts`.
 
 ```ts
-import { Queue } from 'tammarpg'
+import { Queue, uuidv7 } from 'tammarpg'
 
 const queue = new Queue()
 try {
   await queue.createConsumerGroup(42, 'workers', { filters: ['text.*'] })
   await queue.publishEvent(42, {
-    eventId: crypto.randomUUID(),
+    eventId: uuidv7(),
     type: 'text.input',
     payload: Buffer.from('hello')
   }, 60_000)

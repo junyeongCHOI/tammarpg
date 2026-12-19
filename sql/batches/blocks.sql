@@ -195,7 +195,7 @@ CREATE FUNCTION tammarpg.enqueue_buffered(
     p_lane bigint, p_ids uuid[], p_bodies bytea[], p_ttl interval DEFAULT NULL
 ) RETURNS integer[] LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    batch_id uuid := gen_random_uuid();
+    batch_id uuid := tammarpg._uuid7();
     positions integer[];
     fresh bytea[];
     expires timestamptz := tammarpg._deadline(statement_timestamp(), p_ttl);
@@ -286,7 +286,7 @@ BEGIN
 
     block_id := b.block_id;
     first_offset := b.next_offset;
-    receipt := gen_random_uuid();
+    receipt := tammarpg._uuid7();
     expires_at := b.expires_at;
     ack_due_at := tammarpg._deadline(at_time, p_timeout);
     end_offset := first_offset + item_count;

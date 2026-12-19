@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"math/rand/v2"
 	"testing"
+	"time"
 )
 
 func TestSharedFramesCompressLimitedAlphabet(t *testing.T) {
@@ -104,5 +105,14 @@ func TestRangeBodyDoesNotShareSiblingStorage(t *testing.T) {
 		if !bytes.Equal(body, expected) {
 			t.Fatalf("body shared range storage: %q", body)
 		}
+	}
+}
+
+func TestNewUUIDv7IsTimeOrdered(t *testing.T) {
+	a := NewUUIDv7()
+	time.Sleep(2 * time.Millisecond)
+	b := NewUUIDv7()
+	if a[6]>>4 != 7 || a[8]>>6 != 2 || bytes.Compare(a[:6], b[:6]) >= 0 || a == b {
+		t.Fatalf("not time-ordered v7: %x %x", a, b)
 	}
 }

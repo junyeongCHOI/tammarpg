@@ -42,9 +42,11 @@ CREATE INDEX s1_pending_expiry ON tammarpg.s1_job(expires_at)
     WHERE expires_at IS NOT NULL AND receipt IS NULL AND NOT expired AND NOT trimmed;
 -- Usually a prepared expiry hour can retire the whole body table. Index only
 -- acknowledgments whose bodies would otherwise wait for a later expiry hour.
+-- date_trunc(text,timestamptz,text) is only STABLE before PostgreSQL 16, so
+-- compare UTC wall-clock hours with the IMMUTABLE timezone() form instead.
 CREATE INDEX s1_future_body ON tammarpg.s1_job(acked_at)
     WHERE slot<>'infinity' AND NOT trimmed
-      AND date_trunc('hour',slot,'UTC')>date_trunc('hour',acked_at,'UTC');
+      AND date_trunc('hour',timezone('UTC',slot))>date_trunc('hour',timezone('UTC',acked_at));
 CREATE INDEX s1_unordered_closed ON tammarpg.s1_job
     (greatest(created_at,coalesce(acked_at,expires_at))) WHERE unordered_v7;
 CREATE INDEX s1_retention ON tammarpg.s1_job USING brin(slot) WITH(pages_per_range=32);
@@ -238,7 +240,7 @@ BEGIN
     WITH todo AS MATERIALIZED (
         SELECT j.event_id,j.slot FROM tammarpg.s1_job j
         WHERE j.slot<>'infinity' AND NOT j.trimmed AND j.slot>=cutoff AND j.acked_at<cutoff
-          AND date_trunc('hour',j.slot,'UTC')>date_trunc('hour',j.acked_at,'UTC')
+          AND date_trunc('hour',timezone('UTC',j.slot))>date_trunc('hour',timezone('UTC',j.acked_at))
         ORDER BY j.acked_at LIMIT p_limit FOR NO KEY UPDATE SKIP LOCKED
     ), removed AS (
         DELETE FROM tammarpg.s1_body d USING todo t WHERE (d.slot,d.event_id)=(t.slot,t.event_id)

@@ -21,7 +21,7 @@ tammarpg 是适用于 Node.js、Bun、Go、Python 和 Rust 的 PostgreSQL 任务
 需要 PostgreSQL 15 或更高版本。Node.js 22.x 需使用 22.15 以上版本，其他版本需为 23.8 或更高。设置 `PGHOST`、`PGPORT` 和 `PGUSER`，确保连接到可写实例。在 Node.js 项目中以数据库所有者身份执行以下命令一次。通道（lane）是用编号区分的队列。以下命令会创建编号为 42 的队列。
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.3.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.4.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -31,8 +31,7 @@ psql -X -c 'INSERT INTO tammarpg.lane (lane_id) VALUES (42)'
 将下面的代码保存为 `demo.mjs`，然后运行 `node demo.mjs`。两个消费组先订阅 `text.*`，随后只发布一次 `hello`。`uppercase` 组输出转换为大写的 `HELLO`，`length` 组输出字符串的长度 `5`。
 
 ```js
-import { randomUUID } from 'node:crypto'
-import { Queue } from 'tammarpg'
+import { Queue, uuidv7 } from 'tammarpg'
 
 const queue = new Queue()
 try {
@@ -40,7 +39,7 @@ try {
   await queue.createConsumerGroup(42, 'length', { filters: ['text.*'] })
 
   await queue.publishEvent(42, {
-    eventId: randomUUID(),
+    eventId: uuidv7(),
     type: 'text.input',
     payload: Buffer.from('hello')
   }, 60_000)
@@ -92,6 +91,18 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 ```
 
 如果不使用 pg_cron，请分别通过开启自动提交的独立连接，每秒执行一次 `CALL tammarpg.cron_groups()`，每分钟执行一次 `CALL tammarpg.cron_maintenance(1,6,24,0)`。这些任务会处理确认超时的事件，清理无用的正文和旧 ID。尚未解决的失败事件会保留正文。
+
+### WAL 与存储空间
+
+事件和任务 ID 请使用 `uuidv7()` 这类按时间递增的 ID。随机的 UUIDv4 会落在索引的任意页上，而检查点之后首次修改的页会把整页 8 KiB 写入 WAL。在历史中保留 100 万个 ID 时，随机 ID 每个事件约写入 6.3 KB WAL，UUIDv7 约为 2.6 KB。开启 `wal_compression = zstd` 并拉长检查点间隔（`checkpoint_timeout`、`max_wal_size`）可以进一步减少剩余的整页镜像。
+
+以下数据不会被维护任务删除：
+
+- 失败事件会连同正文一起保留。消费者组的失败事件可以重新投递或丢弃，但队列任务的失败没有丢弃函数。
+- 已暂停的消费者组仍会收到新事件。没有 TTL 的事件会一直保留到该组处理为止，且消费者组无法删除。
+- 当 `history_hours=0` 时，所有已完成的 ID 都会保留。
+
+`cron/register.sql` 会将成功的 pg_cron 运行记录保留 1 小时，其他结果保留 7 天。如果不需要运行记录，请设置 `cron.log_run = off`。
 
 在 Aurora Serverless 上，将 `auroraWriterLoad(...)` 传给工作进程池的 `readLoad`，即可从 CloudWatch 获取写入实例的容量。根据处理延迟和可用连接数调整每个容量单位的并发数（`workersPerUnit`）和并发上限（`max`）。
 

@@ -240,7 +240,7 @@ BEGIN
         END IF;
         deadline := tammarpg._deadline(t, p_timeout);
         RETURN QUERY
-        UPDATE ONLY tammarpg.once_job AS j SET receipt = gen_random_uuid(), issued_at = t, ack_due_at = deadline
+        UPDATE ONLY tammarpg.once_job AS j SET receipt = tammarpg._uuid7(), issued_at = t, ack_due_at = deadline
         WHERE j.ctid = candidate AND j.receipt IS NULL
         RETURNING j.event_id, j.receipt,
           CASE WHEN j.hourly THEN coalesce((SELECT d.payload FROM tammarpg.ttl_payload AS d
@@ -283,7 +283,7 @@ BEGIN
     IF grant_count = 0 THEN RETURN; END IF;
     deadline := tammarpg._deadline(t, p_timeout);
     RETURN QUERY
-    UPDATE ONLY tammarpg.once_job AS j SET receipt = gen_random_uuid(), issued_at = t, ack_due_at = deadline
+    UPDATE ONLY tammarpg.once_job AS j SET receipt = tammarpg._uuid7(), issued_at = t, ack_due_at = deadline
     WHERE j.ctid = ANY(positions[1:grant_count])
     RETURNING j.event_id, j.receipt,
           CASE WHEN j.hourly THEN coalesce((SELECT d.payload FROM tammarpg.ttl_payload AS d

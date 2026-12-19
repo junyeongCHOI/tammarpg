@@ -95,7 +95,7 @@ CREATE FUNCTION tammarpg.send_at(
 DECLARE
     cold boolean := tammarpg._publish_cold(p_lane);
     expiry timestamptz := tammarpg._deadline(p_at,p_ttl);
-    batch_id uuid := gen_random_uuid();
+    batch_id uuid := tammarpg._uuid7();
     fingerprint bytea := sha256(p_body);
 BEGIN
     IF p_lane IS NULL OR p_id IS NULL OR p_body IS NULL THEN
@@ -139,7 +139,7 @@ CREATE FUNCTION tammarpg.send_at_batch(
 DECLARE
     cold boolean := tammarpg._publish_cold(p_lane);
     expiry timestamptz := tammarpg._deadline(p_at,p_ttl);
-    batch_id uuid := gen_random_uuid();
+    batch_id uuid := tammarpg._uuid7();
     positions integer[];
     fresh bytea[];
 BEGIN
@@ -198,7 +198,7 @@ BEGIN
     END IF;
     PERFORM tammarpg._deadline(p_times[1],p_ttl);
     WITH groups AS MATERIALIZED (
-        SELECT v AS due,gen_random_uuid() AS batch_id FROM (SELECT DISTINCT unnest(p_times) AS v) z
+        SELECT v AS due,tammarpg._uuid7() AS batch_id FROM (SELECT DISTINCT unnest(p_times) AS v) z
     ), added AS (
         INSERT INTO tammarpg.buffered_event(event_id,lane_id,payload_hash,block_id,request_pos,scheduled_at)
         SELECT i.id,p_lane,sha256(i.body),g.batch_id,i.ord,i.due
@@ -283,7 +283,7 @@ BEGIN
     IF item_count=0 THEN RETURN; END IF;
     block_id := b.block_id;
     first_offset := b.next_offset;
-    receipt := gen_random_uuid();
+    receipt := tammarpg._uuid7();
     expires_at := b.expires_at;
     ack_due_at := tammarpg._deadline(t,p_timeout);
     scheduled_at := b.scheduled_at;

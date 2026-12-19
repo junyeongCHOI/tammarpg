@@ -7,7 +7,7 @@ with `psql -X -v ON_ERROR_STOP=1 -f sql/install.sql`.
 
 ```toml
 [dependencies]
-tammarpg = { git = "https://github.com/junyeongCHOI/tammarpg.git", tag = "v1.3.0" }
+tammarpg = { git = "https://github.com/junyeongCHOI/tammarpg.git", tag = "v1.4.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -16,7 +16,7 @@ connection string. For deployments that require TLS, pass a TLS connector to
 `postgres::connect`.
 
 ```rust,no_run
-use tammarpg::{ConsumerGroupOptions, Event, ProcessOptions, Queue, Uuid};
+use tammarpg::{uuid7, ConsumerGroupOptions, Event, ProcessOptions, Queue};
 use tammarpg::postgres::{self, NoTls};
 
 #[tokio::main]
@@ -34,7 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     queue.create_lane(42).await?;
     queue.create_consumer_group(42, "workers", ConsumerGroupOptions::default()).await?;
-    queue.publish_event(42, Event::new(Uuid::new_v4(), "text.input", b"hello"), None).await?;
+    queue.publish_event(42, Event::new(uuid7(), "text.input", b"hello"), None).await?;
     queue.process_events(42, "workers", |event| async move {
         println!("{}", String::from_utf8_lossy(&event.payload).to_uppercase());
         Ok::<_, std::convert::Infallible>(())

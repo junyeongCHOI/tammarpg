@@ -21,7 +21,7 @@ tammarpg は Node.js、Bun、Go、Python、Rust で使える PostgreSQL ジョ�
 PostgreSQL 15 以上と Node.js が必要です。Node.js は 22 系なら 22.15 以上、それ以外は 23.8 以上に対応しています。書き込み先の `PGHOST`、`PGPORT`、`PGUSER` を設定し、Node.js プロジェクト内でデータベース所有者として一度だけ実行します。レーン（lane）は番号で識別するキューです。以下のコマンドで 42 番のキューを作成します。
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.3.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.4.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -31,8 +31,7 @@ psql -X -c 'INSERT INTO tammarpg.lane (lane_id) VALUES (42)'
 次のコードを `demo.mjs` に保存し、`node demo.mjs` を実行します。2 つのグループが `text.*` を購読してから、`hello` を一度だけ発行します。`uppercase` グループは大文字に変換した `HELLO` を、`length` グループは文字列の長さ `5` を出力します。
 
 ```js
-import { randomUUID } from 'node:crypto'
-import { Queue } from 'tammarpg'
+import { Queue, uuidv7 } from 'tammarpg'
 
 const queue = new Queue()
 try {
@@ -40,7 +39,7 @@ try {
   await queue.createConsumerGroup(42, 'length', { filters: ['text.*'] })
 
   await queue.publishEvent(42, {
-    eventId: randomUUID(),
+    eventId: uuidv7(),
     type: 'text.input',
     payload: Buffer.from('hello')
   }, 60_000)
@@ -92,6 +91,18 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 ```
 
 pg_cron を使わない場合は、自動コミットを有効にした個別の接続で `CALL tammarpg.cron_groups()` を毎秒、`CALL tammarpg.cron_maintenance(1,6,24,0)` を毎分実行します。完了期限を過ぎたイベントを処理し、不要な本文と古い ID を削除します。未解決の失敗については本文を保持します。
+
+### WAL とストレージ
+
+イベントやジョブの ID には `uuidv7()` のような時系列順の ID を使ってください。ランダムな UUIDv4 はインデックスの任意のページに入り、チェックポイント後に初めて変更されたページは 8 KiB 全体が WAL に書かれます。履歴に 100 万件の ID がある状態で、ランダムな ID はイベントあたり約 6.3 KB、UUIDv7 は約 2.6 KB の WAL を書きました。`wal_compression = zstd` を有効にし、チェックポイントの間隔（`checkpoint_timeout`、`max_wal_size`）を広げると、残るページイメージも減ります。
+
+次の行はメンテナンスでは削除されません。
+
+- 失敗したイベントは本文とともに残ります。コンシューマーグループの失敗は再送または破棄できますが、キューのジョブの失敗を破棄する関数はありません。
+- 一時停止したコンシューマーグループにも新しいイベントは届きます。TTL のないイベントはそのグループが処理するまで残り、グループは削除できません。
+- `history_hours=0` の場合、完了したすべての ID を保持します。
+
+`cron/register.sql` は成功した pg_cron の実行記録を 1 時間、それ以外を 7 日間保持します。実行記録が不要なら `cron.log_run = off` を設定してください。
 
 Aurora Serverless では、ワーカーの `readLoad` に `auroraWriterLoad(...)` を渡すと、CloudWatch からライターの容量を取得できます。処理時間と利用可能な接続数を見ながら、容量単位あたりのワーカー数（`workersPerUnit`）と上限（`max`）を調整してください。
 

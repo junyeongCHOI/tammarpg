@@ -21,7 +21,7 @@ tammarpg는 Node.js, Bun, Go, Python, Rust에서 쓰는 PostgreSQL 작업 큐입
 PostgreSQL 15 이상과 Node.js가 필요합니다. Node.js는 22.x에서 22.15 이상, 그 외에는 23.8 이상을 지원합니다. Node.js 프로젝트에서 쓰기용 DB에 맞게 `PGHOST`, `PGPORT`, `PGUSER`를 설정하고 DB 소유자 계정으로 한 번만 실행하세요. 레인(lane)은 번호로 구분하는 큐입니다. 아래 명령은 42번 큐를 만듭니다.
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.3.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.4.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -31,8 +31,7 @@ psql -X -c 'INSERT INTO tammarpg.lane (lane_id) VALUES (42)'
 아래 코드를 `demo.mjs`로 저장하고 `node demo.mjs`를 실행하세요. 두 그룹이 `text.*`를 구독한 뒤 `hello`를 한 번만 발행합니다. `uppercase` 그룹은 대문자로 바꾼 `HELLO`를, `length` 그룹은 문자열 길이 `5`를 출력합니다.
 
 ```js
-import { randomUUID } from 'node:crypto'
-import { Queue } from 'tammarpg'
+import { Queue, uuidv7 } from 'tammarpg'
 
 const queue = new Queue()
 try {
@@ -40,7 +39,7 @@ try {
   await queue.createConsumerGroup(42, 'length', { filters: ['text.*'] })
 
   await queue.publishEvent(42, {
-    eventId: randomUUID(),
+    eventId: uuidv7(),
     type: 'text.input',
     payload: Buffer.from('hello')
   }, 60_000)
@@ -92,6 +91,18 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 ```
 
 pg_cron을 쓰지 않으면 자동 커밋이 켜진 별도 연결에서 `CALL tammarpg.cron_groups()`를 매초, `CALL tammarpg.cron_maintenance(1,6,24,0)`를 매분 실행하세요. 완료 기한이 지난 건을 처리하고 본문과 오래된 ID를 정리합니다. 아직 해결하지 않은 실패 건은 본문을 보관합니다.
+
+### WAL과 저장 공간
+
+이벤트와 작업 ID에는 `uuidv7()`처럼 시간순으로 커지는 ID를 쓰세요. 무작위 UUIDv4는 인덱스의 아무 페이지에나 들어가는데, 체크포인트 뒤 처음 바뀌는 페이지는 8 KiB 전체가 WAL에 기록됩니다. ID 100만 개가 기록에 남아 있을 때 무작위 ID는 이벤트당 약 6.3 KB, UUIDv7은 약 2.6 KB의 WAL을 썼습니다. `wal_compression = zstd`를 켜고 체크포인트 간격(`checkpoint_timeout`, `max_wal_size`)을 늘리면 남은 페이지 이미지도 줄어듭니다.
+
+다음 행은 정리 작업이 지우지 않습니다.
+
+- 실패 건은 본문과 함께 남습니다. 컨슈머 그룹의 실패 건은 다시 보내거나 폐기할 수 있지만, 큐 작업의 실패 건은 폐기하는 함수가 없습니다.
+- 일시 중지한 컨슈머 그룹에도 새 이벤트가 계속 쌓입니다. TTL이 없는 이벤트는 그 그룹이 처리할 때까지 남고, 그룹은 삭제할 수 없습니다.
+- `history_hours=0`이면 완료된 ID를 모두 보관합니다.
+
+`cron/register.sql`은 성공한 pg_cron 실행 기록을 1시간, 나머지는 7일 동안 보관합니다. 실행 기록이 필요 없으면 `cron.log_run = off`로 설정하세요.
 
 Aurora Serverless에서는 워커의 `readLoad`에 `auroraWriterLoad(...)`를 넘기면 CloudWatch에서 쓰기용 DB의 용량을 읽습니다. 처리 시간과 사용 가능한 DB 연결 수를 보면서 용량 단위당 워커 수(`workersPerUnit`)와 최댓값(`max`)을 조정하세요.
 

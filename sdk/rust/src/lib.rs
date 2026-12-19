@@ -70,6 +70,31 @@ pub enum Error {
     },
 }
 
+/// Returns a time-ordered UUIDv7: 48 bits of Unix milliseconds, then 74 random bits.
+/// Use it for event and job IDs. New keys land near the end of PostgreSQL's
+/// B-tree indexes instead of on a random page, so each write logs far fewer
+/// full-page images to WAL than with `Uuid::new_v4()`.
+pub fn uuid7() -> Uuid {
+    let mut b = *Uuid::new_v4().as_bytes();
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    b[..6].copy_from_slice(&ms.to_be_bytes()[2..]);
+    b[6] = b[6] & 0x0f | 0x70;
+    Uuid::from_bytes(b)
+}
+
+#[cfg(test)]
+#[test]
+fn uuid7_is_time_ordered() {
+    let a = uuid7();
+    std::thread::sleep(Duration::from_millis(2));
+    let b = uuid7();
+    assert_eq!(a.get_version_num(), 7);
+    assert_eq!(a.as_bytes()[8] >> 6, 2);
+    assert!(a.as_bytes()[..6] < b.as_bytes()[..6]);
+}
+
 /// A stable UUID identifies a publication across retries and consumer groups.
 #[derive(Clone, Copy, Debug)]
 pub struct Event<'a> {

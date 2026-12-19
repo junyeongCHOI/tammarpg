@@ -32,6 +32,21 @@ func NewUUID() UUID {
 	return id
 }
 
+// NewUUIDv7 makes a time-ordered version-7 UUID: 48 bits of Unix milliseconds,
+// then 74 random bits. Use it for event and job IDs. New keys land near the end
+// of PostgreSQL's B-tree indexes instead of on a random page, so each write logs
+// far fewer full-page images to WAL than with NewUUID.
+func NewUUIDv7() UUID {
+	id := NewUUID()
+	ms := uint64(time.Now().UnixMilli())
+	for i := 5; i >= 0; i-- {
+		id[i] = byte(ms)
+		ms >>= 8
+	}
+	id[6] = id[6]&0x0f | 0x70
+	return id
+}
+
 // ParseUUID reads a hyphenated UUID.
 func ParseUUID(s string) (UUID, error) {
 	var id UUID

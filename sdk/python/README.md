@@ -4,7 +4,7 @@ Run background jobs with `asyncio` and `asyncpg` on Python 3.11+ and PostgreSQL 
 The Python client shares consumer groups with the [other tammarpg SDKs](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md).
 
 ```sh
-python -m pip install "git+https://github.com/junyeongCHOI/tammarpg.git@v1.3.0#subdirectory=sdk/python"
+python -m pip install "git+https://github.com/junyeongCHOI/tammarpg.git@v1.4.0#subdirectory=sdk/python"
 ```
 
 From a local checkout, install the client and initialize a fresh database as its owner.
@@ -23,16 +23,15 @@ to receive a `ConnectionError` when an idle asyncpg connection drops.
 ```python
 import asyncio
 from datetime import timedelta
-from uuid import uuid4
 
-from tammarpg import Event, Queue
+from tammarpg import Event, Queue, uuid7
 
 
 async def main():
     async with await Queue.connect() as queue:
         await queue.create_lane(42)
         await queue.create_consumer_group(42, "workers", filters=["text.*"], max_retries=3)
-        await queue.publish_event(42, Event(uuid4(), "text.input", b"hello"), timedelta(minutes=1))
+        await queue.publish_event(42, Event(uuid7(), "text.input", b"hello"), timedelta(minutes=1))
         await queue.process_events(42, "workers", lambda event: print(event.payload.decode()))
 
 
@@ -95,7 +94,7 @@ handler named `handle` to publish and drain a buffered lane.
 
 ```python
 async with queue.buffered(42, max_items=128) as lane:
-    inserted = await asyncio.gather(*(lane.enqueue(uuid4(), body) for body in bodies))
+    inserted = await asyncio.gather(*(lane.enqueue(uuid7(), body) for body in bodies))
     while await lane.process(handle):
         pass
 ```

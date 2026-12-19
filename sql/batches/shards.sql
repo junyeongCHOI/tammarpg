@@ -36,7 +36,7 @@ CREATE FUNCTION tammarpg.solo_send_at(
 DECLARE
     cold boolean := tammarpg._publish_cold(p_lane);
     expiry timestamptz := p_at+p_ttl;
-    bid uuid := gen_random_uuid();
+    bid uuid := tammarpg._uuid7();
 BEGIN
     IF p_lane IS NULL OR p_id IS NULL OR p_body IS NULL OR p_at IS NULL OR NOT isfinite(p_at)
        OR NOT isfinite(p_ttl) OR expiry<=p_at THEN
@@ -164,7 +164,7 @@ BEGIN
     IF issued IS NULL THEN expires_at:=NULL; RETURN NEXT; RETURN; END IF;
     ack_due_at := issued+p_timeout;
     IF ack_due_at<=issued THEN RAISE invalid_parameter_value; END IF;
-    receipt := gen_random_uuid();
+    receipt := tammarpg._uuid7();
     UPDATE ONLY tammarpg.once_job j SET issued_at=issued,receipt=solo_turn.receipt,ack_due_at=solo_turn.ack_due_at
     WHERE j.ctid=pos AND j.receipt IS NULL
     RETURNING j.event_id,CASE WHEN j.hourly THEN coalesce(
@@ -218,7 +218,7 @@ BEGIN
     expires_at := candidate_expiry;
     ack_due_at := issued+p_timeout;
     IF ack_due_at<=issued THEN RAISE invalid_parameter_value; END IF;
-    receipt := gen_random_uuid();
+    receipt := tammarpg._uuid7();
     item_count := 1;
     UPDATE ONLY tammarpg.once_block s SET next_offset=s.next_offset+1 WHERE s.ctid=pos
     RETURNING s.block_id,s.next_offset-1,s.schedule_shard INTO STRICT block_id,first_offset,shard;
@@ -320,7 +320,7 @@ BEGIN
     IF n=0 THEN expires_at:=NULL; RETURN NEXT; RETURN; END IF;
     ack_due_at := issued+p_timeout;
     IF ack_due_at<=issued THEN RAISE invalid_parameter_value; END IF;
-    receipt := gen_random_uuid();
+    receipt := tammarpg._uuid7();
     UPDATE ONLY tammarpg.once_job j SET issued_at=issued,receipt=scale_turn.receipt,ack_due_at=scale_turn.ack_due_at
     WHERE j.ctid=pos AND j.receipt IS NULL
     RETURNING j.event_id,CASE WHEN j.hourly THEN coalesce(
@@ -402,7 +402,7 @@ BEGIN
     expires_at := b.expires_at;
     ack_due_at := issued+p_timeout;
     IF ack_due_at<=issued THEN RAISE invalid_parameter_value; END IF;
-    receipt := gen_random_uuid();
+    receipt := tammarpg._uuid7();
     item_count := n;
     UPDATE ONLY tammarpg.once_block s SET next_offset=s.next_offset+n WHERE s.ctid=b.pos;
     IF NOT FOUND THEN RAISE serialization_failure; END IF;

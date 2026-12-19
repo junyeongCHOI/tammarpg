@@ -21,7 +21,7 @@ All five SDKs connect directly to PostgreSQL 15+. Node.js, Bun and Python batch 
 Use PostgreSQL 15 or later and Node.js 22.15+ on the 22.x line, or 23.8+. Run this once in a Node.js project as the database owner. Set `PGHOST`, `PGPORT` and `PGUSER` for the writer. A lane is a numbered queue. The following commands create lane 42.
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.3.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.4.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -31,8 +31,7 @@ psql -X -c 'INSERT INTO tammarpg.lane (lane_id) VALUES (42)'
 Save this as `demo.mjs` and run `node demo.mjs`. Both groups subscribe to `text.*` before you publish `hello` once. The `uppercase` group prints `HELLO` and the `length` group prints `5`.
 
 ```js
-import { randomUUID } from 'node:crypto'
-import { Queue } from 'tammarpg'
+import { Queue, uuidv7 } from 'tammarpg'
 
 const queue = new Queue()
 try {
@@ -40,7 +39,7 @@ try {
   await queue.createConsumerGroup(42, 'length', { filters: ['text.*'] })
 
   await queue.publishEvent(42, {
-    eventId: randomUUID(),
+    eventId: uuidv7(),
     type: 'text.input',
     payload: Buffer.from('hello')
   }, 60_000)
@@ -92,6 +91,18 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 ```
 
 Without pg_cron, schedule `CALL tammarpg.cron_groups()` every second and `CALL tammarpg.cron_maintenance(1,6,24,0)` every minute. Use separate autocommit sessions. These jobs handle timeouts, release payloads and prune history. Unresolved dead letters retain their payloads.
+
+### WAL and storage
+
+Use time-ordered IDs such as `uuidv7()` for event and job IDs. A random UUIDv4 lands on a random index page, and the first change to a page after each checkpoint writes the whole 8 KiB page to WAL. With one million IDs in history, random IDs wrote about 6.3 KB of WAL per event and UUIDv7 IDs about 2.6 KB. Setting `wal_compression = zstd` and spacing checkpoints further apart (`checkpoint_timeout`, `max_wal_size`) shrinks the remaining page images.
+
+Maintenance does not remove the following rows:
+
+- Dead letters keep their payloads. Consumer groups can redrive or discard them. Failed queue jobs have no discard call.
+- A paused consumer group still receives new events. Events without a TTL stay until the group consumes them. Groups cannot be deleted.
+- With `history_hours=0`, every completed ID is kept.
+
+`cron/register.sql` keeps successful pg_cron runs for one hour and other outcomes for seven days. To stop recording runs, set `cron.log_run = off`.
 
 On Aurora Serverless, pass `auroraWriterLoad(...)` as the pool's `readLoad` callback. It reads the writer's capacity from CloudWatch. Tune `workersPerUnit` and `max` against processing latency and available connections.
 

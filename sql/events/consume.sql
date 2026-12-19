@@ -164,7 +164,7 @@ BEGIN
                 LIMIT (p_limit/64)-1 FOR UPDATE SKIP LOCKED
             ), issued AS (
                 UPDATE tammarpg.consumer_pack c SET state='inflight',
-                    ticket=left(overlay(gen_random_uuid()::text placing '8' from 15 for 1),33),
+                    ticket=left(overlay(tammarpg._uuid7()::text placing '8' from 15 for 1),33),
                     worker=p_worker,ack_due_at=consume_event_frames.ack_due_at
                 FROM (SELECT b.loc AS pos UNION ALL SELECT x.pos FROM siblings x
                       WHERE due<=clock_timestamp() AND (expiry IS NULL OR expiry>clock_timestamp())
@@ -184,7 +184,7 @@ BEGIN
         FROM tammarpg.shared_pack s WHERE s.pack_id=b.pack_id;
     END IF;
     IF packed AND n=packed_count THEN
-        prefix:=left(overlay(gen_random_uuid()::text placing '8' from 15 for 1),33);
+        prefix:=left(overlay(tammarpg._uuid7()::text placing '8' from 15 for 1),33);
         UPDATE tammarpg.consumer_pack c SET state='inflight',ticket=prefix,worker=p_worker,
             ack_due_at=consume_event_frames.ack_due_at
         WHERE c.ctid=b.loc;
@@ -223,7 +223,7 @@ BEGIN
         pos:=positions[1];
     END IF;
     IF p_limit=1 THEN
-        receipt:=gen_random_uuid();
+        receipt:=tammarpg._uuid7();
         UPDATE tammarpg.consumer_delivery d SET state='inflight',receipt=consume_event_frames.receipt,
             ack_due_at=consume_event_frames.ack_due_at,worker=p_worker,attempt=d.attempt+1,reason=NULL,failed_at=NULL
         WHERE d.ctid=pos RETURNING d.event_id,d.attempt INTO STRICT id,attempt;
@@ -237,7 +237,7 @@ BEGIN
         RETURN NEXT;
     ELSE
         RETURN QUERY WITH issued AS (
-            UPDATE tammarpg.consumer_delivery d SET state='inflight',receipt=gen_random_uuid(),
+            UPDATE tammarpg.consumer_delivery d SET state='inflight',receipt=tammarpg._uuid7(),
                 ack_due_at=consume_event_frames.ack_due_at,worker=p_worker,attempt=d.attempt+1,reason=NULL,failed_at=NULL
             FROM unnest(positions[1:n]) x(loc) WHERE d.ctid=x.loc
             RETURNING d.event_id,d.receipt,d.attempt,d.ack_due_at
