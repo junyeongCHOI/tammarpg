@@ -1,8 +1,12 @@
 import asyncio
+import os
 import sys
 from uuid import UUID
 
 from tammarpg import AutoBatchOptions, Event, Queue
+
+REQUIRED = os.environ.get("TAMMARPG_INTEROP_REQUIRED")
+REQUIRED = REQUIRED.split(",") if REQUIRED else None
 
 COUNT = 128
 BATCH = 64
@@ -51,7 +55,7 @@ async def run(mode, lane, group=None):
             assert await queue.ack_events(lane, group, [UUID(int=0)]) == 0
             return
 
-        items = [Event(event_id(lane, i), EVENT_TYPE, payload(i)) for i in range(COUNT)]
+        items = [Event(event_id(lane, i), EVENT_TYPE, payload(i), required=REQUIRED) for i in range(COUNT)]
         if mode == "bulk":
             assert await queue.publish_events(lane, items) == COUNT
             assert await queue.publish_events(lane, items) == 0

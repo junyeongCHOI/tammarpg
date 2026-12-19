@@ -3,6 +3,7 @@ use std::sync::Weak;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+use crate::required::RequiredKey;
 use crate::wire::{FRAME_COUNT, Interval, MAX_BATCH_PAYLOAD};
 use crate::*;
 
@@ -138,6 +139,9 @@ struct Key {
     codec: CompressionOptions,
     pipeline: usize,
     route: Option<(Arc<str>, Option<DateTime<Utc>>)>,
+    // Different sets never share a statement. A set hashes one precomputed
+    // word, and no set hashes nothing.
+    required: RequiredKey,
 }
 
 type BatchResult<T> = std::result::Result<T, Arc<Error>>;
@@ -298,6 +302,10 @@ impl Batcher {
                 }
                 _ => None,
             };
+            let required = match &input {
+                Input::Event(event) => RequiredKey(required::required(event).cloned()),
+                _ => RequiredKey(None),
+            };
             let key = Key {
                 kind,
                 lane,
@@ -309,6 +317,7 @@ impl Batcher {
                     .as_ref()
                     .map_or(0, |pool| Arc::as_ptr(pool) as usize),
                 route,
+                required,
             };
             let body = input.snapshot(event_type);
             self.0.tx.send(Command::Push(
@@ -708,11 +717,11 @@ async fn send_coalesced(
     key: &Key,
     entries: &[Pending],
 ) -> Result<Option<Vec<bool>>> {
-    let events = events(entries);
+    let events = events(entries, key.required.0.as_ref());
     let ids: Vec<_> = entries.iter().map(|entry| entry.id).collect();
     let ttl = key.ttl.map(Interval::positive).transpose()?;
     queue
-        .publish_shared_frames(key.lane, &events, &ids, &ttl)
+        .publish_shared_frames(key.lane, &events, &ids, &ttl, key.required.0.as_ref())
         .await?
         .map(Publication::mask)
         .transpose()
@@ -746,7 +755,7 @@ fn confirm(mut entries: Vec<Pending>, result: Outcomes) -> Option<Arc<Error>> {
     result.err()
 }
 
-fn events(entries: &[Pending]) -> Vec<Event<'_>> {
+fn events<'a>(entries: &'a [Pending], required: Option<&'a RequiredConsumers>) -> Vec<Event<'a>> {
     entries
         .iter()
         .map(|entry| {
@@ -758,6 +767,7 @@ fn events(entries: &[Pending]) -> Vec<Event<'_>> {
                 event_type,
                 payload: body,
                 scheduled_at: *scheduled_at,
+                required,
             }
         })
         .collect()
@@ -766,7 +776,12 @@ fn events(entries: &[Pending]) -> Vec<Event<'_>> {
 async fn send(queue: &Queue, key: &Key, entries: &[Pending]) -> Result<Vec<bool>> {
     if key.kind == Kind::Event {
         return queue
-            .publish_event_batch(key.lane, &events(entries), key.ttl, true)
+            .publish_event_batch(
+                key.lane,
+                &events(entries, key.required.0.as_ref()),
+                key.ttl,
+                true,
+            )
             .await?
             .mask();
     }
@@ -862,6 +877,7 @@ mod tests {
             codec: CompressionOptions::default(),
             pipeline: 0,
             route: Some(("notice".into(), None)),
+            required: RequiredKey(None),
         }
     }
 
@@ -900,6 +916,45 @@ mod tests {
             },
             replies,
         )
+    }
+
+    #[test]
+    fn required_sets_split_batches_by_value() {
+        let audit = RequiredConsumers::new(["audit"]).unwrap();
+        let same = Key {
+            required: RequiredKey(Some(RequiredConsumers::new(["audit", "audit"]).unwrap())),
+            ..key(1)
+        };
+        let named = Key {
+            required: RequiredKey(Some(audit)),
+            ..key(1)
+        };
+        let state = std::hash::RandomState::new();
+        assert!(named == same);
+        assert_eq!(
+            std::hash::BuildHasher::hash_one(&state, &named),
+            std::hash::BuildHasher::hash_one(&state, &same)
+        );
+        assert!(named != key(1));
+        let other = Key {
+            required: RequiredKey(Some(RequiredConsumers::new(["billing"]).unwrap())),
+            ..key(1)
+        };
+        assert!(named != other);
+
+        // A complete frame for another set never joins the sealed request.
+        let (Batcher(budget), _) = test_writer();
+        let mut sealed = None;
+        let limit = MAX_FRAME_REQUEST * 8;
+        let (frame, _) = reserve(&budget, FRAME_COUNT, 8);
+        assert!(stage_frame(&mut sealed, key(1), frame, limit).is_none());
+        let (frame, _) = reserve(&budget, FRAME_COUNT, 8);
+        let (route, request) = stage_frame(&mut sealed, named.clone(), frame, limit).unwrap();
+        assert!(route.required.0.is_none());
+        assert_eq!(request.entries.len(), FRAME_COUNT);
+        let (frame, _) = reserve(&budget, FRAME_COUNT, 8);
+        assert!(stage_frame(&mut sealed, same, frame, limit).is_none());
+        assert_eq!(sealed.unwrap().1.entries.len(), 2 * FRAME_COUNT);
     }
 
     #[test]

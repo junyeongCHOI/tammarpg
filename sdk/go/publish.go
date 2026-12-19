@@ -54,10 +54,18 @@ func (q *Queue) publishOne(ctx context.Context, lane int64, event Event, ttl tim
 		defer q.singles.release(gate)
 	}
 	body, changed := q.codec.encode(event.Payload)
+	// Without required consumers the statement and its arguments are unchanged.
+	required := event.Required.set
 	var added bool
 	if !changed {
-		err := q.send(ctx, &added, "SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)",
-			lane, event.ID, event.Type, body, event.ScheduledAt, ttlInterval(ttl))
+		var err error
+		if required == nil {
+			err = q.send(ctx, &added, "SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)",
+				lane, event.ID, event.Type, body, event.ScheduledAt, ttlInterval(ttl))
+		} else {
+			err = q.send(ctx, &added, "SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6,$7::text[])",
+				lane, event.ID, event.Type, body, event.ScheduledAt, ttlInterval(ttl), required.param)
+		}
 		return added, err
 	}
 	hash := sha256.Sum256(event.Payload)
@@ -65,9 +73,16 @@ func (q *Queue) publishOne(ctx context.Context, lane int64, event Event, ttl tim
 	if event.ScheduledAt != nil {
 		dates = []*time.Time{event.ScheduledAt}
 	}
-	err := q.send(ctx, &added, `SELECT (tammarpg.publish_encoded_events($1,
+	var err error
+	if required == nil {
+		err = q.send(ctx, &added, `SELECT (tammarpg.publish_encoded_events($1,
 		ARRAY[$2::uuid],ARRAY[$3::text],ARRAY[$4::bytea],$5,$6,ARRAY[$7::bytea]))[1]`,
-		lane, event.ID, event.Type, body, dates, ttlInterval(ttl), hash[:])
+			lane, event.ID, event.Type, body, dates, ttlInterval(ttl), hash[:])
+	} else {
+		err = q.send(ctx, &added, `SELECT (tammarpg.publish_encoded_events($1,
+		ARRAY[$2::uuid],ARRAY[$3::text],ARRAY[$4::bytea],$5,$6,ARRAY[$7::bytea],$8::text[]))[1]`,
+			lane, event.ID, event.Type, body, dates, ttlInterval(ttl), hash[:], required.param)
+	}
 	return added, err
 }
 
@@ -105,6 +120,8 @@ func (q *Queue) publish(ctx context.Context, lane int64, events []Event, ttl tim
 	}
 	ids := make([]UUID, len(events))
 	homogeneous := q.codec.mode == Pack && len(events) > 1
+	// One statement routes one set of required consumers.
+	required := events[0].Required.set
 	for i, event := range events {
 		if len(event.Payload) > q.codec.max {
 			return 0, errPayloadSize
@@ -113,6 +130,9 @@ func (q *Queue) publish(ctx context.Context, lane int64, events []Event, ttl tim
 			if err := checkEventType(event.Type); err != nil {
 				return 0, err
 			}
+		}
+		if event.Required.set != required && !event.Required.Equal(events[0].Required) {
+			return 0, errMixedRequired
 		}
 		ids[i] = event.ID
 		if homogeneous && (event.Type != events[0].Type || !sameSchedule(event.ScheduledAt, events[0].ScheduledAt)) {
@@ -124,7 +144,7 @@ func (q *Queue) publish(ctx context.Context, lane int64, events []Event, ttl tim
 	if homogeneous {
 		if frames := q.codec.packFrames(events); frames != nil {
 			hashes = eventDigests(events)
-			n, err := q.publishFrames(ctx, lane, events[0], ids, hashes, frames, keep)
+			n, err := q.publishFrames(ctx, lane, events[0], ids, hashes, frames, keep, required)
 			if sqlState(err) != "TP001" {
 				if err == nil && mask != nil {
 					*mask = make([]bool, len(events))
@@ -161,17 +181,33 @@ func (q *Queue) publish(ctx context.Context, lane int64, events []Event, ttl tim
 	}
 	if !encoded {
 		if mask != nil {
+			if required != nil {
+				return 0, q.send(ctx, mask, "SELECT tammarpg.publish_events_mask($1,$2,$3,$4,$5,$6,$7::text[])",
+					lane, ids, types, bodies, dates, keep, required.param)
+			}
 			return 0, q.send(ctx, mask, "SELECT tammarpg.publish_events_mask($1,$2,$3,$4,$5,$6)", lane, ids, types, bodies, dates, keep)
 		}
 		var count int
-		err := q.send(ctx, &count, "SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6)", lane, ids, types, bodies, dates, keep)
+		var err error
+		if required != nil {
+			err = q.send(ctx, &count, "SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6,$7::text[])",
+				lane, ids, types, bodies, dates, keep, required.param)
+		} else {
+			err = q.send(ctx, &count, "SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6)", lane, ids, types, bodies, dates, keep)
+		}
 		return count, err
 	}
 	if hashes == nil {
 		hashes = eventDigests(events)
 	}
 	var result []bool
-	err := q.send(ctx, &result, "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)", lane, ids, types, bodies, dates, keep, hashes)
+	var err error
+	if required != nil {
+		err = q.send(ctx, &result, "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7,$8::text[])",
+			lane, ids, types, bodies, dates, keep, hashes, required.param)
+	} else {
+		err = q.send(ctx, &result, "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)", lane, ids, types, bodies, dates, keep, hashes)
+	}
 	if mask != nil {
 		*mask = result
 		return 0, err
@@ -233,15 +269,22 @@ func (c *PayloadCodec) packFrames(events []Event) [][]byte {
 	return frames
 }
 
-func (q *Queue) publishFrames(ctx context.Context, lane int64, first Event, ids []UUID, hashes, frames [][]byte, ttl pgtype.Interval) (int, error) {
+func (q *Queue) publishFrames(ctx context.Context, lane int64, first Event, ids []UUID, hashes, frames [][]byte, ttl pgtype.Interval, required *requiredSet) (int, error) {
 	var added bool
 	var err error
-	if len(frames) == 1 {
+	switch {
+	case len(frames) == 1 && required == nil:
 		err = q.send(ctx, &added, "SELECT (tammarpg.publish_frame($1,$2,$3,$4,$5,$6,$7))[1]",
 			lane, ids, first.Type, hashes, frames[0], first.ScheduledAt, ttl)
-	} else {
+	case required == nil:
 		err = q.send(ctx, &added, "SELECT (tammarpg.publish_frames($1,$2,$3,$4,$5,$6,$7))[1]",
 			lane, ids, first.Type, hashes, frames, first.ScheduledAt, ttl)
+	case len(frames) == 1:
+		err = q.send(ctx, &added, "SELECT (tammarpg.publish_frame($1,$2,$3,$4,$5,$6,$7,$8::text[]))[1]",
+			lane, ids, first.Type, hashes, frames[0], first.ScheduledAt, ttl, required.param)
+	default:
+		err = q.send(ctx, &added, "SELECT (tammarpg.publish_frames($1,$2,$3,$4,$5,$6,$7,$8::text[]))[1]",
+			lane, ids, first.Type, hashes, frames, first.ScheduledAt, ttl, required.param)
 	}
 	if added {
 		return len(ids), err

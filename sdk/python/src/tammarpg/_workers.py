@@ -86,7 +86,10 @@ async def run_event_workers(
     workers_per_unit: float = 1, target_latency: float = 0.025, interval: float = 1,
     read_load: LoadReader | None = None, on_sample: SampleHandler | None = None,
 ) -> None:
-    """Poll ready lanes and finish in-flight batches when stop is set."""
+    """Poll ready lanes and finish in-flight batches when stop is set.
+
+    A worker keeps a busy lane for burst batches times the lane's weight.
+    """
     if not callable(handler):
         raise TypeError("handler must be callable")
     for value, high in ((limit, 1000), (concurrency, 1000), (page_size, 1000), (burst, 1024)):
@@ -105,14 +108,22 @@ async def run_event_workers(
     idle_until = 0.0
     loop = asyncio.get_running_loop()
 
-    async def next_lane(halt: asyncio.Event) -> int | None:
+    async def next_lane(halt: asyncio.Event) -> tuple[int, int] | None:
         nonlocal page, cursor, available, idle_until
         async with discovery:
             while not halt.is_set() and loop.time() >= idle_until:
                 if cursor < available:
-                    lane = page.lanes[cursor % len(page.lanes)]
+                    index = cursor % len(page.lanes)
                     cursor += 1
-                    return lane
+                    turns = burst
+                    weights = page.weights
+                    if weights and index < len(weights):
+                        weight = weights[index]
+                        # A missing, short or invalid list keeps the default of 1,
+                        # so the turn counter always reaches 0 and moves on.
+                        if isinstance(weight, int) and weight > 1:
+                            turns = burst * weight
+                    return page.lanes[index], turns
                 first = page.next is None
                 page = await queue.ready_event_lanes(
                     group, after=page.next or 0, limit=page_size, scheduled=scheduled,
@@ -130,11 +141,11 @@ async def run_event_workers(
     async def poll(slot: int, halt: asyncio.Event) -> int:
         lane = lanes[slot]
         if lane is None:
-            lane = await next_lane(halt)
-            if lane is None or halt.is_set():
+            turn = await next_lane(halt)
+            if turn is None or halt.is_set():
                 return 0
+            lane, remaining[slot] = turn
             lanes[slot] = lane
-            remaining[slot] = burst
 
         def handle(event: DeliveredEvent, selected: int = lane) -> Awaitable[None] | None:
             return handler(event, selected)

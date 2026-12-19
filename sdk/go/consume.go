@@ -21,10 +21,23 @@ type LanePage struct {
 	Lanes []int64
 	// Next is a consumer group ID. A page with Next set can be empty.
 	Next *int64
+	// Weights has one weight, 1..1000, per lane in Lanes. It is nil while every
+	// lane has the default weight 1, and always nil before tammarpg 1.5.
+	Weights []int16
 }
 
 func (q *Queue) ReadyEventLanes(ctx context.Context, group string, scheduled bool, after int64, max int) (LanePage, error) {
 	var page LanePage
+	if !q.legacyTurns.Load() {
+		err := q.pool.QueryRow(ctx, "SELECT * FROM tammarpg.ready_event_turns($1,$2,$3,$4)",
+			group, scheduled, after, max).Scan(&page.Lanes, &page.Next, &page.Weights)
+		if code := sqlState(err); code != "42883" && code != "42501" {
+			return page, err
+		}
+		// An older database has no weights. Every lane then takes equal turns.
+		q.legacyTurns.Store(true)
+		page = LanePage{}
+	}
 	err := q.pool.QueryRow(ctx, "SELECT * FROM tammarpg.ready_event_lanes($1,$2,$3,$4)",
 		group, scheduled, after, max).Scan(&page.Lanes, &page.Next)
 	return page, err

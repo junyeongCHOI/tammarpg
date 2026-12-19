@@ -461,4 +461,60 @@ BEGIN
     ),CASE WHEN count(*)=p_limit THEN max(id) END FROM candidates;
 END
 $$;
-REVOKE ALL ON FUNCTION tammarpg.ready_event_lanes(text,boolean,bigint,integer) FROM PUBLIC;
+
+-- ready_event_lanes plus lane weights for weighted worker turns.
+CREATE FUNCTION tammarpg.ready_event_turns(p_name text,p_scheduled boolean DEFAULT false,
+    p_after bigint DEFAULT 0,p_limit integer DEFAULT 128)
+RETURNS TABLE(lanes bigint[],next_group bigint,weights smallint[])
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp
+SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
+BEGIN
+    IF p_name IS NULL OR octet_length(p_name) NOT BETWEEN 1 AND 128
+       OR p_scheduled IS NULL OR p_after IS NULL OR p_after<0
+       OR p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 1000 THEN
+        RAISE invalid_parameter_value;
+    END IF;
+    RETURN QUERY
+    WITH RECURSIVE page(id,step) AS (
+        SELECT p_after,0
+        UNION ALL
+        SELECT least(
+            (SELECT b.group_id FROM tammarpg.consumer_pack b
+             WHERE b.state='ready' AND b.scheduled=p_scheduled AND b.group_id>=active.group_id ORDER BY b.group_id LIMIT 1),
+            (SELECT d.group_id FROM tammarpg.consumer_delivery d
+             WHERE d.state='ready' AND d.scheduled=p_scheduled AND d.group_id>=active.group_id ORDER BY d.group_id LIMIT 1)
+        ),p.step+1
+        FROM page p
+        -- Seek past runs of paused or unrelated subscriptions before probing the ready indexes.
+        CROSS JOIN LATERAL (
+            SELECT g.group_id FROM tammarpg.consumer_group g
+            WHERE g.group_name=p_name AND NOT g.paused AND g.group_id>p.id
+            ORDER BY g.group_id LIMIT 1
+        ) active
+        WHERE p.id IS NOT NULL AND p.step<p_limit
+    ), candidates AS MATERIALIZED (
+        SELECT id FROM page WHERE step>0 AND id IS NOT NULL
+    )
+    -- One sort feeds both arrays. Weights stay NULL while every ready lane
+    -- has the default, so the common page is the same size as ready_event_lanes.
+    SELECT coalesce(r.lanes,ARRAY[]::bigint[]),k.next_group,CASE WHEN r.weighted THEN r.weights END
+    FROM (SELECT CASE WHEN count(*)=p_limit THEN max(id) END AS next_group FROM candidates) k
+    CROSS JOIN (
+        SELECT array_agg(s.lane_id) AS lanes,array_agg(s.weight) AS weights,bool_or(s.weight<>1) AS weighted
+        FROM (
+            SELECT g.lane_id,l.weight FROM candidates c JOIN tammarpg.consumer_group g ON g.group_id=c.id
+            JOIN tammarpg.lane l ON l.lane_id=g.lane_id
+            WHERE g.group_name=p_name AND NOT g.paused
+              AND NOT EXISTS (SELECT FROM tammarpg.quota q WHERE q.quota_key=ANY(l.quota_keys)
+                              AND q.group_state IN ('PAUSED','STOPPED','CANCELLED'))
+              AND (EXISTS(SELECT FROM tammarpg.consumer_pack b WHERE b.group_id=c.id AND b.state='ready'
+                          AND b.scheduled=p_scheduled AND b.visible_at<=statement_timestamp())
+                OR EXISTS(SELECT FROM tammarpg.consumer_delivery d WHERE d.group_id=c.id AND d.state='ready'
+                          AND d.scheduled=p_scheduled AND d.visible_at<=statement_timestamp()))
+            ORDER BY c.id
+        ) s
+    ) r;
+END
+$$;
+REVOKE ALL ON FUNCTION tammarpg.ready_event_lanes(text,boolean,bigint,integer),
+    tammarpg.ready_event_turns(text,boolean,bigint,integer) FROM PUBLIC;

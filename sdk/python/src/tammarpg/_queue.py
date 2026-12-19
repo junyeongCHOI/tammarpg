@@ -15,7 +15,9 @@ from ._blocks import BlockQueue, _time
 from ._buffered import BufferedLane
 from ._text import TextQueue
 from ._codec import ENVELOPE_OVERHEAD, FRAME_LIMIT, MAGIC, Codec
+from ._names import Required, required_consumers
 from ._single import SingleQueue
+from ._topics import TopicQueue
 from ._types import (
     DeadLetter, DeliveredEvent, Event, EventHandler, GroupHibernation, GroupInfo,
     GroupMaintenance, GroupState, LanePage, scheduled_utc,
@@ -28,12 +30,29 @@ _MISSING_ROUTINE = ("42883", "42501")
 _BIND_LIMIT = (1 << 30) - 1
 _BIND_HEADERS = 1024  # Space for the Bind header, scalar arguments and array headers.
 _BIND_PER_EVENT = 20 + 4 + 4 + 12 + 36  # UUID, type, payload, timestamp, and digest with lengths.
+_BIND_PER_NAME = 4 + 128  # A required consumer name of at most 128 UTF-8 bytes with its length.
 
 
 def _limit(count: int) -> int:
     if type(count) is not int or not 1 <= count <= 1000:
         raise ValueError("expected a count from 1 to 1000")
     return count
+
+
+def _batch_required(batch: tuple[Event, ...]) -> Required | None:
+    """One statement routes one set of required consumers."""
+    if not batch:
+        return None
+    names = [event.required for event in batch]
+    first = names[0]
+    # Plain batches, and ones that reuse one list, pass with identity checks in C.
+    if names.count(first) == len(names):
+        return None if first is None else required_consumers(first)
+    required = required_consumers(first)
+    for other in names:
+        if other is not first and required_consumers(other) != required:
+            raise ValueError("Events in one publish_events call must name the same required consumers")
+    return required
 
 
 def _frame_starts(receipts: tuple[UUID, ...]) -> list[UUID] | None:
@@ -54,7 +73,7 @@ def _frame_starts(receipts: tuple[UUID, ...]) -> list[UUID] | None:
     return starts
 
 
-class Queue(SingleQueue, BlockQueue, TextQueue):
+class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
     """Async event client backed by an asyncpg pool."""
 
     def __init__(
@@ -101,6 +120,9 @@ class Queue(SingleQueue, BlockQueue, TextQueue):
             self._auto = Batcher(opts, self._commit, pack=self._codec.shared, merge_frames=auto_batch is True)
         self._compact = True
         self._compact_ack = True
+        self._legacy_turns = False
+        self._topic_lanes = {}
+        self._topic_loads = {}
 
     @classmethod
     async def connect(
@@ -186,10 +208,11 @@ class Queue(SingleQueue, BlockQueue, TextQueue):
         return gate
 
     async def _commit(self, key: Key, bucket: Bucket) -> bool | Sequence[bool]:
-        kind, lane, ttl, _, _ = key
+        kind, lane, ttl = key[0], key[1], key[2]
         if kind == "event":
             events = cast(tuple[Event, ...], tuple(item[1] for item in bucket.items))
-            result = await self._publish(lane, events, ttl, mask=True)
+            required = cast(Required, key[5]) if len(key) > 5 else None
+            result = await self._publish(lane, events, ttl, mask=True, required=required)
             return cast(bool | Sequence[bool], result)
         ids, wires, dates = zip(*bucket.items)
         if kind == "text":
@@ -307,6 +330,11 @@ class Queue(SingleQueue, BlockQueue, TextQueue):
         return GroupMaintenance(*row) if row is not None else None
 
     async def maintain_consumer_events(self, limit: int = 5000) -> int:
+        """Run one bounded database-wide maintenance step.
+
+        Returns the rows changed, or 0 when nothing is due or another session
+        is already running maintenance.
+        """
         try:
             changed, frame_id, removed, data = await self._pool.fetchrow(
                 "SELECT * FROM tammarpg.maintain_event_frames($1)", limit)
@@ -327,51 +355,78 @@ class Queue(SingleQueue, BlockQueue, TextQueue):
         self._check_open()
         if len(event.type) > 128 or not _EVENT_TYPE.fullmatch(event.type):
             raise ValueError("expected a dotted event type of 1..128 ASCII characters")
+        required = event.required
+        if required is not None:
+            required = required_consumers(required)
         if self._auto:
-            return await self._auto.push("event", lane, event.event_id, event, at, ttl)
+            return await self._auto.push("event", lane, event.event_id, event, at, ttl, required)
         with self._track():
             if self._pipeline:
-                return await self._publish_one(lane, event, at, ttl)
+                return await self._publish_one(lane, event, at, ttl, required)
             async with self._gate(lane):
-                return await self._publish_one(lane, event, at, ttl)
+                return await self._publish_one(lane, event, at, ttl, required)
 
     async def _publish_one(
-        self, lane: int, event: Event, at: datetime | None, ttl: timedelta | None,
+        self, lane: int, event: Event, at: datetime | None, ttl: timedelta | None, required: Required | None,
     ) -> bool:
         body = event.payload
         wire = self._codec.encode(body)
+        # Without required consumers the statement is unchanged.
         if wire is body:
+            if required is None:
+                return await self._write(
+                    "SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)",
+                    lane, event.event_id, event.type, body, at, ttl,
+                )
             return await self._write(
-                "SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)",
-                lane, event.event_id, event.type, body, at, ttl,
+                "SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6,$7::text[])",
+                lane, event.event_id, event.type, body, at, ttl, required,
             )
-        flags = await self._write(
-            "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)",
-            lane, [event.event_id], [event.type], [wire], [at] if at is not None else None, ttl,
-            [sha256(body).digest()],
-        )
+        if required is None:
+            flags = await self._write(
+                "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)",
+                lane, [event.event_id], [event.type], [wire], [at] if at is not None else None, ttl,
+                [sha256(body).digest()],
+            )
+        else:
+            flags = await self._write(
+                "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7,$8::text[])",
+                lane, [event.event_id], [event.type], [wire], [at] if at is not None else None, ttl,
+                [sha256(body).digest()], required,
+            )
         return flags[0]
 
     async def publish_events(
         self, lane: int, events: Sequence[Event], ttl: timedelta | None = None,
     ) -> int:
-        """Publish up to 1,000 events atomically and return the inserted count."""
+        """Publish up to 1,000 events atomically and return the inserted count.
+
+        Every event must name the same required consumers, or none.
+        """
         with self._track():
             batch = tuple(events)
+            required = _batch_required(batch)
             if len(batch) == 1 and not self._pipeline:
                 async with self._gate(lane):
-                    return cast(int, await self._publish(lane, batch, ttl, mask=False))
-            return cast(int, await self._publish(lane, batch, ttl, mask=False))
+                    return cast(int, await self._publish(lane, batch, ttl, mask=False, required=required))
+            return cast(int, await self._publish(lane, batch, ttl, mask=False, required=required))
 
     async def _publish(
         self, lane: int, batch: tuple[Event, ...], ttl: timedelta | None, *, mask: bool,
+        required: Required | None = None,
     ) -> int | Sequence[bool]:
         count = _limit(len(batch))
         ids = [event.event_id for event in batch]
         types = [event.type for event in batch]
         bodies = [event.payload for event in batch]
-        dates = [scheduled_utc(event.scheduled_at) for event in batch]
-        bind_size = _BIND_HEADERS
+        if batch[0].scheduled_at is None:
+            # An unscheduled batch is confirmed in C, without a call per event.
+            dates = [event.scheduled_at for event in batch]
+            if dates.count(None) != count:
+                dates = [scheduled_utc(at) for at in dates]
+        else:
+            dates = [scheduled_utc(event.scheduled_at) for event in batch]
+        bind_size = _BIND_HEADERS if required is None else _BIND_HEADERS + _BIND_PER_NAME * len(required)
         previous_type: object = object()
         type_size = 0
         for kind, body in zip(types, bodies):
@@ -393,7 +448,15 @@ class Queue(SingleQueue, BlockQueue, TextQueue):
             if frames is not None:
                 signatures = [sha256(body).digest() for body in bodies]
                 try:
-                    if len(frames) == 1:
+                    if required is not None:
+                        first = await self._write(
+                            "SELECT (tammarpg.publish_frame($1,$2,$3,$4,$5,$6,$7,$8::text[]))[1]"
+                            if len(frames) == 1 else
+                            "SELECT (tammarpg.publish_frames($1,$2,$3,$4,$5,$6,$7,$8::text[]))[1]",
+                            lane, ids, types[0], signatures, frames[0] if len(frames) == 1 else frames, dates[0], ttl,
+                            required,
+                        )
+                    elif len(frames) == 1:
                         first = await self._write(
                             "SELECT (tammarpg.publish_frame($1,$2,$3,$4,$5,$6,$7))[1]",
                             lane, ids, types[0], signatures, frames[0], dates[0], ttl,
@@ -411,13 +474,20 @@ class Queue(SingleQueue, BlockQueue, TextQueue):
         wire = [self._codec.encode(body) for body in bodies]
         args = (lane, ids, types, wire, dates if any(dates) else None, ttl)
         if all(encoded is body for encoded, body in zip(wire, bodies)):
+            if required is not None:
+                if mask:
+                    return await self._write(
+                        "SELECT tammarpg.publish_events_mask($1,$2,$3,$4,$5,$6,$7::text[])", *args, required)
+                return await self._write("SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6,$7::text[])", *args, required)
             if mask:
                 return await self._write("SELECT tammarpg.publish_events_mask($1,$2,$3,$4,$5,$6)", *args)
             return await self._write("SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6)", *args)
-        flags = await self._write(
-            "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)", *args,
-            signatures if signatures is not None else [sha256(body).digest() for body in bodies],
-        )
+        digests = signatures if signatures is not None else [sha256(body).digest() for body in bodies]
+        if required is None:
+            flags = await self._write("SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)", *args, digests)
+        else:
+            flags = await self._write(
+                "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7,$8::text[])", *args, digests, required)
         return flags if mask else sum(flags)
 
     def _payloads(self, rows: list[asyncpg.Record], offset: int) -> list[bytes]:
@@ -567,9 +637,21 @@ class Queue(SingleQueue, BlockQueue, TextQueue):
     async def ready_event_lanes(
         self, group: str, *, scheduled: bool = False, after: int = 0, limit: int = 128,
     ) -> LanePage:
-        row = await self._pool.fetchrow(
-            "SELECT * FROM tammarpg.ready_event_lanes($1,$2,$3,$4)", group, scheduled, after, _limit(limit),
-        )
+        """Lanes with ready events for a consumer group, with their weights when any differs from 1."""
+        args = (group, scheduled, after, _limit(limit))
+        if not self._legacy_turns:
+            try:
+                row = await self._pool.fetchrow(
+                    "SELECT lanes,next_group,weights FROM tammarpg.ready_event_turns($1,$2,$3,$4)", *args,
+                )
+            except asyncpg.PostgresError as error:
+                # An older database has no weights. Every lane then takes equal turns.
+                if error.sqlstate not in _MISSING_ROUTINE:
+                    raise
+                self._legacy_turns = True
+            else:
+                return LanePage(row[0], row[1], row[2])
+        row = await self._pool.fetchrow("SELECT * FROM tammarpg.ready_event_lanes($1,$2,$3,$4)", *args)
         return LanePage(row[0], row[1])
 
     async def process_events(

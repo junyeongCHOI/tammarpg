@@ -5,7 +5,7 @@ as Node.js. Bun uses its built-in SHA-256 implementation. Use a Bun release with
 in `node:zlib`. Tested on Bun 1.4.5.
 
 ```sh
-bun add git+https://github.com/junyeongCHOI/tammarpg.git#v1.4.0
+bun add git+https://github.com/junyeongCHOI/tammarpg.git#v1.5.0
 ```
 
 The SDK runs directly from source. If your project enables
@@ -50,3 +50,7 @@ Use `publishEvents` to commit up to 1,000 events together. Concurrent calls to
 `publishEvent` are batched automatically. Reuse the same event ID and contents
 when retrying a publish. See [operations](../../README.md#operations) for
 permissions and periodic maintenance.
+
+Topics, subscriptions, prefix limits and required consumers use the same calls
+as on Node.js: `topic`, `createSubscription`, `setTopicLimit`, `pauseTopic` and
+the `required` field of an event. See [topics and required consumers](../../README.md#topics-and-required-consumers).

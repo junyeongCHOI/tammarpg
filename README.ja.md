@@ -10,7 +10,7 @@ PostgreSQL. 1 vCPU. Just SQL
 
 [SQL ベンチマーク](#ベンチマーク)では PostgreSQL とクライアントが 1 vCPU を共有し、**毎秒 3,374,195 件**を処理しました。4 バイトの ID を 1 ブロックに 1,000 件ずつ格納し、1 回のトランザクションで 8 ブロックを処理した結果です。[SDK の比較](#sdk-別の処理性能とメモリ使用量)には 256 バイトの本文を使いました。
 
-tammarpg は Node.js、Bun、Go、Python、Rust で使える PostgreSQL ジョブキューです。実行日時や再試行回数を指定し、複数のキューに共通の取得上限を設定できます。同じコンシューマーグループのワーカーは処理を分担します。複数のグループが同じイベントを購読しても、本文の保存は一度で済みます。
+tammarpg は Node.js、Bun、Go、Python、Rust で使える PostgreSQL ジョブキューです。実行日時や再試行回数を指定し、複数のキューに共通の取得上限を設定できます。同じコンシューマーグループのワーカーは処理を分担します。複数のグループが同じイベントを購読しても、本文の保存は一度で済みます。`orders:kr:paid` のようなトピックには、接頭辞単位で購読、流量制御、一時停止、重みを設定できます。
 
 [Node.js (TypeScript)](#nodejs-で始める) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md) · [よくある質問](#よくある質問) · [ベンチマーク](#ベンチマーク)
 
@@ -21,7 +21,7 @@ tammarpg は Node.js、Bun、Go、Python、Rust で使える PostgreSQL ジョ�
 PostgreSQL 15 以上と Node.js が必要です。Node.js は 22 系なら 22.15 以上、それ以外は 23.8 以上に対応しています。書き込み先の `PGHOST`、`PGPORT`、`PGUSER` を設定し、Node.js プロジェクト内でデータベース所有者として一度だけ実行します。レーン（lane）は番号で識別するキューです。以下のコマンドで 42 番のキューを作成します。
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.4.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.5.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -81,6 +81,31 @@ try {
 - **再試行** — 処理に成功するとワーカーが完了を記録します。失敗した場合や 15 分以内に完了を確認できない場合は、グループの設定に従って再試行します。既定では再試行しません。上限に達した失敗は `deadLetters` で確認できます。ハンドラーが例外を投げると、実行中の処理を終えてからワーカーが停止し、呼び出し元にエラーを返します。
 - **流量制御と一時停止** — グループ名に接頭辞は不要です。大文字と小文字を区別し、UTF-8 で 1〜256 バイトの名前を指定できます。前後の空白と制御文字は使えません。`createGroup('shared', 500)` でグループを作成し、`attachGroup(42, 'shared')` でキューを追加すると、グループ全体で毎秒 500 件まで取得できます。`pauseGroup` で新規取得だけを停止し、`resumeGroup` で再開します。
 
+## トピックと必須コンシューマー
+
+トピックは `orders:kr:paid` のように任意の深さのパスで名前を付けたレーンです。`topic(path)` はトピックのレーンを返し、初めて使うパスならレーンを作成します。接頭辞に設定した購読、流量制御、一時停止、重みは、後から作成したトピックを含め、その下のすべてのトピックに適用されます。これらはトピックやルールの作成時に反映するため、発行と取得のコストは番号で作成したレーンと同じです。
+
+```js
+await queue.createSubscription('ledger', ['orders:**'])
+await queue.createSubscription('kr-billing', ['orders:kr:*', '~^orders:(jp|tw):paid$'])
+await queue.setTopicLimit('orders:kr', 500)   // orders:kr 以下の合計で毎秒 500 件
+await queue.setTopicWeight('orders:vip', 4)    // ワーカーの順番を 4 倍に
+
+const lane = await queue.topic('orders:kr:paid')
+await queue.publishEvent(lane, {
+  eventId: uuidv7(),
+  type: 'order.paid',
+  payload: Buffer.from('{"id":7}'),
+  required: ['ledger', 'fraud']   // fraud を登録するまで保持
+})
+```
+
+- **パターン** — `*` は `:` で区切った区間 1 つに、`**` は区間の数に関係なく一致します。`ord*` のように区間の中に書いた `*` は、その区間の一部に一致します。`~` で始まるパターンは PostgreSQL の正規表現として扱います。`~^orders:(kr|jp):` のように `^` の後に固定文字列を置くと、その接頭辞の外にある新しいトピックでは正規表現を評価しません。`dropSubscription(group)` は新しいトピックとの照合だけを止め、作成済みのグループは残します。
+- **遅れて起動するコンシューマー** — グループは作成後に発行されたイベントを受け取ります。ワーカーを後から起動すると、未完了の最も古いイベントから処理を続けます。グループがまだなくても必ず受け取るべきコンシューマーは、`required` に名前を指定してください。他のグループが先に処理を終えても、`createConsumerGroup` でその名前を登録するまでイベントと本文は残ります。
+- **流量制御** — `setTopicLimit(prefix, capacity, windowSeconds)` は、接頭辞以下のすべてのトピックとコンシューマーの取得件数を合計で制限します。入れ子の制限はすべて適用されます。`orders` を 1,000 件、`orders:kr` を 100 件にすると、`orders:kr` 以下は共有する 1,000 件のうち最大 100 件を取得します。`clearTopicLimit(prefix)` は制限を解除します。
+- **一時停止、再開、削除** — `pauseTopic(prefix, group?)` は 1 つまたはすべてのコンシューマーの取得を停止し、発行は引き続き受け付けます。`pauseTopic`、`pauseConsumerGroup`、登録待ちによる停止は別々に記録するため、1 つを再開しても他の停止は解除されません。`dropEvents(lane, { group, types })` と `dropTopicEvents(prefix, ...)` は待機中のイベントと失敗したイベントを破棄し、ワーカーが処理中のイベントには触れません。`dropConsumerGroup(lane, group)` はグループと残りのイベントを削除します。先に `required` からそのグループ名を外してください。残したままだと、次の発行がその名前を再び予約します。
+- **公平な順番** — `runEventWorkers` は処理待ちのイベントがあるレーンを順に回り、1 回の順番でレーンごとに `burst` に重みを掛けた数のバッチを処理します。`setTopicWeight(prefix, null)` は重みを削除し、番号で作ったレーンには `setLaneWeight` で重みを設定します。独立した流れは別のトピックに発行してください。1 つのトピックにイベントが集中しても、他のトピックの処理は遅れません。
+
 ## 運用
 
 次のコマンドは必要なものだけ実行します。最初のコマンドは、作成済みのサービスロールに全レーンの発行権限と処理権限をそれぞれ付与します。信頼できるサーバーでのみ使用してください。次のコマンドはスキーマ所有者が定期処理を登録するためのものです。`postgres` に pg_cron 1.5 以上を事前に読み込み、バックグラウンドワーカーを有効にしてください。
@@ -99,7 +124,7 @@ pg_cron を使わない場合は、自動コミットを有効にした個別の
 次の行はメンテナンスでは削除されません。
 
 - 失敗したイベントは本文とともに残ります。コンシューマーグループの失敗は再送または破棄できますが、キューのジョブの失敗を破棄する関数はありません。
-- 一時停止したコンシューマーグループにも新しいイベントは届きます。TTL のないイベントはそのグループが処理するまで残り、グループは削除できません。
+- 一時停止したコンシューマーグループにも新しいイベントは届きます。TTL のないイベントはそのグループが処理するまで残ります。まだ登録していない必須コンシューマーのために保持したイベントも同じです。`dropEvents` と `dropConsumerGroup` で削除できます。
 - `history_hours=0` の場合、完了したすべての ID を保持します。
 
 `cron/register.sql` は成功した pg_cron の実行記録を 1 時間、それ以外を 7 日間保持します。実行記録が不要なら `cron.log_run = off` を設定してください。
@@ -114,7 +139,7 @@ Aurora Serverless では、ワーカーの `readLoad` に `auroraWriterLoad(...)
 
 ### Go で発行したイベントを Python で処理できますか？
 
-はい。イベントの発行前にコンシューマーグループを作成してください。5 つの SDK は同じテーブルと本文の形式を使うため、一括圧縮したイベントも読み取れます。Node.js と Bun の TypeScript API は共通です。
+はい。イベントの発行前にコンシューマーグループを作成するか、`required` にグループ名を指定してください。5 つの SDK は同じテーブルと本文の形式を使うため、一括圧縮したイベントも読み取れます。Node.js と Bun の TypeScript API は共通です。
 
 ### 同じジョブが 2 回実行されることはありますか？
 

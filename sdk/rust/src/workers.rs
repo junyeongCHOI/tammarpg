@@ -31,6 +31,7 @@ pub struct WorkerOptions<'a> {
     /// Maximum active batches. Workers may share lanes when the scan fits on one short page.
     pub max_lanes: usize,
     pub page_size: i32,
+    /// Reuse a busy lane for this many batches, times its weight, before rotating.
     pub burst: usize,
     pub idle: Duration,
 }
@@ -235,7 +236,7 @@ impl Queue {
         Fut: Future<Output = std::result::Result<(), E>>,
         E: Display,
     {
-        let Some(lane) = discovery
+        let Some((lane, weight)) = discovery
             .lock()
             .await
             .next(self, group, options, stop)
@@ -245,7 +246,7 @@ impl Queue {
         };
         let mut count = 0;
         let mut failure = None;
-        for _ in 0..options.burst {
+        for _ in 0..options.burst * weight {
             if stop.is_cancelled() || self.scope.stop.is_cancelled() {
                 break;
             }
@@ -280,6 +281,8 @@ impl Queue {
 struct Discovery {
     next: Option<i64>,
     lanes: Vec<LaneId>,
+    // None while every lane on the page has weight 1.
+    weights: Option<Vec<i16>>,
     cursor: usize,
     assignments: usize,
     max_lanes: usize,
@@ -293,6 +296,7 @@ impl Discovery {
         Self {
             next: Some(0),
             lanes: Vec::new(),
+            weights: None,
             cursor: 0,
             assignments: 0,
             max_lanes,
@@ -308,7 +312,7 @@ impl Discovery {
         group: &str,
         options: WorkerOptions<'_>,
         stop: &CancellationToken,
-    ) -> Result<Option<LaneId>> {
+    ) -> Result<Option<(LaneId, usize)>> {
         while !stop.is_cancelled()
             && !queue.scope.stop.is_cancelled()
             && Instant::now() >= self.idle_until
@@ -334,6 +338,9 @@ impl Discovery {
             };
             self.next = page.next;
             self.lanes = page.lanes;
+            self.weights = page
+                .weights
+                .filter(|weights| weights.len() == self.lanes.len());
             self.cursor = 0;
             self.assignments = if after == 0 && self.next.is_none() && !self.lanes.is_empty() {
                 self.lanes.len().max(self.max_lanes)
@@ -344,24 +351,32 @@ impl Discovery {
         Ok(None)
     }
 
-    fn assign(&mut self) -> Option<LaneId> {
+    fn assign(&mut self) -> Option<(LaneId, usize)> {
         while self.cursor < self.lanes.len() {
-            let lane = self.lanes[self.cursor];
+            let index = self.cursor;
+            let lane = self.lanes[index];
             self.cursor += 1;
             if let Entry::Vacant(slot) = self.active.entry(lane) {
                 slot.insert(1);
-                return Some(lane);
+                return Some((lane, self.weight(index)));
             }
         }
         // Only a short, complete scan has extra slots. Claims on those lanes
         // use SKIP LOCKED, so several workers can drain one busy lane.
         if self.cursor < self.assignments {
-            let lane = self.lanes[self.cursor % self.lanes.len()];
+            let index = self.cursor % self.lanes.len();
+            let lane = self.lanes[index];
             self.cursor += 1;
             *self.active.entry(lane).or_default() += 1;
-            return Some(lane);
+            return Some((lane, self.weight(index)));
         }
         None
+    }
+
+    fn weight(&self, index: usize) -> usize {
+        self.weights
+            .as_ref()
+            .map_or(1, |weights| weights[index].clamp(1, 1000) as usize)
     }
 
     fn release(&mut self, lane: LaneId) {

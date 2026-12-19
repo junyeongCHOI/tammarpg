@@ -4,7 +4,7 @@ Run background jobs with `asyncio` and `asyncpg` on Python 3.11+ and PostgreSQL 
 The Python client shares consumer groups with the [other tammarpg SDKs](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md).
 
 ```sh
-python -m pip install "git+https://github.com/junyeongCHOI/tammarpg.git@v1.4.0#subdirectory=sdk/python"
+python -m pip install "git+https://github.com/junyeongCHOI/tammarpg.git@v1.5.0#subdirectory=sdk/python"
 ```
 
 From a local checkout, install the client and initialize a fresh database as its owner.
@@ -69,6 +69,49 @@ guide](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md#operations) 
   Configure lane hibernation with `set_group_hibernation` and inspect its progress
   with `group_hibernation`. Maintenance can run from the database scheduler or
   via `maintain_groups` and `maintain_consumer_events`.
+
+## Topics and required consumers
+
+A topic is a lane named by a path of any depth, such as `orders:kr:paid`.
+`await queue.topic(path)` returns its lane and creates it on first use. Rules set
+on a prefix apply to every topic below it, including topics created later, and
+are resolved when the topic or rule is created. Publishing and claiming cost the
+same as on a numbered lane.
+
+```python
+await queue.create_subscription("ledger", ["orders:**"])
+await queue.create_subscription("kr-billing", ["orders:kr:*", "~^orders:(jp|tw):paid$"])
+await queue.set_topic_limit("orders:kr", 500)  # 500 claims per second below orders:kr
+await queue.set_topic_weight("orders:vip", 4)   # four times the worker turns
+
+lane = await queue.topic("orders:kr:paid")
+await queue.publish_event(lane, Event(uuid7(), "order.paid", b'{"id":7}', required=["ledger", "fraud"]))
+```
+
+- In a pattern, `*` matches one segment, `**` any number of segments, and `*`
+  inside a segment matches part of it. A pattern that starts with `~` is a
+  PostgreSQL regular expression. Anchor it with literal text, as in
+  `~^orders:(kr|jp):`, so that new topics outside that prefix skip it.
+  `create_subscription` takes the same options as
+  `create_consumer_group` and returns how many existing topics it subscribed.
+  `drop_subscription` stops matching new topics and keeps existing groups.
+- `Event.required` names up to 64 consumers that must receive the event even if
+  their group does not exist yet. The event and its payload wait until
+  `create_consumer_group` registers that name, even after other groups
+  acknowledge it. Every event in one `publish_events` call must name the same set.
+- `set_topic_limit(prefix, capacity, window)` caps claims across every topic and
+  consumer below the prefix. Nested limits all apply. `clear_topic_limit` removes one.
+- `pause_topic(prefix, group=None)` stops claims for one consumer or all of them
+  while publishing continues. `resume_topic` lifts only holds set on that exact
+  prefix, and never a `pause_consumer_group` hold or a pending registration.
+- `drop_events(lane, group=..., types=...)` and `drop_topic_events(prefix, ...)`
+  discard queued and dead-lettered events but not those a worker holds, and return
+  the count. `drop_consumer_group(lane, group)` removes a group and its backlog.
+  Stop naming the group in `required` first, or the next publish reserves the
+  name again.
+- `run_event_workers` gives each ready lane `burst * weight` batches per turn. Set
+  weights with `set_topic_weight` (`None` clears it) or `set_lane_weight`. `topic_lanes(prefix)` lists
+  topics in path order.
 
 ## Other queue APIs
 

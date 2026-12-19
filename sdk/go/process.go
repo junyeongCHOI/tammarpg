@@ -130,13 +130,24 @@ type WorkerOptions struct {
 	MaxWorkers int
 	// PageSize defaults to 128 subscriptions per discovery query.
 	PageSize int
-	// Burst defaults to eight consecutive batches per lane.
+	// Burst defaults to eight consecutive batches per lane. A lane takes Burst
+	// times its weight (SetLaneWeight, SetTopicWeight) before rotating.
 	Burst int
 	// IdleWait defaults to 25 milliseconds between scans with no claims.
 	IdleWait time.Duration
 }
 
 type LaneHandler func(context.Context, int64, DeliveredEvent) error
+
+// turnWeight reads a lane's weight from a discovery page. Weights stay nil
+// while every ready lane has the default weight 1. Burst (at most 1024) times
+// an int16 weight cannot overflow an int.
+func turnWeight(weights []int16, index int) int {
+	if index < len(weights) {
+		return max(int(weights[index]), 1)
+	}
+	return 1
+}
 
 // RunEventWorkers processes ready lanes until ctx is done or a batch fails.
 // Cancellation and batch errors stop new claims and let active batches settle.
@@ -196,21 +207,22 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 	// active lane cannot delay discovery by a slot that has finished its work.
 	var discovery sync.Mutex
 	var lanes []int64
+	var weights []int16
 	var after int64
 	var cursor, turns int
 	var idleUntil time.Time
-	takeLane := func(control context.Context) (int64, bool, error) {
+	takeLane := func(control context.Context) (int64, int, bool, error) {
 		discovery.Lock()
 		defer discovery.Unlock()
 		for cursor == turns && control.Err() == nil {
 			if time.Now().Before(idleUntil) {
-				return 0, false, nil
+				return 0, 0, false, nil
 			}
 			page, err := q.ReadyEventLanes(control, group, options.Scheduled, after, options.PageSize)
 			if err != nil {
-				return 0, false, err
+				return 0, 0, false, err
 			}
-			lanes, cursor, turns = page.Lanes, 0, len(page.Lanes)
+			lanes, weights, cursor, turns = page.Lanes, page.Weights, 0, len(page.Lanes)
 			if page.Next != nil {
 				after = *page.Next
 				continue
@@ -225,11 +237,11 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 			after = 0
 		}
 		if control.Err() != nil {
-			return 0, false, nil
+			return 0, 0, false, nil
 		}
-		lane := lanes[cursor%len(lanes)]
+		index := cursor % len(lanes)
 		cursor++
-		return lane, true, nil
+		return lanes[index], turnWeight(weights, index), true, nil
 	}
 
 	type slot struct {
@@ -240,11 +252,11 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 	return runPool(control, options.MaxWorkers, func(claim context.Context, id int) (int, error) {
 		state := &slots[id]
 		if state.remaining == 0 {
-			lane, ready, err := takeLane(claim)
+			lane, weight, ready, err := takeLane(claim)
 			if !ready || err != nil {
 				return 0, err
 			}
-			state.lane, state.remaining = lane, options.Burst
+			state.lane, state.remaining = lane, options.Burst*weight
 		}
 		n, err := q.process(claim, active, state.lane, group, func(ctx context.Context, event DeliveredEvent) error {
 			return handle(ctx, state.lane, event)

@@ -1,6 +1,6 @@
 use std::{env, error::Error, time::Duration};
 use tammarpg::postgres::{Config, NoTls};
-use tammarpg::{AutoBatchOptions, Event, Queue, Uuid};
+use tammarpg::{AutoBatchOptions, Event, Queue, RequiredConsumers, Uuid};
 use tokio::task::JoinSet;
 
 const COUNT: usize = 128;
@@ -47,6 +47,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let (client, connection) = config.connect(NoTls).await?;
     let driver = tokio::spawn(connection);
     let mut queue = Queue::new(client);
+    // Consumers that register only after this publish still receive every event.
+    let required = env::var("TAMMARPG_INTEROP_REQUIRED")
+        .ok()
+        .filter(|names| !names.is_empty())
+        .map(|names| RequiredConsumers::new(names.split(',')))
+        .transpose()?;
     match mode.as_str() {
         "read" => read(&queue, lane, &args.next().ok_or("expected group")?).await?,
         "compact-and-recover" => {
@@ -57,7 +63,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let items: Vec<_> = bodies
                 .iter()
                 .enumerate()
-                .map(|(i, body)| Event::new(event_id(lane, i), EVENT_TYPE, body))
+                .map(|(i, body)| Event {
+                    required: required.as_ref(),
+                    ..Event::new(event_id(lane, i), EVENT_TYPE, body)
+                })
                 .collect();
             assert_eq!(
                 queue.publish_events(lane, &items, None).await?,
@@ -76,14 +85,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     let mut pending = JoinSet::new();
                     for i in start..start + BATCH {
                         let queue = queue.clone();
+                        let required = required.clone();
                         pending.spawn(async move {
-                            queue
-                                .publish_event(
-                                    lane,
-                                    Event::new(event_id(lane, i), EVENT_TYPE, &payload(i)),
-                                    None,
-                                )
-                                .await
+                            let body = payload(i);
+                            let event = Event {
+                                required: required.as_ref(),
+                                ..Event::new(event_id(lane, i), EVENT_TYPE, &body)
+                            };
+                            queue.publish_event(lane, event, None).await
                         });
                     }
                     while let Some(added) = pending.join_next().await {

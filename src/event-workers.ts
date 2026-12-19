@@ -8,12 +8,14 @@ export interface EventLanePage {
   readonly lanes: LaneId[];
   /** Null marks the end of a scan. An intermediate page may have no matches. */
   readonly next: bigint | null;
+  /** Per lane, or null while every lane has the default weight 1. */
+  readonly weights?: readonly number[] | null;
 }
 
 export interface EventWorkerOptions extends WorkerPoolOptions, ProcessEventsOptions {
   /** Maximum subscriptions inspected per discovery query. */
   pageSize?: number;
-  /** Reuse a busy lane for this many batches before rotating. */
+  /** Reuse a busy lane for this many batches, times its weight, before rotating. */
   burst?: number;
 }
 
@@ -63,13 +65,17 @@ export async function runEventWorkers(
         if (singlePage) break;
       }
       // Only share a short page if the entire scan fits. Claims use SKIP LOCKED.
-      lane = page.lanes[cursor++ % page.lanes.length];
+      const index = cursor++ % page.lanes.length;
+      lane = page.lanes[index];
       active[slot] = lane;
-      remaining[slot] = burst;
+      // SQL keeps weights in 1..1000. Anything else from a server counts as 1,
+      // so a turn always ends.
+      const weight = page.weights?.[index];
+      remaining[slot] = burst * (Number.isInteger(weight) && weight! > 1 ? weight! : 1);
     }
     const n = await queue.processEvents(lane, group, event => handle(event, lane), options);
     // After a short batch, give other ready lanes a turn.
-    if (!n || --remaining[slot] === 0 || (n < (options.limit ?? 64) && cursor < page.lanes.length)) {
+    if (!n || --remaining[slot] <= 0 || (n < (options.limit ?? 64) && cursor < page.lanes.length)) {
       active[slot] = undefined;
     }
     return n;

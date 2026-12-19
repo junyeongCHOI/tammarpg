@@ -106,6 +106,10 @@ type Event struct {
 	Type        string
 	Payload     []byte
 	ScheduledAt *time.Time
+	// Required consumers each receive the event whatever their filters. Every
+	// event in one PublishEvents call must name the same set. Publishing reads
+	// it; delivered events leave it empty.
+	Required RequiredConsumers
 }
 
 // DeliveredEvent includes the receipt for this consumer's current attempt.
@@ -148,6 +152,8 @@ type Queue struct {
 	pipeline                  *publisher
 	auto                      *batcher
 	legacyReader, legacyAcker atomic.Bool
+	legacyTurns               atomic.Bool
+	topics                    topicCache
 
 	mu               sync.Mutex
 	lanes            map[*BufferedLane]int // Active producer batchers and range handlers.

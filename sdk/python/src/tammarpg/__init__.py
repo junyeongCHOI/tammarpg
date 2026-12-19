@@ -27,4 +27,5 @@ from ._types import GroupMaintenance as GroupMaintenance
 from ._types import GroupState as GroupState
 from ._types import LanePage as LanePage
 from ._types import LanePhase as LanePhase
+from ._types import TopicLane as TopicLane
 from ._workers import run_event_workers as run_event_workers

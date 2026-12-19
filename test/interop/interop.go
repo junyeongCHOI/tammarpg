@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	queue "github.com/junyeongCHOI/tammarpg/sdk/go"
@@ -60,9 +61,16 @@ func run(args []string) error {
 	if mode == "compact-and-recover" && len(args) == 3 {
 		return compactAndRecover(ctx, q, lane, args[2])
 	}
+	// Consumers that register only after this publish still receive every event.
+	var required queue.RequiredConsumers
+	if names := os.Getenv("TAMMARPG_INTEROP_REQUIRED"); names != "" {
+		if required, err = queue.NewRequiredConsumers(strings.Split(names, ",")...); err != nil {
+			return err
+		}
+	}
 	events := make([]queue.Event, count)
 	for i := range events {
-		events[i] = queue.Event{ID: eventID(lane, i), Type: eventType, Payload: payload(i)}
+		events[i] = queue.Event{ID: eventID(lane, i), Type: eventType, Payload: payload(i), Required: required}
 	}
 	switch mode {
 	case "bulk":

@@ -10,7 +10,7 @@ PostgreSQL. 1 vCPU. Just SQL
 
 The [SQL benchmark](#benchmarks) completed **3,374,195 jobs/s** with PostgreSQL and one client sharing a single vCPU. It used 4-byte IDs in blocks of 1,000, eight blocks per transaction. [SDK benchmarks](#sdk-throughput-and-memory) use 256-byte payloads.
 
-tammarpg is a PostgreSQL job queue for Node.js, Bun, Go, Python and Rust. Schedule background jobs, retry failures and share rate limits across queues. Workers in a consumer group split the work. Multiple groups can read the same event independently while PostgreSQL stores the payload once.
+tammarpg is a PostgreSQL job queue for Node.js, Bun, Go, Python and Rust. Schedule background jobs, retry failures and share rate limits across queues. Workers in a consumer group split the work. Multiple groups can read the same event independently while PostgreSQL stores the payload once. Topics such as `orders:kr:paid` take subscriptions, rate limits, pauses and weights by prefix.
 
 [Node.js (TypeScript)](#getting-started-with-nodejs) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md) · [FAQ](#faq) · [Benchmarks](#benchmarks)
 
@@ -21,7 +21,7 @@ All five SDKs connect directly to PostgreSQL 15+. Node.js, Bun and Python batch 
 Use PostgreSQL 15 or later and Node.js 22.15+ on the 22.x line, or 23.8+. Run this once in a Node.js project as the database owner. Set `PGHOST`, `PGPORT` and `PGUSER` for the writer. A lane is a numbered queue. The following commands create lane 42.
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.4.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.5.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -81,6 +81,31 @@ try {
 - **Retries** — A successful handler acknowledges the event. A failure or a missing acknowledgment after 15 minutes uses the group's retry policy. The default is zero retries. Inspect exhausted deliveries with `deadLetters`. Handler errors stop the pool after in-flight work finishes and reject its promise.
 - **Rate limits** — Choose any group key, such as `shared`. Keys are case-sensitive and must be 1–256 UTF-8 bytes, with no control characters or leading or trailing whitespace. Use `createGroup('shared', 500)` and `attachGroup(42, 'shared')` to share 500 claims per second across attached queues. `pauseGroup` stops new claims while publishing continues. `resumeGroup` restarts them.
 
+## Topics and required consumers
+
+A topic is a lane named by a path of any depth, such as `orders:kr:paid`. `topic(path)` returns its lane and creates it on first use. Subscriptions, limits, holds and weights set on a prefix apply to every topic below it, including topics created later. tammarpg resolves them when a topic or rule is created, so publishing and claiming cost the same as on a numbered lane.
+
+```js
+await queue.createSubscription('ledger', ['orders:**'])
+await queue.createSubscription('kr-billing', ['orders:kr:*', '~^orders:(jp|tw):paid$'])
+await queue.setTopicLimit('orders:kr', 500)   // 500 claims per second below orders:kr
+await queue.setTopicWeight('orders:vip', 4)    // four times the worker turns
+
+const lane = await queue.topic('orders:kr:paid')
+await queue.publishEvent(lane, {
+  eventId: uuidv7(),
+  type: 'order.paid',
+  payload: Buffer.from('{"id":7}'),
+  required: ['ledger', 'fraud']   // kept for fraud until it registers
+})
+```
+
+- **Patterns** — `*` matches one segment, `**` any number of segments, and `*` inside a segment matches part of it, as in `ord*`. A pattern that starts with `~` is a PostgreSQL regular expression. Anchor it with literal text, as in `~^orders:(kr|jp):`, so that new topics outside that prefix skip it. `dropSubscription(group)` stops matching new topics and keeps existing groups.
+- **Late consumers** — A group receives events published after it exists, and a worker that starts later continues from the oldest unacknowledged event. Name a consumer in `required` when it must receive an event even if its group does not exist yet. The event and its payload wait until `createConsumerGroup` registers that name, even after other groups acknowledge it.
+- **Limits** — `setTopicLimit(prefix, capacity, windowSeconds)` caps claims across every topic and consumer below the prefix. Nested limits all apply, so `orders` at 1,000 and `orders:kr` at 100 hold Korea to 100 of the shared 1,000. `clearTopicLimit(prefix)` removes one.
+- **Pause, resume and drop** — `pauseTopic(prefix, group?)` stops claims for one consumer or all of them while publishing continues. Holds from `pauseTopic`, `pauseConsumerGroup` and a pending registration are separate, so resuming one never lifts another. `dropEvents(lane, { group, types })` and `dropTopicEvents(prefix, ...)` discard queued and dead-lettered events but not those a worker holds. `dropConsumerGroup(lane, group)` removes a group and its backlog. Stop naming the group in `required` first, or the next publish reserves the name again.
+- **Fair turns** — `runEventWorkers` rotates across ready lanes and gives each lane `burst × weight` batches per turn. `setTopicWeight(prefix, null)` removes a weight, and `setLaneWeight` sets one on a numbered lane. Publish independent streams to separate topics so a burst on one does not delay the others.
+
 ## Operations
 
 Run the following commands independently as needed. The first grants event access across lanes to two existing, trusted service roles. The second registers maintenance as the schema owner and requires pg_cron 1.5+ preloaded on `postgres` with background workers enabled.
@@ -99,7 +124,7 @@ Use time-ordered IDs such as `uuidv7()` for event and job IDs. A random UUIDv4 l
 Maintenance does not remove the following rows:
 
 - Dead letters keep their payloads. Consumer groups can redrive or discard them. Failed queue jobs have no discard call.
-- A paused consumer group still receives new events. Events without a TTL stay until the group consumes them. Groups cannot be deleted.
+- A paused consumer group still receives new events. Events without a TTL stay until the group consumes them, as do events kept for a required consumer that has not registered. `dropEvents` and `dropConsumerGroup` remove them.
 - With `history_hours=0`, every completed ID is kept.
 
 `cron/register.sql` keeps successful pg_cron runs for one hour and other outcomes for seven days. To stop recording runs, set `cron.log_run = off`.
@@ -114,7 +139,7 @@ No. PostgreSQL stores the jobs and application workers run them. You can use `pg
 
 ### Can I publish in Go and consume in Python?
 
-Yes. Create the consumer group before publishing. All five SDKs use the same tables and payload format, including compressed batches. Node.js and Bun share the TypeScript API.
+Yes. Create the consumer group before publishing, or name it in `required`. All five SDKs use the same tables and payload format, including compressed batches. Node.js and Bun share the TypeScript API.
 
 ### Can a job run twice?
 

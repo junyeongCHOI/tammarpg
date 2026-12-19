@@ -30,6 +30,12 @@ export interface EventToPublish {
   readonly payload: Buffer;
   /** Null or omitted for immediate delivery. TTL starts at the scheduled instant. */
   readonly scheduledAt?: Date | null;
+  /**
+   * Up to 64 consumer names that must each receive this event, whatever their
+   * filters, including a name that has not registered on this lane yet. Its
+   * copy waits, payload included, until createConsumerGroup adopts it.
+   */
+  readonly required?: readonly string[];
 }
 
 export interface ConsumeEventOptions {
@@ -81,6 +87,39 @@ export function consumerName(value: string): string {
     throw new TypeError('Expected a trimmed consumer or worker name of 1..128 UTF-8 bytes without controls');
   }
   return value;
+}
+
+/** A canonical, reusable form of EventToPublish.required. */
+export interface RequiredConsumers {
+  /** Sorted and distinct. Identical sets share one key, so they share a batch. */
+  readonly key: string;
+  /** Binary text[] parameter, immutable and reused by every send. */
+  readonly param: Buffer;
+}
+
+const requiredSets = new WeakMap<readonly string[], { source: readonly string[]; set: RequiredConsumers }>();
+const requiredKeys = new Map<string, RequiredConsumers>();
+
+// Callers usually pass the same constant array. Validate and encode it once,
+// but still notice if the caller mutated it since. Equal sets return the same
+// object, so the batcher compares them by identity.
+export function requiredConsumers(names: readonly string[] | null | undefined): RequiredConsumers | undefined {
+  if (names == null) return;
+  if (!Array.isArray(names) || names.length > 64) throw new RangeError('Expected 0..64 required consumer names');
+  if (names.length === 0) return;
+  const hit = requiredSets.get(names);
+  if (hit && hit.source.length === names.length && hit.source.every((name, i) => name === names[i])) return hit.set;
+  const sorted = [...new Set(names.map(consumerName))].sort();
+  const key = sorted.join('\n');
+  let set = requiredKeys.get(key);
+  if (!set) {
+    // Bounded: distinct sets are few in practice, and a miss only costs an encode.
+    if (requiredKeys.size >= 4096) requiredKeys.clear();
+    set = { key, param: textArray(sorted) };
+    requiredKeys.set(key, set);
+  }
+  requiredSets.set(names, { source: names.slice(), set });
+  return set;
 }
 
 const typePattern = /^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/;
@@ -181,8 +220,14 @@ export function eventBatch(lane: LaneId, events: readonly EventToPublish[], ttl:
   const payloads = new Array<Buffer>(length);
   let bytes = 0;
   let dates: (Date | null)[] | undefined;
+  // One statement routes one set of required consumers.
+  const names = events[0]?.required;
+  const required = requiredConsumers(names);
   for (let i = 0; i < length; i++) {
     const event = events[i];
+    if (i > 0 && event.required !== names && requiredConsumers(event.required)?.key !== required?.key) {
+      throw new TypeError('Events in one publishEvents call must name the same required consumers');
+    }
     ids[i] = event.eventId;
     const type = event.type;
     types[i] = i > 0 && type === types[i - 1] ? type : eventType(type);
@@ -199,5 +244,5 @@ export function eventBatch(lane: LaneId, events: readonly EventToPublish[], ttl:
     }
   }
   const spare = admit?.(length, bytes + (dates ? 12 * length : 0));
-  return { kind: 'event', lane, ids, types, dates, bodies: byteaArray(payloads, spare), ttl };
+  return { kind: 'event', lane, ids, types, dates, bodies: byteaArray(payloads, spare), ttl, required };
 }

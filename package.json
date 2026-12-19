@@ -1,6 +1,6 @@
 {
   "name": "tammarpg",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "PostgreSQL job queue for Node.js, TypeScript and Bun. Schedule background jobs, retry failures and share rate limits across queues using SQL.",
   "keywords": [
     "postgresql",

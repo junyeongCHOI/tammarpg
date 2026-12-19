@@ -10,7 +10,7 @@ PostgreSQL. 1 vCPU. Just SQL
 
 [SQL 基准测试](#基准测试)中，PostgreSQL 与客户端共用 1 个 vCPU，**每秒完成 3,374,195 个任务**。每个 ID 占 4 字节，每块包含 1,000 个 ID，每次事务处理 8 块。[SDK 对比测试](#各-sdk-的吞吐量与内存占用)使用 256 字节的正文。
 
-tammarpg 是适用于 Node.js、Bun、Go、Python 和 Rust 的 PostgreSQL 任务队列。你可以安排执行时间、设置重试次数，并为多个队列设置共同的领取速率上限。同一消费组内的工作进程分担任务。多个消费组独立处理同一事件时，数据库只保存一份正文。
+tammarpg 是适用于 Node.js、Bun、Go、Python 和 Rust 的 PostgreSQL 任务队列。你可以安排执行时间、设置重试次数，并为多个队列设置共同的领取速率上限。同一消费组内的工作进程分担任务。多个消费组独立处理同一事件时，数据库只保存一份正文。`orders:kr:paid` 这样的主题可以按前缀设置订阅、限速、暂停和权重。
 
 [Node.js (TypeScript)](#nodejs-快速开始) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md) · [常见问题](#常见问题) · [基准测试](#基准测试)
 
@@ -21,7 +21,7 @@ tammarpg 是适用于 Node.js、Bun、Go、Python 和 Rust 的 PostgreSQL 任务
 需要 PostgreSQL 15 或更高版本。Node.js 22.x 需使用 22.15 以上版本，其他版本需为 23.8 或更高。设置 `PGHOST`、`PGPORT` 和 `PGUSER`，确保连接到可写实例。在 Node.js 项目中以数据库所有者身份执行以下命令一次。通道（lane）是用编号区分的队列。以下命令会创建编号为 42 的队列。
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.4.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.5.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -81,6 +81,31 @@ try {
 - **重试** — 处理函数执行成功后，工作进程会确认完成。如果处理失败或 15 分钟内没有收到确认，队列会按消费组的设置重试。默认不重试。可用 `deadLetters` 查看达到重试上限后仍然失败的事件。如果处理函数抛出异常，工作进程会在完成手头的任务后停止，并将错误返回给调用方。
 - **限速与暂停** — 组名无需前缀，区分大小写，按 UTF-8 编码占 1 至 256 字节。组名不能包含控制字符，首尾不能有空白字符。调用 `createGroup('shared', 500)` 创建组，再用 `attachGroup(42, 'shared')` 关联队列。组内所有队列合计每秒最多领取 500 条任务。`pauseGroup` 暂停领取新任务，期间仍可发布事件。`resumeGroup` 恢复领取。
 
+## 主题与必需消费者
+
+主题是用任意深度路径命名的通道，例如 `orders:kr:paid`。`topic(path)` 返回主题对应的通道，首次使用某个路径时会创建通道。在前缀上设置的订阅、限速、暂停和权重适用于其下所有主题，包括之后创建的主题。这些设置在创建主题或规则时就已生效，因此发布和领取的开销与按编号创建的通道相同。
+
+```js
+await queue.createSubscription('ledger', ['orders:**'])
+await queue.createSubscription('kr-billing', ['orders:kr:*', '~^orders:(jp|tw):paid$'])
+await queue.setTopicLimit('orders:kr', 500)   // orders:kr 下所有主题合计每秒 500 条
+await queue.setTopicWeight('orders:vip', 4)    // 工作进程轮次变为 4 倍
+
+const lane = await queue.topic('orders:kr:paid')
+await queue.publishEvent(lane, {
+  eventId: uuidv7(),
+  type: 'order.paid',
+  payload: Buffer.from('{"id":7}'),
+  required: ['ledger', 'fraud']   // 保留到 fraud 注册为止
+})
+```
+
+- **模式** — `*` 匹配 `:` 之间的一段，`**` 匹配任意段数。写在段内的 `*`（如 `ord*`）匹配该段的一部分。以 `~` 开头的模式按 PostgreSQL 正则表达式处理。像 `~^orders:(kr|jp):` 这样在 `^` 后写固定文本，该前缀之外的新主题就不再计算这条正则。`dropSubscription(group)` 只停止匹配新主题，已创建的消费组保留不变。
+- **晚启动的消费者** — 消费组只接收自身创建后发布的事件。工作进程晚启动时，会从最早一条未完成的事件继续处理。如果某个消费者在消费组尚未创建时也必须收到事件，请把名称放进 `required`。即使其他消费组先处理完毕，事件及其消息体也会一直保留，直到 `createConsumerGroup` 注册该名称。
+- **限速** — `setTopicLimit(prefix, capacity, windowSeconds)` 限制前缀下所有主题和消费者合计领取的任务数。嵌套的限制同时生效。将 `orders` 设为 1,000 条、`orders:kr` 设为 100 条后，`orders:kr` 下最多领取共享的 1,000 条中的 100 条。`clearTopicLimit(prefix)` 解除限制。
+- **暂停、恢复与删除** — `pauseTopic(prefix, group?)` 暂停一个或全部消费者的领取，期间仍可发布。`pauseTopic`、`pauseConsumerGroup` 和等待注册造成的暂停分别记录，恢复其中一个不会解除其他暂停。`dropEvents(lane, { group, types })` 和 `dropTopicEvents(prefix, ...)` 丢弃排队中的事件和失败事件，但不会动工作进程正在处理的事件。`dropConsumerGroup(lane, group)` 删除消费组及其剩余事件。请先从 `required` 中去掉该消费组名称，否则下一次发布会再次预留这个名称。
+- **公平轮转** — `runEventWorkers` 轮流处理有待处理事件的通道，每个通道每轮处理 `burst` 乘以权重的批数。`setTopicWeight(prefix, null)` 删除权重，编号创建的通道用 `setLaneWeight` 设置权重。相互独立的事件流请发布到不同主题，这样一个主题的突发流量不会拖慢其他主题。
+
 ## 运维
 
 以下两条命令可按需分别执行。第一条为两个已有的服务角色分别授予所有通道的发布和消费权限。仅限可信的后端服务使用。第二条由数据库模式所有者执行，用于注册定期维护任务。请在 `postgres` 中预加载 pg_cron 1.5 或更高版本，并启用后台工作进程。
@@ -99,7 +124,7 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 以下数据不会被维护任务删除：
 
 - 失败事件会连同正文一起保留。消费者组的失败事件可以重新投递或丢弃，但队列任务的失败没有丢弃函数。
-- 已暂停的消费者组仍会收到新事件。没有 TTL 的事件会一直保留到该组处理为止，且消费者组无法删除。
+- 已暂停的消费者组仍会收到新事件。没有 TTL 的事件会一直保留到该组处理为止，为尚未注册的必需消费者保留的事件也是如此。可用 `dropEvents` 和 `dropConsumerGroup` 删除。
 - 当 `history_hours=0` 时，所有已完成的 ID 都会保留。
 
 `cron/register.sql` 会将成功的 pg_cron 运行记录保留 1 小时，其他结果保留 7 天。如果不需要运行记录，请设置 `cron.log_run = off`。
@@ -114,7 +139,7 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 
 ### 可以用 Go 发布事件，再用 Python 处理吗？
 
-可以。请在发布事件前创建消费组。五种 SDK 共用相同的表和消息格式，也能读取其他 SDK 批量压缩的事件。Node.js 和 Bun 共用同一套 TypeScript API。
+可以。请在发布事件前创建消费组，或在 `required` 中写上消费组名称。五种 SDK 共用相同的表和消息格式，也能读取其他 SDK 批量压缩的事件。Node.js 和 Bun 共用同一套 TypeScript API。
 
 ### 同一个任务可能执行两次吗？
 

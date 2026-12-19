@@ -10,7 +10,7 @@ PostgreSQL. 1 vCPU. Just SQL
 
 [SQL 벤치마크](#벤치마크)에서 PostgreSQL과 클라이언트 하나가 1 vCPU를 함께 써서 **초당 3,374,195건**을 처리했습니다. 4바이트 ID를 블록당 1,000개씩 담고 한 트랜잭션에 8블록을 처리한 결과입니다. [SDK 비교](#sdk별-처리량과-메모리)에는 256바이트 본문을 썼습니다.
 
-tammarpg는 Node.js, Bun, Go, Python, Rust에서 쓰는 PostgreSQL 작업 큐입니다. 작업 예약과 재시도를 지원하고 여러 큐의 처리 속도를 한꺼번에 제한할 수 있습니다. 같은 소비자 그룹의 워커는 작업을 나눠 맡습니다. 여러 그룹이 같은 이벤트를 구독해도 본문은 한 번만 저장합니다.
+tammarpg는 Node.js, Bun, Go, Python, Rust에서 쓰는 PostgreSQL 작업 큐입니다. 작업 예약과 재시도를 지원하고 여러 큐의 처리 속도를 한꺼번에 제한할 수 있습니다. 같은 소비자 그룹의 워커는 작업을 나눠 맡습니다. 여러 그룹이 같은 이벤트를 구독해도 본문은 한 번만 저장합니다. `orders:kr:paid` 같은 토픽에는 접두사 단위로 구독, 속도 제한, 일시정지, 가중치를 설정할 수 있습니다.
 
 [Node.js (TypeScript)](#nodejs로-시작하기) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md) · [자주 묻는 질문](#자주-묻는-질문) · [벤치마크](#벤치마크)
 
@@ -21,7 +21,7 @@ tammarpg는 Node.js, Bun, Go, Python, Rust에서 쓰는 PostgreSQL 작업 큐입
 PostgreSQL 15 이상과 Node.js가 필요합니다. Node.js는 22.x에서 22.15 이상, 그 외에는 23.8 이상을 지원합니다. Node.js 프로젝트에서 쓰기용 DB에 맞게 `PGHOST`, `PGPORT`, `PGUSER`를 설정하고 DB 소유자 계정으로 한 번만 실행하세요. 레인(lane)은 번호로 구분하는 큐입니다. 아래 명령은 42번 큐를 만듭니다.
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.4.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.5.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -81,6 +81,31 @@ try {
 - **재시도** — 처리 함수가 성공하면 워커가 완료를 기록합니다. 실패하거나 15분 안에 완료를 확인하지 못하면 그룹 설정에 따라 재시도합니다. 기본값은 0회입니다. 재시도를 마친 실패 건은 `deadLetters`로 조회합니다. 처리 함수에서 오류가 나면 워커는 진행 중인 작업을 마친 뒤 멈추고 오류를 반환합니다.
 - **속도 제한과 일시정지** — 그룹 이름은 접두사 없이 자유롭게 정할 수 있습니다. 대소문자를 구분하며 UTF-8 기준 1~256바이트까지 허용합니다. 앞뒤 공백과 제어 문자는 쓸 수 없습니다. `createGroup('shared', 500)`으로 그룹을 만들고 `attachGroup(42, 'shared')`로 큐를 연결하면 그룹 전체에서 초당 최대 500건을 가져옵니다. `pauseGroup`으로 새 작업 가져오기를 멈추고 `resumeGroup`으로 재개합니다.
 
+## 토픽과 필수 소비자
+
+토픽은 `orders:kr:paid`처럼 깊이 제한이 없는 경로로 이름을 붙인 레인입니다. `topic(path)`는 토픽의 레인을 돌려주고, 처음 쓰는 경로라면 레인을 새로 만듭니다. 접두사에 설정한 구독, 속도 제한, 일시정지, 가중치는 그 아래 모든 토픽에 적용되며, 나중에 만든 토픽에도 적용됩니다. 이 설정은 토픽이나 규칙을 만들 때 미리 반영하므로 발행과 작업 가져오기 비용은 번호로 만든 레인과 같습니다.
+
+```js
+await queue.createSubscription('ledger', ['orders:**'])
+await queue.createSubscription('kr-billing', ['orders:kr:*', '~^orders:(jp|tw):paid$'])
+await queue.setTopicLimit('orders:kr', 500)   // orders:kr 아래 전체에서 초당 500건
+await queue.setTopicWeight('orders:vip', 4)    // 워커 차례를 4배로
+
+const lane = await queue.topic('orders:kr:paid')
+await queue.publishEvent(lane, {
+  eventId: uuidv7(),
+  type: 'order.paid',
+  payload: Buffer.from('{"id":7}'),
+  required: ['ledger', 'fraud']   // fraud를 등록할 때까지 보관
+})
+```
+
+- **패턴** — `*`는 `:` 사이 구간 하나에 맞고, `**`는 구간 수와 관계없이 맞습니다. `ord*`처럼 구간 안에 쓴 `*`는 그 구간의 일부에 맞습니다. `~`로 시작하는 패턴은 PostgreSQL 정규식으로 해석합니다. `~^orders:(kr|jp):`처럼 `^` 뒤에 고정 문자열을 두면, 그 접두사 밖의 새 토픽은 정규식을 검사하지 않습니다. `dropSubscription(group)`은 새 토픽과의 매칭만 멈추고 이미 만든 그룹은 남겨 둡니다.
+- **늦게 시작하는 소비자** — 그룹은 자신이 생긴 뒤 발행된 이벤트를 받습니다. 워커를 나중에 시작하면 아직 완료하지 않은 가장 오래된 이벤트부터 이어서 처리합니다. 그룹이 아직 없어도 반드시 받아야 하는 소비자는 `required`에 이름을 넣으세요. 다른 그룹이 먼저 처리를 마쳐도 이벤트와 본문은 `createConsumerGroup`으로 그 이름을 등록할 때까지 남습니다.
+- **속도 제한** — `setTopicLimit(prefix, capacity, windowSeconds)`는 접두사 아래 모든 토픽과 소비자가 가져가는 작업 수를 합쳐 제한합니다. 겹친 제한은 모두 적용됩니다. `orders`를 1,000건, `orders:kr`를 100건으로 설정하면 `orders:kr` 아래는 함께 쓰는 1,000건 가운데 최대 100건을 가져갑니다. `clearTopicLimit(prefix)`는 제한을 해제합니다.
+- **일시정지, 재개, 삭제** — `pauseTopic(prefix, group?)`은 소비자 하나 또는 전체의 작업 가져오기를 멈추고, 발행은 계속 받습니다. `pauseTopic`, `pauseConsumerGroup`, 등록 대기로 생긴 정지는 따로 기록하므로 하나를 재개해도 다른 정지는 풀리지 않습니다. `dropEvents(lane, { group, types })`와 `dropTopicEvents(prefix, ...)`는 대기 중인 이벤트와 실패 건을 버리고, 워커가 처리 중인 이벤트는 그대로 둡니다. `dropConsumerGroup(lane, group)`은 그룹과 남은 이벤트를 함께 지웁니다. 먼저 `required`에서 그 그룹 이름을 빼세요. 그대로 두면 다음 발행이 그 이름을 다시 예약합니다.
+- **공평한 차례** — `runEventWorkers`는 처리할 이벤트가 있는 레인을 돌아가며 맡고, 레인마다 한 차례에 `burst`에 가중치를 곱한 만큼 묶음을 처리합니다. `setTopicWeight(prefix, null)`은 가중치를 지우고, 번호로 만든 레인에는 `setLaneWeight`로 가중치를 설정합니다. 서로 독립된 흐름은 다른 토픽에 발행하세요. 한 토픽에 이벤트가 몰려도 다른 토픽의 처리가 밀리지 않습니다.
+
 ## 운영 설정
 
 두 명령은 필요한 것만 실행하세요. 첫 명령은 미리 만든 서비스 계정 두 개에 모든 레인의 이벤트 등록·처리 권한을 각각 부여합니다. 신뢰하는 서버에서만 사용하세요. 두 번째는 스키마 소유자가 정리 작업을 등록하는 명령입니다. `postgres`에 pg_cron 1.5 이상을 미리 로드하고 백그라운드 워커를 켜야 합니다.
@@ -99,7 +124,7 @@ pg_cron을 쓰지 않으면 자동 커밋이 켜진 별도 연결에서 `CALL ta
 다음 행은 정리 작업이 지우지 않습니다.
 
 - 실패 건은 본문과 함께 남습니다. 컨슈머 그룹의 실패 건은 다시 보내거나 폐기할 수 있지만, 큐 작업의 실패 건은 폐기하는 함수가 없습니다.
-- 일시 중지한 컨슈머 그룹에도 새 이벤트가 계속 쌓입니다. TTL이 없는 이벤트는 그 그룹이 처리할 때까지 남고, 그룹은 삭제할 수 없습니다.
+- 일시 중지한 컨슈머 그룹에도 새 이벤트가 계속 쌓입니다. TTL이 없는 이벤트는 그 그룹이 처리할 때까지 남습니다. 아직 등록하지 않은 필수 소비자 몫으로 보관한 이벤트도 같습니다. `dropEvents`와 `dropConsumerGroup`으로 지울 수 있습니다.
 - `history_hours=0`이면 완료된 ID를 모두 보관합니다.
 
 `cron/register.sql`은 성공한 pg_cron 실행 기록을 1시간, 나머지는 7일 동안 보관합니다. 실행 기록이 필요 없으면 `cron.log_run = off`로 설정하세요.
@@ -114,7 +139,7 @@ Aurora Serverless에서는 워커의 `readLoad`에 `auroraWriterLoad(...)`를 �
 
 ### Go에서 발행한 이벤트를 Python에서 처리할 수 있나요?
 
-네. 이벤트를 발행하기 전에 소비자 그룹을 만드세요. 다섯 SDK는 같은 테이블과 본문 형식을 쓰므로 여러 건을 묶어 압축한 이벤트도 서로 읽을 수 있습니다. Node.js와 Bun은 같은 TypeScript API를 씁니다.
+네. 이벤트를 발행하기 전에 소비자 그룹을 만들거나 `required`에 그룹 이름을 넣으세요. 다섯 SDK는 같은 테이블과 본문 형식을 쓰므로 여러 건을 묶어 압축한 이벤트도 서로 읽을 수 있습니다. Node.js와 Bun은 같은 TypeScript API를 씁니다.
 
 ### 같은 작업이 두 번 실행될 수 있나요?
 

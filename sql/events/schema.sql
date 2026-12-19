@@ -6,13 +6,23 @@ CREATE TABLE tammarpg.consumer_group (
     filters text[] COLLATE "C" NOT NULL,
     ack_timeout interval NOT NULL,
     max_retries integer NOT NULL CHECK (max_retries BETWEEN 0 AND 100),
+    -- Hold reasons behind paused, placed in the alignment gap before the next
+    -- interval so they add no bytes to a row. They stay separate so that
+    -- resuming one hold never lifts another.
+    user_paused boolean NOT NULL DEFAULT false,
+    topic_paused boolean NOT NULL DEFAULT false,
+    -- Named as required by a publisher before it registered. It keeps its
+    -- deliveries, and their payloads, until registration adopts it.
+    provisional boolean NOT NULL DEFAULT false,
     retry_delay interval NOT NULL,
     retry_max interval NOT NULL,
     required boolean NOT NULL,
+    -- Claims read only the effective flag.
     paused boolean NOT NULL DEFAULT false,
     capacity bigint,
     window_seconds integer NOT NULL,
-    UNIQUE(lane_id,group_name)
+    UNIQUE(lane_id,group_name),
+    CHECK (paused=(user_paused OR topic_paused OR provisional))
 );
 CREATE INDEX active_subscriptions ON tammarpg.consumer_group(group_name,group_id) WHERE NOT paused;
 CREATE INDEX consumer_group_filters ON tammarpg.consumer_group USING gin(filters);
@@ -93,6 +103,24 @@ BEGIN
 END
 $$;
 
+-- Shared by lane groups and topic subscriptions, which copy the same policy.
+CREATE FUNCTION tammarpg._check_consumer(p_name text,p_ack_timeout interval,p_max_retries integer,
+    p_retry_delay interval,p_retry_max interval,p_required boolean) RETURNS void
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    IF p_name IS NULL OR octet_length(p_name) NOT BETWEEN 1 AND 128 OR
+       p_name COLLATE "C" ~ '^[[:space:]]|[[:space:]]$|[[:cntrl:]]' OR
+       p_max_retries IS NULL OR p_max_retries NOT BETWEEN 0 AND 100 OR p_required IS NULL OR
+       p_ack_timeout IS NULL OR p_ack_timeout<=interval '0' OR p_ack_timeout>interval '7 days' OR
+       p_retry_delay IS NULL OR p_retry_delay<interval '0' OR
+       p_retry_max IS NULL OR p_retry_max<p_retry_delay OR p_retry_max>interval '7 days' OR
+       EXISTS (SELECT FROM unnest(ARRAY[p_ack_timeout,p_retry_delay,p_retry_max]) v
+          WHERE NOT isfinite(v) OR extract(year FROM v)<>0 OR extract(month FROM v)<>0) THEN
+        RAISE EXCEPTION 'invalid consumer group, timeout or retry policy' USING ERRCODE='22023';
+    END IF;
+END
+$$;
+
 CREATE FUNCTION tammarpg.create_consumer_group(
     p_lane bigint,p_name text,p_filters text[] DEFAULT ARRAY['*'],
     p_ack_timeout interval DEFAULT '15 minutes',p_max_retries integer DEFAULT 0,
@@ -105,20 +133,18 @@ DECLARE
     g tammarpg.consumer_group%ROWTYPE;
     id bigint;
 BEGIN
-    IF p_name IS NULL OR octet_length(p_name) NOT BETWEEN 1 AND 128 OR
-       p_name COLLATE "C" ~ '^[[:space:]]|[[:space:]]$|[[:cntrl:]]' OR
-       p_max_retries IS NULL OR p_max_retries NOT BETWEEN 0 AND 100 OR p_required IS NULL OR
-       p_ack_timeout IS NULL OR p_ack_timeout<=interval '0' OR p_ack_timeout>interval '7 days' OR
-       p_retry_delay IS NULL OR p_retry_delay<interval '0' OR
-       p_retry_max IS NULL OR p_retry_max<p_retry_delay OR p_retry_max>interval '7 days' OR
-       EXISTS (SELECT FROM unnest(ARRAY[p_ack_timeout,p_retry_delay,p_retry_max]) v
-          WHERE NOT isfinite(v) OR extract(year FROM v)<>0 OR extract(month FROM v)<>0) THEN
-        RAISE EXCEPTION 'invalid consumer group, timeout or retry policy' USING ERRCODE='22023';
-    END IF;
+    PERFORM tammarpg._check_consumer(p_name,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required);
     PERFORM FROM tammarpg.lane WHERE lane_id=p_lane FOR UPDATE;
     IF NOT FOUND THEN RAISE EXCEPTION 'unknown lane' USING ERRCODE='23503'; END IF;
     SELECT * INTO g FROM tammarpg.consumer_group WHERE lane_id=p_lane AND group_name=p_name;
-    IF FOUND THEN
+    IF FOUND AND g.provisional THEN
+        -- Registration adopts the backlog that publishers reserved for this name.
+        UPDATE tammarpg.consumer_group SET filters=patterns,ack_timeout=p_ack_timeout,max_retries=p_max_retries,
+            retry_delay=p_retry_delay,retry_max=p_retry_max,required=p_required,capacity=p_capacity,
+            window_seconds=secs,provisional=false,paused=user_paused OR topic_paused
+        WHERE group_id=g.group_id;
+        RETURN g.group_id;
+    ELSIF FOUND THEN
         IF (g.filters,g.ack_timeout,g.max_retries,g.retry_delay,g.retry_max,g.required,g.capacity,g.window_seconds)
            IS DISTINCT FROM (patterns,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,p_capacity,secs) THEN
             RAISE EXCEPTION 'consumer group already has another policy' USING ERRCODE='22023';
@@ -126,8 +152,10 @@ BEGIN
         RETURN g.group_id;
     END IF;
     INSERT INTO tammarpg.consumer_group(lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
-        retry_max,required,capacity,window_seconds) VALUES(p_lane,p_name,patterns,p_ack_timeout,
-        p_max_retries,p_retry_delay,p_retry_max,p_required,p_capacity,secs) RETURNING group_id INTO id;
+        retry_max,required,capacity,window_seconds,topic_paused,paused)
+    SELECT p_lane,p_name,patterns,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,
+        p_capacity,secs,h,h FROM (SELECT tammarpg._topic_held(p_lane,p_name) AS h) x
+    RETURNING group_id INTO id;
     INSERT INTO tammarpg.consumer_budget(group_id) VALUES(id);
     RETURN id;
 END
@@ -164,21 +192,122 @@ $$;
 CREATE FUNCTION tammarpg.pause_consumer_group(p_lane bigint,p_name text) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
-    UPDATE tammarpg.consumer_group SET paused=true WHERE lane_id=p_lane AND group_name=p_name;
+    UPDATE tammarpg.consumer_group SET user_paused=true,paused=true WHERE lane_id=p_lane AND group_name=p_name;
     IF NOT FOUND THEN RAISE EXCEPTION 'unknown consumer group' USING ERRCODE='22023'; END IF;
 END
 $$;
 CREATE FUNCTION tammarpg.resume_consumer_group(p_lane bigint,p_name text) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE pending boolean;
 BEGIN
-    UPDATE tammarpg.consumer_group SET paused=false WHERE lane_id=p_lane AND group_name=p_name;
+    UPDATE tammarpg.consumer_group SET user_paused=false,paused=topic_paused OR provisional
+    WHERE lane_id=p_lane AND group_name=p_name RETURNING provisional INTO pending;
     IF NOT FOUND THEN RAISE EXCEPTION 'unknown consumer group' USING ERRCODE='22023'; END IF;
+    IF pending THEN
+        RAISE EXCEPTION 'consumer group % is not registered on lane %',p_name,p_lane USING ERRCODE='55000';
+    END IF;
 END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._consumer_filters(text[]),
+    tammarpg._check_consumer(text,interval,integer,interval,interval,boolean),
     tammarpg.create_consumer_group(bigint,text,text[],interval,integer,interval,interval,boolean,bigint,interval),
     tammarpg.set_consumer_filters(bigint,text,text[]),tammarpg.set_consumer_rate(bigint,text,bigint,interval),
     tammarpg.pause_consumer_group(bigint,text),tammarpg.resume_consumer_group(bigint,text) FROM PUBLIC;
+
+-- Topics name lanes with a ':'-separated path of any depth. Subscriptions and
+-- prefix rules are matched once, when a topic or a subscription is created,
+-- and stored as ordinary consumer groups and lane quota keys. Publishing and
+-- claiming never evaluate a pattern.
+CREATE SEQUENCE tammarpg.topic_lane AS bigint
+    MINVALUE 4503599627370496 MAXVALUE 9007199254740991 START 4503599627370496;
+CREATE TABLE tammarpg.topic (
+    lane_id bigint PRIMARY KEY REFERENCES tammarpg.lane,
+    path text COLLATE "C" NOT NULL UNIQUE
+);
+-- One consumer name across every topic its patterns match.
+CREATE TABLE tammarpg.subscription (
+    group_name text COLLATE "C" PRIMARY KEY,
+    patterns text[] COLLATE "C" NOT NULL,
+    regexes text[] COLLATE "C" NOT NULL,
+    prefixes text[] COLLATE "C" NOT NULL,
+    filters text[] COLLATE "C" NOT NULL,
+    ack_timeout interval NOT NULL,
+    max_retries integer NOT NULL,
+    retry_delay interval NOT NULL,
+    retry_max interval NOT NULL,
+    required boolean NOT NULL,
+    capacity bigint,
+    window_seconds integer NOT NULL
+);
+-- Settings inherited by every topic at or below a path prefix.
+CREATE TABLE tammarpg.topic_rule (
+    prefix text COLLATE "C" PRIMARY KEY,
+    weight smallint CHECK (weight BETWEEN 1 AND 1000),
+    paused text[] COLLATE "C" NOT NULL DEFAULT ARRAY[]::text[],
+    limited boolean NOT NULL DEFAULT false,
+    quantum integer CHECK (quantum BETWEEN 1 AND 65536)
+);
+REVOKE ALL ON tammarpg.topic,tammarpg.subscription,tammarpg.topic_rule FROM PUBLIC;
+REVOKE ALL ON SEQUENCE tammarpg.topic_lane FROM PUBLIC;
+
+-- 'A:B:C' yields the root '', A, A:B and A:B:C.
+CREATE FUNCTION tammarpg._topic_prefixes(p_path text) RETURNS text[]
+LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE keys text[]:=ARRAY['']; pos integer:=0; step integer;
+BEGIN
+    LOOP
+        step:=strpos(substr(p_path,pos+1),':');
+        EXIT WHEN step=0;
+        pos:=pos+step;
+        keys:=array_append(keys,left(p_path,pos-1));
+    END LOOP;
+    RETURN array_append(keys,p_path);
+END
+$$;
+
+-- A lane outside the topic tree has no inherited holds.
+CREATE FUNCTION tammarpg._topic_held(p_lane bigint,p_name text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,pg_temp AS $$
+    SELECT EXISTS(SELECT FROM tammarpg.topic t JOIN tammarpg.topic_rule r
+        ON r.prefix=ANY(tammarpg._topic_prefixes(t.path))
+        WHERE t.lane_id=p_lane AND (r.paused @> ARRAY['*'] OR r.paused @> ARRAY[p_name]))
+$$;
+
+-- Steady state is a single unique-index probe per name. Missing names get a
+-- provisional group, or a full one if a subscription of that name exists.
+-- Validation runs only here, since every existing name was validated before.
+CREATE FUNCTION tammarpg._provision_consumers(p_lane bigint,p_names text[]) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+DECLARE missing text[];
+BEGIN
+    IF array_ndims(p_names)<>1 OR cardinality(p_names)>64 OR array_position(p_names,NULL) IS NOT NULL
+       OR (SELECT count(DISTINCT n COLLATE "C") FROM unnest(p_names) n)<>cardinality(p_names) THEN
+        RAISE EXCEPTION 'expected up to 64 distinct required consumer names' USING ERRCODE='22023';
+    END IF;
+    missing:=ARRAY(SELECT n FROM unnest(p_names) n WHERE NOT EXISTS(SELECT FROM tammarpg.consumer_group g
+        WHERE g.lane_id=p_lane AND g.group_name=n) ORDER BY n COLLATE "C");
+    IF cardinality(missing)=0 THEN RETURN; END IF;
+    IF EXISTS(SELECT FROM unnest(missing) n WHERE octet_length(n) NOT BETWEEN 1 AND 128
+        OR n COLLATE "C" ~ '^[[:space:]]|[[:space:]]$|[[:cntrl:]]') THEN
+        RAISE EXCEPTION 'invalid required consumer name' USING ERRCODE='22023';
+    END IF;
+    -- A template supplies the delivery policy, but not its filters: this lane
+    -- was outside its patterns, so only explicitly required events arrive.
+    WITH ins AS (
+        INSERT INTO tammarpg.consumer_group(lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
+            retry_max,required,capacity,window_seconds,provisional,topic_paused,paused)
+        SELECT p_lane,n,ARRAY[]::text[],coalesce(s.ack_timeout,'15 minutes'),coalesce(s.max_retries,0),
+            coalesce(s.retry_delay,'1 second'),coalesce(s.retry_max,'5 minutes'),coalesce(s.required,true),
+            s.capacity,coalesce(s.window_seconds,1),s.group_name IS NULL,h,h OR s.group_name IS NULL
+        FROM unnest(missing) n LEFT JOIN tammarpg.subscription s ON s.group_name=n
+        CROSS JOIN LATERAL (SELECT tammarpg._topic_held(p_lane,n) AS h) x
+        ORDER BY n COLLATE "C"
+        ON CONFLICT (lane_id,group_name) DO NOTHING RETURNING group_id
+    ) INSERT INTO tammarpg.consumer_budget(group_id) SELECT group_id FROM ins;
+END
+$$;
+REVOKE ALL ON FUNCTION tammarpg._topic_prefixes(text),tammarpg._topic_held(bigint,text),
+    tammarpg._provision_consumers(bigint,text[]) FROM PUBLIC;
 
 -- A partial claim or ACK expands only the affected subscription.
 CREATE SEQUENCE tammarpg.consumer_pack_id AS bigint CACHE 64;

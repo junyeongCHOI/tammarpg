@@ -2,9 +2,10 @@
 
 import { laneParam, type LaneId } from './lane.js';
 import { uuidParam } from './arrays.js';
+import type { RequiredConsumers } from './events.js';
 
 export interface AutoBatchOptions {
-  /** Flush after this many events sharing the same publishing API, lane and TTL. */
+  /** Flush after this many events sharing the same publishing API, lane, TTL and required consumers. */
   readonly maxItems?: number;
   /** Timer from the first event, not reset by later events. */
   readonly maxWaitMs?: number;
@@ -24,6 +25,8 @@ export interface Batch {
   types?: string[];
   dates?: (Date | null)[];
   bodies: Buffer;
+  /** Consumers named by every event in this batch. */
+  required?: RequiredConsumers;
 }
 
 // A shared frame commits as a unit. Other writes report one flag per item.
@@ -97,7 +100,7 @@ export class AutoBatcher {
   }
 
   push(kind: Kind, lane: LaneId, uuid: string, body: Buffer | string, at: Date | null,
-       ttl: string | null, type?: string): Promise<boolean> {
+       ttl: string | null, type?: string, required?: RequiredConsumers): Promise<boolean> {
     if (this.closed) throw new Error('Queue closed');
     const id = uuidParam(uuid).toLowerCase();
     const time = at === null ? undefined : at instanceof Date ? Date.prototype.getTime.call(at) : NaN;
@@ -114,10 +117,11 @@ export class AutoBatcher {
     // A run of matching events reuses the open bucket without formatting its key.
     const last = this.recent;
     const key = last && last.lane === lane && last.ttl === ttl && last.kind === kind &&
-        last.types?.[0] === type && last.dates?.[0]?.getTime() === time
+        last.types?.[0] === type && last.dates?.[0]?.getTime() === time && last.required === required
       ? last.key
       : kind + '/' + lane + '/' + (ttl ?? '') +
-        (this.pack && kind === 'event' ? '/' + type + '/' + (time ?? '') : '');
+        (this.pack && kind === 'event' ? '/' + type + '/' + (time ?? '') : '') +
+        (required ? '\0' + required.key : '');
     let bucket = last?.key === key ? last : this.buckets.get(key);
     // Repeated IDs need separate statements and independent results.
     if (bucket && ((bucket.unique?.has(id) ?? bucket.ids[0] === id) || bucket.size - HEADER + 4 + length > this.bytes)) {
@@ -133,7 +137,8 @@ export class AutoBatcher {
       bodies.writeInt32BE(0, 4);
       bodies.writeInt32BE(kind === 'text' ? 25 : 17, 8);
       bodies.writeInt32BE(1, 16);
-      bucket = { kind, lane, ttl, key, bodies, ids: [], size: HEADER, bytes: 0, result: Promise.withResolvers<BatchResult>() };
+      bucket = { kind, lane, ttl, key, bodies, ids: [], size: HEADER, bytes: 0, required,
+        result: Promise.withResolvers<BatchResult>() };
       this.buckets.set(key, bucket);
     }
     const b = this.recent = bucket;

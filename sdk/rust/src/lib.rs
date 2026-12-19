@@ -6,9 +6,11 @@ mod buffered;
 mod pipeline;
 mod ranges;
 mod receive;
+mod required;
 mod scaling;
 mod single;
 mod text;
+mod topics;
 mod wire;
 mod workers;
 
@@ -25,6 +27,7 @@ pub use buffered::{BufferedLane, BufferedOptions};
 pub use bytes::Bytes;
 pub use chrono::{DateTime, Utc};
 pub use ranges::*;
+pub use required::RequiredConsumers;
 pub use scaling::*;
 use sha2::{Digest, Sha256};
 pub use text::*;
@@ -34,6 +37,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSqlOwned, ToSql};
 use tokio_postgres::{Client, Row, Statement};
 pub use tokio_util::sync::CancellationToken;
+pub use topics::{DropEventsOptions, TopicLane, TopicPage};
 pub use uuid::Uuid;
 pub use wire::{CompressionOptions, PayloadCodec};
 pub use workers::{HandlerFailure, ProcessOptions, WorkerOptions};
@@ -102,6 +106,9 @@ pub struct Event<'a> {
     pub event_type: &'a str,
     pub payload: &'a [u8],
     pub scheduled_at: Option<DateTime<Utc>>,
+    /// Consumers that must each receive this event, whatever their filters.
+    /// Events in one `publish_events` call must name the same set.
+    pub required: Option<&'a RequiredConsumers>,
 }
 
 impl<'a> Event<'a> {
@@ -111,7 +118,13 @@ impl<'a> Event<'a> {
             event_type,
             payload,
             scheduled_at: None,
+            required: None,
         }
+    }
+
+    pub fn with_required(mut self, required: &'a RequiredConsumers) -> Self {
+        self.required = Some(required);
+        self
     }
 }
 
@@ -163,6 +176,9 @@ pub struct ReadyLanes {
     pub lanes: Vec<LaneId>,
     /// Pass this subscription ID as the next cursor. An empty page can have a cursor.
     pub next: Option<i64>,
+    /// Per lane, or None while every lane has the default weight 1 or the
+    /// database predates lane weights.
+    pub weights: Option<Vec<i16>>,
 }
 
 pub use admin::{
@@ -183,6 +199,7 @@ pub struct Queue {
     producers: Option<Arc<pipeline::Producers>>,
     single_calls: Arc<pipeline::SingleCalls>,
     internal_writer: bool,
+    topics: Arc<topics::Topics>,
 }
 
 struct Connection {
@@ -190,6 +207,7 @@ struct Connection {
     statements: Mutex<HashMap<&'static str, Arc<OnceCell<Statement>>>>,
     row_reader: AtomicBool,
     row_acker: AtomicBool,
+    legacy_turns: AtomicBool,
 }
 
 impl Connection {
@@ -199,6 +217,7 @@ impl Connection {
             statements: Mutex::new(HashMap::new()),
             row_reader: AtomicBool::new(false),
             row_acker: AtomicBool::new(false),
+            legacy_turns: AtomicBool::new(false),
         }
     }
 
@@ -229,6 +248,7 @@ impl Queue {
             producers: None,
             single_calls: Arc::new(pipeline::SingleCalls::new(2)),
             internal_writer: false,
+            topics: Arc::default(),
         }
     }
 
@@ -409,25 +429,37 @@ impl Queue {
         let _slot = self.single_publish(lane).await?;
         let ttl = ttl.map(wire::Interval::positive).transpose()?;
         let encoded = self.encoder().encode(event.payload)?;
+        let required = required::required(&event);
         if matches!(encoded, Cow::Owned(_)) {
             return Ok(self
-                .send_batch(lane, &[event.id], &[event], &[encoded], &ttl, false)
+                .send_batch(
+                    lane,
+                    &[event.id],
+                    &[event],
+                    &[encoded],
+                    &ttl,
+                    false,
+                    required,
+                )
                 .await?
                 .inserted()
                 == 1);
         }
-        self.producer_scalar(
-            "SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)",
-            &[
-                &lane,
-                &event.id,
-                &event.event_type,
-                &event.payload,
-                &event.scheduled_at,
-                &ttl,
-            ],
-        )
-        .await
+        // Without required consumers, the statement is exactly the plain one.
+        let (sql, count) = match required {
+            None => ("SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)", 6),
+            Some(_) => ("SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6,$7)", 7),
+        };
+        let args: [&(dyn ToSql + Sync); 7] = [
+            &lane,
+            &event.id,
+            &event.event_type,
+            &event.payload,
+            &event.scheduled_at,
+            &ttl,
+            &required,
+        ];
+        self.producer_scalar(sql, &args[..count]).await
     }
 
     /// Publishes 1..=1000 events in one commit and returns the number of new IDs.
@@ -459,21 +491,30 @@ impl Queue {
     ) -> Result<Publication> {
         check_count(events.len(), 1000)?;
         let ttl = ttl.map(wire::Interval::positive).transpose()?;
+        let first = &events[0];
+        // One statement routes one set of required consumers.
+        let required = required::required(first);
         let mut raw_size = 0usize;
         for event in events {
             check_event(event, self.codec_options)?;
+            if !required::same_required(required::required(event), required) {
+                return Err(Error::InvalidInput(
+                    "Events in one publish_events call must name the same required consumers",
+                ));
+            }
             raw_size = raw_size.saturating_add(event.payload.len());
         }
         wire::check_batch_size(raw_size)?;
         let ids: Vec<_> = events.iter().map(|event| event.id).collect();
-        let first = &events[0];
         if self.compression == Compression::Shared
             && events.len() > 1
             && events
                 .iter()
                 .all(|e| e.event_type == first.event_type && e.scheduled_at == first.scheduled_at)
             && ids.iter().collect::<HashSet<_>>().len() == ids.len()
-            && let Some(result) = self.publish_shared_frames(lane, events, &ids, &ttl).await?
+            && let Some(result) = self
+                .publish_shared_frames(lane, events, &ids, &ttl, required)
+                .await?
         {
             return Ok(result);
         }
@@ -482,7 +523,7 @@ impl Queue {
             .iter()
             .map(|event| encoder.encode(event.payload))
             .collect::<Result<Vec<_>>>()?;
-        self.send_batch(lane, &ids, events, &encoded, &ttl, want_mask)
+        self.send_batch(lane, &ids, events, &encoded, &ttl, want_mask, required)
             .await
     }
 
@@ -492,6 +533,7 @@ impl Queue {
         events: &[Event<'_>],
         ids: &[Uuid],
         ttl: &Option<wire::Interval>,
+        required: Option<&RequiredConsumers>,
     ) -> Result<Option<Publication>> {
         let Some(frames) = wire::pack(events, self.codec_options)? else {
             return Ok(None);
@@ -499,29 +541,29 @@ impl Queue {
         let first = &events[0];
         let signed = signatures(events);
         let hashes: Vec<&[u8]> = signed.iter().map(|digest| digest.as_slice()).collect();
-        let sql = if frames.len() == 1 {
-            "SELECT (tammarpg.publish_frame($1,$2,$3,$4,$5,$6,$7))[1]"
-        } else {
-            "SELECT (tammarpg.publish_frames($1,$2,$3,$4,$5,$6,$7))[1]"
+        let sql = match (frames.len() == 1, required.is_some()) {
+            (true, false) => "SELECT (tammarpg.publish_frame($1,$2,$3,$4,$5,$6,$7))[1]",
+            (false, false) => "SELECT (tammarpg.publish_frames($1,$2,$3,$4,$5,$6,$7))[1]",
+            (true, true) => "SELECT (tammarpg.publish_frame($1,$2,$3,$4,$5,$6,$7,$8))[1]",
+            (false, true) => "SELECT (tammarpg.publish_frames($1,$2,$3,$4,$5,$6,$7,$8))[1]",
         };
         let frame: &(dyn ToSql + Sync) = if frames.len() == 1 {
             &frames[0]
         } else {
             &frames
         };
+        let args: [&(dyn ToSql + Sync); 8] = [
+            &lane,
+            &ids,
+            &first.event_type,
+            &hashes,
+            frame,
+            &first.scheduled_at,
+            ttl,
+            &required,
+        ];
         let result = self
-            .producer_scalar::<bool>(
-                sql,
-                &[
-                    &lane,
-                    &ids,
-                    &first.event_type,
-                    &hashes,
-                    frame,
-                    &first.scheduled_at,
-                    ttl,
-                ],
-            )
+            .producer_scalar::<bool>(sql, &args[..7 + usize::from(required.is_some())])
             .await;
         match result {
             Ok(inserted) => Ok(Some(Publication::Uniform {
@@ -538,6 +580,7 @@ impl Queue {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_batch(
         &self,
         lane: LaneId,
@@ -546,6 +589,7 @@ impl Queue {
         encoded: &[Cow<'_, [u8]>],
         ttl: &Option<wire::Interval>,
         want_mask: bool,
+        required: Option<&RequiredConsumers>,
     ) -> Result<Publication> {
         let bodies: Vec<_> = encoded.iter().map(Cow::as_ref).collect();
         let changed = encoded.iter().any(|body| matches!(body, Cow::Owned(_)));
@@ -559,37 +603,47 @@ impl Queue {
                     .map(|event| event.scheduled_at)
                     .collect::<Vec<_>>()
             });
+        // Without required consumers, every statement is exactly the plain one.
+        let named = required.is_some();
         if !changed {
-            let args: [&(dyn ToSql + Sync); 6] = [&lane, &ids, &names, &bodies, &dates, ttl];
+            let args: [&(dyn ToSql + Sync); 7] =
+                [&lane, &ids, &names, &bodies, &dates, ttl, &required];
+            let args = &args[..6 + usize::from(named)];
             return if want_mask {
-                Ok(Publication::Mask(
-                    self.producer_scalar(
-                        "SELECT tammarpg.publish_events_mask($1,$2,$3,$4,$5,$6)",
-                        &args,
-                    )
-                    .await?,
-                ))
+                let sql = if named {
+                    "SELECT tammarpg.publish_events_mask($1,$2,$3,$4,$5,$6,$7)"
+                } else {
+                    "SELECT tammarpg.publish_events_mask($1,$2,$3,$4,$5,$6)"
+                };
+                Ok(Publication::Mask(self.producer_scalar(sql, args).await?))
             } else {
-                Ok(Publication::Count(
-                    self.producer_scalar(
-                        "SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6)",
-                        &args,
-                    )
-                    .await?,
-                ))
+                let sql = if named {
+                    "SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6,$7)"
+                } else {
+                    "SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6)"
+                };
+                Ok(Publication::Count(self.producer_scalar(sql, args).await?))
             };
         }
         let digests = signatures(events);
         let hashes: Vec<_> = digests.iter().map(|hash| hash.as_slice()).collect();
+        let args: [&(dyn ToSql + Sync); 8] = [
+            &lane, &ids, &names, &bodies, &dates, ttl, &hashes, &required,
+        ];
+        let sql = if named {
+            "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7,$8)"
+        } else {
+            "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)"
+        };
         let flags: Vec<bool> = self
-            .producer_scalar(
-                "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7)",
-                &[&lane, &ids, &names, &bodies, &dates, ttl, &hashes],
-            )
+            .producer_scalar(sql, &args[..7 + usize::from(named)])
             .await?;
         Ok(Publication::Mask(flags))
     }
 
+    /// Lanes with ready events for a consumer name, with their worker-turn
+    /// weights. Against a database without `ready_event_turns`, this queue
+    /// falls back once to `ready_event_lanes` and reports no weights.
     pub async fn ready_event_lanes(
         &self,
         group: &str,
@@ -604,15 +658,39 @@ impl Queue {
                 "expected a nonnegative subscription cursor",
             ));
         }
+        let params: [&(dyn ToSql + Sync); 4] = [&group, &scheduled, &after, &limit];
+        if !self.inner.legacy_turns.load(Ordering::Relaxed) {
+            match self
+                .row(
+                    "SELECT lanes,next_group,weights FROM tammarpg.ready_event_turns($1,$2,$3,$4)",
+                    &params,
+                )
+                .await
+            {
+                Ok(row) => {
+                    return Ok(ReadyLanes {
+                        lanes: row.try_get(0)?,
+                        next: row.try_get(1)?,
+                        weights: row.try_get(2)?,
+                    });
+                }
+                // An older database has no weights. Every lane then takes equal turns.
+                Err(error) if missing_compact_function(&error) => {
+                    self.inner.legacy_turns.store(true, Ordering::Relaxed)
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let row = self
             .row(
                 "SELECT lanes,next_group FROM tammarpg.ready_event_lanes($1,$2,$3,$4)",
-                &[&group, &scheduled, &after, &limit],
+                &params,
             )
             .await?;
         Ok(ReadyLanes {
             lanes: row.try_get(0)?,
             next: row.try_get(1)?,
+            weights: None,
         })
     }
 }
@@ -648,7 +726,11 @@ impl Publication {
 }
 
 fn check_event(event: &Event<'_>, options: CompressionOptions) -> Result<()> {
-    let kind = event.event_type;
+    check_event_type(event.event_type)?;
+    options.payload(event.payload.len())
+}
+
+fn check_event_type(kind: &str) -> Result<()> {
     if kind.len() > 128
         || kind.split('.').any(|part| {
             part.is_empty()
@@ -661,7 +743,7 @@ fn check_event(event: &Event<'_>, options: CompressionOptions) -> Result<()> {
             "expected a dotted event type of 1..=128 ASCII characters",
         ));
     }
-    options.payload(event.payload.len())
+    Ok(())
 }
 
 fn signatures(events: &[Event<'_>]) -> Vec<[u8; 32]> {

@@ -14,12 +14,13 @@ import { BufferedLane } from './buffered.js';
 import type { BufferedOptions } from './buffered.js';
 import type { GroupHibernation, GroupInfo, GroupKey, GroupMaintenance, GroupState } from './groups.js';
 
-import { consumerName, deadLetter, deliveredEvent, eventLimit, eventType,
+import { consumerName, deadLetter, deliveredEvent, eventLimit, eventType, requiredConsumers,
   eventUuids, failureReason, eventBatch, frameReceiptStarts, expandFrameReceiptStarts } from './events.js';
 import type { ConsumeEventOptions, ConsumerGroupOptions, DeadLetter, DeadLetterRow, DeliveredEvent,
   DeliveryRow, EventToPublish } from './events.js';
 
 import { GroupAdmin } from './group-admin.js';
+import { TopicAdmin, type DropEventsOptions, type TopicLane, type TopicPage } from './topics.js';
 import { processEventBatch } from './event-processing.js';
 import { checkPoll, DEFAULT_ACK_INTERVAL, DEFAULT_ACK_TIMEOUT_MS, duration, pairs, shardKey, ttl } from './queue-params.js';
 import type { Message, OneTurn, ProcessEventsOptions, QueueOptions, ScheduledTurn, ScheduledWaitOptions,
@@ -27,6 +28,8 @@ import type { Message, OneTurn, ProcessEventsOptions, QueueOptions, ScheduledTur
 
 const publishing = new Set([
   'tammarpg_publish_events', 'tammarpg_publish_frame', 'tammarpg_publish_frames', 'tammarpg_publish_encoded_events', 'tammarpg_publish_events_mask', 'tammarpg_s1_put_batch', 'tammarpg_enqueue_once_mask',
+  'tammarpg_publish_events_required', 'tammarpg_publish_frame_required', 'tammarpg_publish_frames_required',
+  'tammarpg_publish_encoded_events_required', 'tammarpg_publish_events_mask_required',
   'tammarpg_scheduled_mask', 'tammarpg_scheduled_times_mask',
   'tammarpg_solo_put','tammarpg_enqueue_once','tammarpg_enqueue_once_batch','tammarpg_enqueue_block','tammarpg_enqueue_buffered',
   'tammarpg_solo_send_at','tammarpg_send_at','tammarpg_send_at_batch','tammarpg_send_at_times','tammarpg_send_at_block','tammarpg_buffered_at',
@@ -53,6 +56,7 @@ export class Queue {
   #bulkBodies?: Buffer;
   #legacyReader = false;
   #legacyAcker = false;
+  #legacyTurns = false;
   readonly #pack: boolean;
   readonly #decoder?: PayloadCodec;
   readonly #pool: pg.Pool;
@@ -71,6 +75,7 @@ export class Queue {
   };
   readonly #processing = new Set<Promise<number>>();
   readonly #groups = new GroupAdmin((name, text, values) => this.rows(name, text, values));
+  readonly #topics = new TopicAdmin((name, text, values) => this.rows(name, text, values));
   #closing?: Promise<void>;
 
   constructor({ onIdleError, autoBatch = true, compression = 'pack', fastSingle = false,
@@ -200,9 +205,13 @@ export class Queue {
       case 'event':
         if (this.#encoder) return this.#frames!.publish(b, ids, this.#pack,
           (name, text, args) => this.scalar<boolean[]>(name, text, args));
-        return this.scalar('tammarpg_publish_events_mask',
-          'SELECT tammarpg.publish_events_mask($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6)',
-          [b.lane, ids, textArray(b.types!), b.bodies, b.dates ? eventTimestamps(b.dates) : null, b.ttl]);
+        return b.required
+          ? this.scalar('tammarpg_publish_events_mask_required',
+            'SELECT tammarpg.publish_events_mask($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6,$7::text[])',
+            [b.lane, ids, textArray(b.types!), b.bodies, b.dates ? eventTimestamps(b.dates) : null, b.ttl, b.required.param])
+          : this.scalar('tammarpg_publish_events_mask',
+            'SELECT tammarpg.publish_events_mask($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6)',
+            [b.lane, ids, textArray(b.types!), b.bodies, b.dates ? eventTimestamps(b.dates) : null, b.ttl]);
       case 's1':
         return this.scalar('tammarpg_s1_put_batch',
           'SELECT tammarpg.s1_put_batch($1,$2::uuid[],$3::bytea[],$4::timestamptz[],$5)',
@@ -416,15 +425,19 @@ export class Queue {
       const { eventId, type, payload, scheduledAt = null } = event;
       if (this.#encoder) this.#encoder.checkSize(payload);
       else if (!Buffer.isBuffer(payload)) throw new TypeError('Expected a Buffer payload');
-      if (this.#auto) return this.#auto.push('event', lane, eventId, payload, scheduledAt, ttl(ttlMs), eventType(type));
+      const required = requiredConsumers(event.required);
+      if (this.#auto) return this.#auto.push('event', lane, eventId, payload, scheduledAt, ttl(ttlMs), eventType(type), required);
       if (this.#closing) throw new Error('Queue closed');
       if (this.#encoder && !this.#encoder.canStoreRaw(payload)) {
         return this.publishEvents(lane, [event], ttlMs).then(count => count === 1);
       }
-      const name = 'tammarpg_publish_event', text = 'SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)';
+      const name = required ? 'tammarpg_publish_event_required' : 'tammarpg_publish_event';
+      const text = required ? 'SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6,$7::text[])'
+        : 'SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)';
       const kind = eventType(type);
       const values = [laneParam(lane), uuidParam(eventId), kind, payload,
         scheduledAt === null ? null : timestamp(scheduledAt), ttl(ttlMs)];
+      if (required) values.push(required.param);
       return this.write(1, payload.length + 28 + kind.length + (scheduledAt ? 12 : 0), () => {
         // The pipeline snapshots only if the bind frame cannot be serialized now.
         if (this.#pipeline) return this.#pipeline.rows<[boolean]>(name, text, values, 3).then(rows => rows[0][0]);
@@ -453,11 +466,15 @@ export class Queue {
         }
         return spare;
       });
+      const args = [batch.lane, uuidArray(batch.ids), textArray(batch.types!), batch.bodies,
+        batch.dates ? eventTimestamps(batch.dates) : null, batch.ttl];
       const sent = !this.#encoder
-        ? this.scalar<number>('tammarpg_publish_events',
-          'SELECT tammarpg.publish_events($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6)',
-          [batch.lane, uuidArray(batch.ids), textArray(batch.types!), batch.bodies,
-            batch.dates ? eventTimestamps(batch.dates) : null, batch.ttl])
+        ? (batch.required
+          ? this.scalar<number>('tammarpg_publish_events_required',
+            'SELECT tammarpg.publish_events($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6,$7::text[])',
+            [...args, batch.required.param])
+          : this.scalar<number>('tammarpg_publish_events',
+            'SELECT tammarpg.publish_events($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6)', args))
         : (count === 1 && this.#singles && !this.#pipeline
           ? this.#singles.run(String(lane), () => this.commitBatch(batch))
           : this.commitBatch(batch)).then(mask => {
@@ -481,10 +498,94 @@ export class Queue {
     if (typeof scheduled !== 'boolean' || typeof after !== 'bigint' || after < 0n) {
       throw new TypeError('Expected a scheduled flag and a nonnegative bigint cursor');
     }
+    const args = [consumerName(group), scheduled, laneParam(after), eventLimit(limit)];
+    if (!this.#legacyTurns) {
+      try {
+        const [[ids, next, weights]] = await this.rows<[string[], string | null, number[] | null]>('tammarpg_ready_event_turns',
+          'SELECT lanes::text[],next_group::text,weights FROM tammarpg.ready_event_turns($1,$2,$3,$4)', args);
+        return {lanes: ids.map(readLane), next: next === null ? null : BigInt(next), weights};
+      } catch (error) {
+        // An older database has no weights. Every lane then takes equal turns.
+        const code = (error as {code?: string})?.code;
+        if (code !== '42883' && code !== '42501') throw error;
+        this.#legacyTurns = true;
+      }
+    }
     const [[ids, next]] = await this.rows<[string[], string | null]>('tammarpg_ready_event_lanes',
-      'SELECT lanes::text[],next_group::text FROM tammarpg.ready_event_lanes($1,$2,$3,$4)',
-      [consumerName(group), scheduled, laneParam(after), eventLimit(limit)]);
+      'SELECT lanes::text[],next_group::text FROM tammarpg.ready_event_lanes($1,$2,$3,$4)', args);
     return {lanes: ids.map(readLane), next: next === null ? null : BigInt(next)};
+  }
+
+  /**
+   * The lane of a ':'-separated topic path, created on first use with every
+   * matching subscription and inherited rule. Cached per Queue.
+   */
+  topic(path: string): Promise<LaneId> {
+    return this.#topics.topic(path);
+  }
+
+  /** Path order, at or below a prefix ('' for all). Pass the last path as page.after. */
+  async topicLanes(prefix = '', page?: TopicPage): Promise<TopicLane[]> {
+    return this.#topics.topicLanes(prefix, page);
+  }
+
+  /**
+   * Subscribe one consumer name to every topic its patterns match, now and
+   * later. In a glob '*' is one segment, '**' any number, and '*' inside a
+   * segment matches within it. A pattern starting with '~' is a regex.
+   * Returns the number of existing topics it subscribed.
+   */
+  async createSubscription(group: string, patterns: readonly string[], options: ConsumerGroupOptions = {}): Promise<number> {
+    return this.#topics.createSubscription(group, patterns, options);
+  }
+
+  /** Stops matching new topics. Existing consumer groups stay. */
+  async dropSubscription(group: string): Promise<boolean> {
+    return this.#topics.dropSubscription(group);
+  }
+
+  /** Claims per window across every topic and consumer at or below the prefix. Nested limits all apply. */
+  async setTopicLimit(prefix: string, capacity: number | bigint, windowSeconds = 1,
+                      quantum: number | null = null): Promise<void> {
+    return this.#topics.setTopicLimit(prefix, capacity, windowSeconds, quantum);
+  }
+
+  async clearTopicLimit(prefix: string): Promise<void> {
+    return this.#topics.clearTopicLimit(prefix);
+  }
+
+  /** Hold one consumer, or all of them, at or below the prefix, including later topics. Publishing continues. */
+  async pauseTopic(prefix: string, group?: string): Promise<void> {
+    return this.#topics.pauseTopic(prefix, group);
+  }
+
+  /** Remove a hold set on this exact prefix. Holds set elsewhere still apply. */
+  async resumeTopic(prefix: string, group?: string): Promise<void> {
+    return this.#topics.resumeTopic(prefix, group);
+  }
+
+  /** Batches per worker turn relative to other ready lanes. The nearest weighted prefix wins. Null clears. */
+  async setTopicWeight(prefix: string, weight: number | null): Promise<void> {
+    return this.#topics.setTopicWeight(prefix, weight);
+  }
+
+  async setLaneWeight(lane: LaneId, weight: number): Promise<void> {
+    return this.#topics.setLaneWeight(lane, weight);
+  }
+
+  /** Discard queued and dead-lettered events, never ones a worker holds. Returns the count. */
+  async dropEvents(lane: LaneId, options: DropEventsOptions = {}): Promise<number> {
+    return this.#topics.dropEvents(lane, options);
+  }
+
+  /** dropEvents for every topic at or below the prefix ('' for all). */
+  async dropTopicEvents(prefix: string, options: DropEventsOptions = {}): Promise<number> {
+    return this.#topics.dropTopicEvents(prefix, options);
+  }
+
+  /** Remove a consumer group and everything still queued for it, in bounded statements. */
+  async dropConsumerGroup(lane: LaneId, group: string, batchSize?: number): Promise<void> {
+    return this.#topics.dropConsumerGroup(lane, group, batchSize);
   }
 
   private async deliveryRows(lane: LaneId, group: string, limit: number,
@@ -608,7 +709,11 @@ export class Queue {
       [laneParam(lane), consumerName(group), eventUuids(eventIds)]);
   }
 
-  /** Optional bounded database-wide step for installations without pg_cron. */
+  /**
+   * Optional bounded database-wide step for installations without pg_cron.
+   * Returns the rows changed, or 0 when nothing is due or another session is
+   * already running maintenance.
+   */
   async maintainConsumerEvents(limit = 5000): Promise<number> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 50000) {
       throw new RangeError('Expected a maintenance limit of 1..50000');

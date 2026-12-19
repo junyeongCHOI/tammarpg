@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // ConsumerGroupOptions controls one lane's subscription. Nil filters subscribe
@@ -22,30 +23,37 @@ type ConsumerGroupOptions struct {
 	WindowSeconds int32
 }
 
+// CreateConsumerGroup registers a group, or adopts the provisional group and
+// the deliveries that publishers reserved for this name as required.
 func (q *Queue) CreateConsumerGroup(ctx context.Context, lane int64, group string, options ConsumerGroupOptions) (int64, error) {
 	if err := checkConsumerName(group); err != nil {
 		return 0, err
 	}
-	filters := options.Filters
+	filters, ack, delay, ceiling := options.policy()
+	var id int64
+	err := q.pool.QueryRow(ctx, "SELECT tammarpg.create_consumer_group($1,$2,$3,$4,$5,$6,$7,$8,$9,make_interval(secs=>$10::integer))",
+		lane, group, filters, ack, options.MaxRetries, delay, ceiling,
+		options.Required, options.Capacity, rateWindow(options.WindowSeconds)).Scan(&id)
+	return id, err
+}
+
+func (options ConsumerGroupOptions) policy() (filters []string, ack, delay, ceiling pgtype.Interval) {
+	filters = options.Filters
 	if filters == nil {
 		filters = []string{"*"}
 	}
-	ack := options.AckTimeout
-	if ack == 0 {
-		ack = 15 * time.Minute
+	timeout := options.AckTimeout
+	if timeout == 0 {
+		timeout = 15 * time.Minute
 	}
-	delay, ceiling := time.Second, 5*time.Minute
+	retry, most := time.Second, 5*time.Minute
 	if options.RetryDelay != nil {
-		delay = *options.RetryDelay
+		retry = *options.RetryDelay
 	}
 	if options.RetryMax != nil {
-		ceiling = *options.RetryMax
+		most = *options.RetryMax
 	}
-	var id int64
-	err := q.pool.QueryRow(ctx, "SELECT tammarpg.create_consumer_group($1,$2,$3,$4,$5,$6,$7,$8,$9,make_interval(secs=>$10::integer))",
-		lane, group, filters, interval(ack), options.MaxRetries, interval(delay), interval(ceiling),
-		options.Required, options.Capacity, rateWindow(options.WindowSeconds)).Scan(&id)
-	return id, err
+	return filters, interval(timeout), interval(retry), interval(most)
 }
 
 func (q *Queue) SetConsumerFilters(ctx context.Context, lane int64, group string, filters []string) error {
@@ -103,6 +111,9 @@ func (q *Queue) ResumeGroup(ctx context.Context, key string) error {
 	return q.exec(ctx, "SELECT tammarpg.resume_group($1)", key)
 }
 
+// MaintainConsumerEvents runs one bounded database-wide maintenance step. It
+// returns the rows changed, or 0 when nothing is due or another session is
+// already running maintenance.
 func (q *Queue) MaintainConsumerEvents(ctx context.Context, max int) (int, error) {
 	var changed int
 	var id, mask *int64

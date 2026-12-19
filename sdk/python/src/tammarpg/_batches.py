@@ -8,7 +8,10 @@ from uuid import UUID
 from ._types import Event
 
 # Compatible calls share a transaction, never the outcome of another UUID.
-Key = tuple[str, int, timedelta | None, str | None, datetime | None]
+# Events naming required consumers append the canonical set, so different sets
+# never share a statement and plain keys stay unchanged.
+Key = (tuple[str, int, timedelta | None, str | None, datetime | None]
+       | tuple[str, int, timedelta | None, str | None, datetime | None, tuple[str, ...]])
 Submit = Callable[[Key, "Bucket"], Awaitable[bool | Sequence[bool]]]
 
 
@@ -65,7 +68,7 @@ class Batcher:
 
     async def push(
         self, kind: str, lane: int, event_id: UUID, value: Event | str | bytes,
-        at: datetime | None, ttl: timedelta | None,
+        at: datetime | None, ttl: timedelta | None, required: tuple[str, ...] | None = None,
     ) -> bool:
         opt = self.options
         size = len(value.payload if isinstance(value, Event) else value.encode() if isinstance(value, str) else value)
@@ -75,7 +78,11 @@ class Batcher:
             charge += len(event_type) + 4
         if self._pending >= opt.max_pending or self._bytes + charge > opt.max_pending_bytes:
             raise BufferError("pending publication limit reached")
-        key = (kind, lane, ttl, event_type if self._pack else None, at if self._pack and event_type else None)
+        key: Key = (
+            (kind, lane, ttl, event_type if self._pack else None, at if self._pack and event_type else None)
+            if required is None else
+            (kind, lane, ttl, event_type if self._pack else None, at if self._pack and event_type else None, required)
+        )
         bucket = self._buckets.get(key)
         if bucket:
             duplicate = event_id in bucket.ids if bucket.ids else event_id == bucket.items[0][0]

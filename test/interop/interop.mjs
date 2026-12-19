@@ -9,6 +9,8 @@ const count = 128;
 const batch = 64;
 const eventType = 'interop.binary';
 const retainedIndex = 47;
+// Consumers that must receive every event even though they register later.
+const required = process.env.TAMMARPG_INTEROP_REQUIRED?.split(',');
 
 function eventId(i) {
   const suffix = ((lane & 0xffffn) * 256n + BigInt(i)).toString(16).padStart(12, '0');
@@ -76,7 +78,7 @@ try {
     assert.deepEqual(await queue.consumeEvents(lane, group, 1), []);
     assert.equal(await queue.ackEvents(lane, group, ['00000000-0000-0000-0000-000000000000']), 0);
   } else {
-    const items = Array.from({ length: count }, (_, i) => ({ eventId: eventId(i), type: eventType, payload: payload(i) }));
+    const items = Array.from({ length: count }, (_, i) => ({ eventId: eventId(i), type: eventType, payload: payload(i), required }));
     if (mode === 'bulk') {
       assert.equal(await queue.publishEvents(lane, items), count);
       assert.equal(await queue.publishEvents(lane, items), 0);

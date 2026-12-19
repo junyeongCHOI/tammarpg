@@ -10,6 +10,7 @@ export type { WorkerLoad, WorkerOptions, WorkerPoolOptions, WorkerSample } from 
 export * from './event-workers.js';
 export * from './aurora.js';
 export type { ConsumeEventOptions, ConsumerGroupOptions, DeadLetter, DeliveredEvent, EventToPublish } from './events.js';
+export type { DropEventsOptions, TopicLane, TopicPage } from './topics.js';
 export type { Block, ScheduledBlock } from './arrays.js';
 export type { BufferedLane, BufferedOptions, Handler } from './buffered.js';
 export type { GroupHibernation, GroupInfo, GroupKey, GroupMaintenance, GroupPhase, GroupState, LanePhase } from './groups.js';

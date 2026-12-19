@@ -9,7 +9,8 @@ import (
 	"time"
 )
 
-// AutoBatchOptions groups concurrent calls. Limits include in-flight writes.
+// AutoBatchOptions groups concurrent calls by API, lane, TTL and required
+// consumers. Limits include in-flight writes.
 type AutoBatchOptions struct {
 	MaxItems, MaxBytes          int
 	MaxWait                     time.Duration
@@ -26,18 +27,23 @@ const (
 	bufferedSend
 )
 
+// The map hashes and compares typ, then lane through scheduled as one
+// padding-free run of memory. Keep the string first and the bytes last.
 type bucketKey struct {
-	kind      sendKind
-	lane      int64
-	ttl       time.Duration
-	typ       string
+	typ  string
+	lane int64
+	ttl  time.Duration
+	// Equal sets share one pointer, so they share a batch. Distinct sets never do.
+	required  *requiredSet
 	date      time.Time
+	kind      sendKind
 	scheduled bool
 }
 
 type bucket struct {
 	bucketKey
 	events       []Event
+	slab         *[]Event // Returns events' storage to eventSlabs.
 	texts        []string
 	size, charge int
 	ids          map[UUID]struct{}
@@ -47,6 +53,13 @@ type bucket struct {
 	mask         []bool
 	err          error
 }
+
+// A bucket's event slice and duplicate set are dead once its write starts.
+// Recycling them lets steady traffic batch without growing either.
+var (
+	eventSlabs = sync.Pool{New: func() any { return new([]Event) }}
+	idSets     = sync.Pool{New: func() any { return make(map[UUID]struct{}) }}
+)
 
 type batcher struct {
 	q     *Queue
@@ -91,7 +104,7 @@ func (b *batcher) push(ctx context.Context, kind sendKind, lane int64, ttl time.
 		return false, ErrClosed
 	default:
 	}
-	key := bucketKey{lane: lane, kind: kind, ttl: ttl}
+	key := bucketKey{lane: lane, kind: kind, ttl: ttl, required: event.Required.set}
 	size := len(event.Payload) + len(text) + 4
 	charge := size + 20
 	if event.ScheduledAt != nil {
@@ -133,13 +146,14 @@ func (b *batcher) push(ctx context.Context, kind sendKind, lane int64, ttl time.
 		}
 	}
 	if group == nil {
-		group = &bucket{bucketKey: key, done: make(chan struct{})}
+		slab := eventSlabs.Get().(*[]Event)
+		group = &bucket{bucketKey: key, done: make(chan struct{}), slab: slab, events: *slab}
 		b.pending[key] = group
 	}
 	index := len(group.events)
 	if index > 0 {
 		if group.ids == nil {
-			group.ids = make(map[UUID]struct{})
+			group.ids = idSets.Get().(map[UUID]struct{})
 		}
 		group.ids[event.ID] = struct{}{}
 	}
@@ -214,11 +228,16 @@ func (b *batcher) take(group *bucket) {
 	if group.timer != nil {
 		group.timer.Stop()
 	}
-	group.ids = nil
 	b.active[group] = struct{}{}
 }
 
+// Only pending buckets are checked for duplicates or read by other goroutines.
 func (b *batcher) write(group *bucket) {
+	if group.ids != nil {
+		clear(group.ids)
+		idSets.Put(group.ids)
+		group.ids = nil
+	}
 	err := group.commit(b.q)
 	if err == nil && len(group.mask) != len(group.events) {
 		err = errors.New("invalid publication mask")
@@ -231,9 +250,17 @@ func (b *batcher) write(group *bucket) {
 	}
 	delete(b.active, group)
 	group.err = err
+	events := group.events
 	group.events, group.texts = nil, nil
 	close(group.done)
 	b.mu.Unlock()
+	if group.slab != nil {
+		// Pooled slabs hold zeros only, so they keep no payload alive.
+		clear(events)
+		*group.slab = events[:0]
+		eventSlabs.Put(group.slab)
+		group.slab = nil
+	}
 }
 
 type submissions []*bucket

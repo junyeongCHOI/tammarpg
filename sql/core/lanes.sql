@@ -5,7 +5,9 @@ CREATE TABLE tammarpg.lane (
     hibernate boolean NOT NULL DEFAULT false,
     waking boolean NOT NULL DEFAULT false,
     hibernate_due timestamptz,
-    hibernate_run timestamptz
+    hibernate_run timestamptz,
+    -- Batches a worker takes from this lane per turn, relative to other ready lanes.
+    weight smallint NOT NULL DEFAULT 1 CHECK (weight BETWEEN 1 AND 1000)
 );
 
 CREATE FUNCTION tammarpg.shard_for(id uuid) RETURNS integer

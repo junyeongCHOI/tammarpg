@@ -81,10 +81,17 @@ export class EventFrames {
     try {
       // A packed write is all-new or a complete replay. Mixed results raise
       // TP001 and go through per-event checks, so one flag covers this send.
-      const result = await submit(single ? 'tammarpg_publish_frame' : 'tammarpg_publish_frames',
-        single ? 'SELECT (tammarpg.publish_frame($1,$2::uuid[],$3,$4::bytea[],$5::bytea,$6::timestamptz,$7))[1:1]'
-          : 'SELECT (tammarpg.publish_frames($1,$2::uuid[],$3,$4::bytea[],$5::bytea[],$6::timestamptz,$7))[1:1]',
-        [b.lane, ids, b.types![0], digests, frames, at ? timestamp(at) : null, b.ttl]);
+      const args = [b.lane, ids, b.types![0], digests, frames, at ? timestamp(at) : null, b.ttl];
+      // Without required consumers the statement is unchanged.
+      const result = await (b.required
+        ? submit(single ? 'tammarpg_publish_frame_required' : 'tammarpg_publish_frames_required',
+          single ? 'SELECT (tammarpg.publish_frame($1,$2::uuid[],$3,$4::bytea[],$5::bytea,$6::timestamptz,$7,$8::text[]))[1:1]'
+            : 'SELECT (tammarpg.publish_frames($1,$2::uuid[],$3,$4::bytea[],$5::bytea[],$6::timestamptz,$7,$8::text[]))[1:1]',
+          [...args, b.required.param])
+        : submit(single ? 'tammarpg_publish_frame' : 'tammarpg_publish_frames',
+          single ? 'SELECT (tammarpg.publish_frame($1,$2::uuid[],$3,$4::bytea[],$5::bytea,$6::timestamptz,$7))[1:1]'
+            : 'SELECT (tammarpg.publish_frames($1,$2::uuid[],$3,$4::bytea[],$5::bytea[],$6::timestamptz,$7))[1:1]',
+          args));
       if (!single && frames.buffer.byteLength <= SEND_SCRATCH_LIMIT) {
         this.sendScratch = spare && spare.length >= frames.length ? spare : frames;
       }
@@ -155,11 +162,20 @@ export class EventFrames {
     });
     const args = [b.lane, ids, textArray(types), changed ? byteaArray(encoded) : b.bodies,
       b.dates ? eventTimestamps(b.dates) : null, b.ttl];
-    if (!changed) return submit('tammarpg_publish_events_mask',
-      'SELECT tammarpg.publish_events_mask($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6)', args);
-    return submit('tammarpg_publish_encoded_events',
-      'SELECT tammarpg.publish_encoded_events($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6,$7::bytea[])',
-      [...args, digests ?? bodyDigests([b.bodies], count)]);
+    const required = b.required?.param;
+    if (!changed) return required
+      ? submit('tammarpg_publish_events_mask_required',
+        'SELECT tammarpg.publish_events_mask($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6,$7::text[])',
+        [...args, required])
+      : submit('tammarpg_publish_events_mask',
+        'SELECT tammarpg.publish_events_mask($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6)', args);
+    args.push(digests ?? bodyDigests([b.bodies], count));
+    return required
+      ? submit('tammarpg_publish_encoded_events_required',
+        'SELECT tammarpg.publish_encoded_events($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6,$7::bytea[],$8::text[])',
+        [...args, required])
+      : submit('tammarpg_publish_encoded_events',
+        'SELECT tammarpg.publish_encoded_events($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6,$7::bytea[])', args);
   }
 
   private read(data: unknown, delivered = 64): Buffer[] {

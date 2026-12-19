@@ -23,8 +23,10 @@ END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._raise_unrouted_consumer_batch() FROM PUBLIC;
 
+-- p_required names consumers that must receive the event even before they
+-- register. Without it, the statement and plan are exactly the filter route.
 CREATE FUNCTION tammarpg.publish_event(p_lane bigint,p_id uuid,p_type text,p_payload bytea,
-    p_at timestamptz DEFAULT NULL,p_ttl interval DEFAULT NULL)
+    p_at timestamptz DEFAULT NULL,p_ttl interval DEFAULT NULL,p_required text[] DEFAULT NULL)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp
 SET TimeZone='UTC' SET plan_cache_mode=force_generic_plan AS $$
 DECLARE
@@ -33,6 +35,8 @@ DECLARE
     expiry timestamptz:=due+p_ttl;
     digest bytea:=sha256(p_payload);
     allowed boolean;
+    routed bigint;
+    named bigint;
 BEGIN
     IF p_lane IS NULL OR p_id IS NULL OR p_type IS NULL OR octet_length(p_type)>128
        OR p_type COLLATE "C" !~ '^[a-zA-Z0-9_-]+([.][a-zA-Z0-9_-]+)*$'
@@ -56,11 +60,32 @@ BEGIN
         END IF;
         RETURN false;
     END IF;
-    INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
-    SELECT p_id,g.group_id,p_at IS NOT NULL,due,expiry
-    FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(p_type));
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'no subscriber for event type %',p_type USING ERRCODE='22023';
+    IF coalesce(cardinality(p_required),0)=0 THEN
+        INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
+        SELECT p_id,g.group_id,p_at IS NOT NULL,due,expiry
+        FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(p_type));
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'no subscriber for event type %',p_type USING ERRCODE='22023';
+        END IF;
+        RETURN true;
+    END IF;
+    -- Route and count the named groups in one statement. Only a name that has
+    -- never been seen on this lane takes the provisioning branch.
+    WITH routes AS MATERIALIZED (
+        SELECT g.group_id,g.group_name=ANY(p_required) AS named FROM tammarpg.consumer_group g
+        WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(p_type))
+            OR g.group_name=ANY(p_required))
+    ), ins AS (
+        INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
+        SELECT p_id,r.group_id,p_at IS NOT NULL,due,expiry FROM routes r
+    ) SELECT count(*),count(*) FILTER (WHERE r.named) INTO routed,named FROM routes r;
+    -- Provisioning validates the names, including more than 64 that all exist.
+    IF named<>cardinality(p_required) OR named>64 THEN
+        PERFORM tammarpg._provision_consumers(p_lane,p_required);
+        INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
+        SELECT p_id,g.group_id,p_at IS NOT NULL,due,expiry FROM tammarpg.consumer_group g
+        WHERE g.lane_id=p_lane AND g.group_name=ANY(p_required)
+        ON CONFLICT (event_id,group_id) DO NOTHING;
     END IF;
     RETURN true;
 END
@@ -69,7 +94,7 @@ $$;
 -- Build per-item results from INSERT RETURNING, never a preflight query.
 CREATE FUNCTION tammarpg._publish_events_core(p_lane bigint,p_ids uuid[],p_types text[],
     p_payloads bytea[],p_at timestamptz[],p_ttl interval,p_mask boolean,p_signatures bytea[],
-    OUT inserted integer,OUT flags boolean[])
+    p_required text[],OUT inserted integer,OUT flags boolean[])
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp
 SET TimeZone='UTC' SET plan_cache_mode=force_generic_plan AS $$
 DECLARE
@@ -98,6 +123,11 @@ BEGIN
     END IF;
     SELECT l.accepting INTO STRICT allowed FROM tammarpg.lane l WHERE l.lane_id=p_lane FOR KEY SHARE;
     IF NOT allowed THEN RAISE EXCEPTION 'lane closed to publishing' USING ERRCODE='55000'; END IF;
+    -- One probe per batch. Routing below then sees every required group.
+    IF cardinality(p_required)>0 AND (cardinality(p_required)>64 OR (SELECT count(*) FROM tammarpg.consumer_group g
+        WHERE g.lane_id=p_lane AND g.group_name=ANY(p_required))<>cardinality(p_required)) THEN
+        PERFORM tammarpg._provision_consumers(p_lane,p_required);
+    END IF;
     IF n>=8 AND NOT EXISTS(SELECT FROM unnest(p_types) kind WHERE kind<>first_kind)
        AND (p_at IS NULL OR NOT EXISTS(SELECT FROM unnest(p_at) ts WHERE ts IS DISTINCT FROM first_at)) THEN
         -- A homogeneous batch needs only one delivery row per group.
@@ -117,7 +147,8 @@ BEGIN
             INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id)
             SELECT pack,g.group_id,inserted,first_at IS NOT NULL,coalesce(first_at,created),
                    coalesce(first_at,created)+p_ttl,fresh[1] FROM tammarpg.consumer_group g
-            WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind));
+            WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind))
+                OR g.group_name=ANY(p_required));
             IF NOT FOUND THEN RAISE EXCEPTION 'no subscriber for event type %',first_kind USING ERRCODE='22023'; END IF;
         END IF;
     ELSE
@@ -138,7 +169,8 @@ BEGIN
             FROM ins e JOIN (
                 SELECT t.event_type,g.group_id
                 FROM types t LEFT JOIN LATERAL (
-                    SELECT c.group_id FROM tammarpg.consumer_group c WHERE c.lane_id=p_lane AND c.filters&&t.keys
+                    SELECT c.group_id FROM tammarpg.consumer_group c WHERE c.lane_id=p_lane
+                      AND (c.filters&&t.keys OR c.group_name=ANY(p_required))
                     OFFSET 0
                 ) g ON true
                 -- Resolve each distinct type before joining back to its events.
@@ -166,30 +198,30 @@ BEGIN
 END
 $$;
 CREATE FUNCTION tammarpg._publish_events(p_lane bigint,p_ids uuid[],p_types text[],
-    p_payloads bytea[],p_at timestamptz[],p_ttl interval,p_mask boolean,
+    p_payloads bytea[],p_at timestamptz[],p_ttl interval,p_mask boolean,p_required text[],
     OUT inserted integer,OUT flags boolean[])
 LANGUAGE sql SET search_path=pg_catalog,pg_temp AS $$
-    SELECT * FROM tammarpg._publish_events_core(p_lane,p_ids,p_types,p_payloads,p_at,p_ttl,p_mask,NULL)
+    SELECT * FROM tammarpg._publish_events_core(p_lane,p_ids,p_types,p_payloads,p_at,p_ttl,p_mask,NULL,p_required)
 $$;
 
 -- Trusted SDK writers hash the original bytes before encoding.
 CREATE FUNCTION tammarpg.publish_encoded_events(p_lane bigint,p_ids uuid[],p_types text[],
-    p_payloads bytea[],p_at timestamptz[],p_ttl interval,p_signatures bytea[])
+    p_payloads bytea[],p_at timestamptz[],p_ttl interval,p_signatures bytea[],p_required text[] DEFAULT NULL)
 RETURNS boolean[] LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-    SELECT flags FROM tammarpg._publish_events_core(p_lane,p_ids,p_types,p_payloads,p_at,p_ttl,true,p_signatures)
+    SELECT flags FROM tammarpg._publish_events_core(p_lane,p_ids,p_types,p_payloads,p_at,p_ttl,true,p_signatures,p_required)
 $$;
 REVOKE ALL ON FUNCTION
-    tammarpg._publish_events_core(bigint,uuid[],text[],bytea[],timestamptz[],interval,boolean,bytea[]),
-    tammarpg.publish_encoded_events(bigint,uuid[],text[],bytea[],timestamptz[],interval,bytea[]) FROM PUBLIC;
+    tammarpg._publish_events_core(bigint,uuid[],text[],bytea[],timestamptz[],interval,boolean,bytea[],text[]),
+    tammarpg.publish_encoded_events(bigint,uuid[],text[],bytea[],timestamptz[],interval,bytea[],text[]) FROM PUBLIC;
 CREATE FUNCTION tammarpg.publish_events(p_lane bigint,p_ids uuid[],p_types text[],
-    p_payloads bytea[],p_at timestamptz[] DEFAULT NULL,p_ttl interval DEFAULT NULL)
+    p_payloads bytea[],p_at timestamptz[] DEFAULT NULL,p_ttl interval DEFAULT NULL,p_required text[] DEFAULT NULL)
 RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-    SELECT inserted FROM tammarpg._publish_events(p_lane,p_ids,p_types,p_payloads,p_at,p_ttl,false)
+    SELECT inserted FROM tammarpg._publish_events(p_lane,p_ids,p_types,p_payloads,p_at,p_ttl,false,p_required)
 $$;
 CREATE FUNCTION tammarpg.publish_events_mask(p_lane bigint,p_ids uuid[],p_types text[],
-    p_payloads bytea[],p_at timestamptz[] DEFAULT NULL,p_ttl interval DEFAULT NULL)
+    p_payloads bytea[],p_at timestamptz[] DEFAULT NULL,p_ttl interval DEFAULT NULL,p_required text[] DEFAULT NULL)
 RETURNS boolean[] LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-    SELECT flags FROM tammarpg._publish_events(p_lane,p_ids,p_types,p_payloads,p_at,p_ttl,true)
+    SELECT flags FROM tammarpg._publish_events(p_lane,p_ids,p_types,p_payloads,p_at,p_ttl,true,p_required)
 $$;
 -- Bound the envelope here. Only trusted SDKs can verify zstd content and member hashes.
 CREATE FUNCTION tammarpg._valid_event_frame(data bytea,items integer)
@@ -207,7 +239,7 @@ $$;
 -- Keep single-frame writes free of array copies and multi-frame requests atomic.
 CREATE FUNCTION tammarpg._publish_frames(
     p_lane bigint,p_ids uuid[],p_type text,p_signatures bytea[],p_frame bytea,p_frames bytea[],
-    p_at timestamptz,p_ttl interval
+    p_at timestamptz,p_ttl interval,p_required text[]
 ) RETURNS boolean[] LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp
 SET TimeZone='UTC' SET plan_cache_mode=force_generic_plan AS $$
 DECLARE
@@ -244,6 +276,10 @@ BEGIN
     END IF;
     SELECT l.accepting INTO STRICT allowed FROM tammarpg.lane l WHERE l.lane_id=p_lane FOR KEY SHARE;
     IF NOT allowed THEN RAISE EXCEPTION 'lane closed to publishing' USING ERRCODE='55000'; END IF;
+    IF cardinality(p_required)>0 AND (cardinality(p_required)>64 OR (SELECT count(*) FROM tammarpg.consumer_group g
+        WHERE g.lane_id=p_lane AND g.group_name=ANY(p_required))<>cardinality(p_required)) THEN
+        PERFORM tammarpg._provision_consumers(p_lane,p_required);
+    END IF;
     -- The ordinary insert avoids speculative tuple writes for first-time events.
     -- Roll back this entire insert before comparing an existing UUID.
     BEGIN
@@ -289,7 +325,8 @@ BEGIN
         SELECT pack,g.group_id,n,p_at IS NOT NULL,due,expiry,
                (SELECT id FROM unnest(p_ids) id ORDER BY id LIMIT 1),
                n=64 AND substr(p_frame,11,4)<=int4send(1048576)
-        FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(p_type));
+        FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(p_type))
+            OR g.group_name=ANY(p_required));
     ELSE
         WITH boundaries AS MATERIALIZED (
             SELECT i,lo,hi,(SELECT id FROM unnest(p_ids[lo:hi]) id ORDER BY id LIMIT 1) AS first_id,
@@ -307,7 +344,8 @@ BEGIN
         INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id,batchable)
         SELECT packs[b.i],g.group_id,b.hi-b.lo+1,p_at IS NOT NULL,due,expiry,b.first_id,b.batchable
         FROM tammarpg.consumer_group g CROSS JOIN boundaries b
-        WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(p_type));
+        WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(p_type))
+            OR g.group_name=ANY(p_required));
     END IF;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'no subscriber for event type %',p_type USING ERRCODE='22023';
@@ -318,29 +356,29 @@ $$;
 
 CREATE FUNCTION tammarpg.publish_frame(
     p_lane bigint,p_ids uuid[],p_type text,p_signatures bytea[],p_frame bytea,
-    p_at timestamptz DEFAULT NULL,p_ttl interval DEFAULT NULL
+    p_at timestamptz DEFAULT NULL,p_ttl interval DEFAULT NULL,p_required text[] DEFAULT NULL
 ) RETURNS boolean[] LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
-    RETURN tammarpg._publish_frames(p_lane,p_ids,p_type,p_signatures,p_frame,NULL,p_at,p_ttl);
+    RETURN tammarpg._publish_frames(p_lane,p_ids,p_type,p_signatures,p_frame,NULL,p_at,p_ttl,p_required);
 END
 $$;
 
 CREATE FUNCTION tammarpg.publish_frames(
     p_lane bigint,p_ids uuid[],p_type text,p_signatures bytea[],p_frames bytea[],
-    p_at timestamptz DEFAULT NULL,p_ttl interval DEFAULT NULL
+    p_at timestamptz DEFAULT NULL,p_ttl interval DEFAULT NULL,p_required text[] DEFAULT NULL
 ) RETURNS boolean[] LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
-    RETURN tammarpg._publish_frames(p_lane,p_ids,p_type,p_signatures,NULL,p_frames,p_at,p_ttl);
+    RETURN tammarpg._publish_frames(p_lane,p_ids,p_type,p_signatures,NULL,p_frames,p_at,p_ttl,p_required);
 END
 $$;
 
 REVOKE ALL ON FUNCTION
     tammarpg._valid_event_frame(bytea,integer),
-    tammarpg._publish_frames(bigint,uuid[],text,bytea[],bytea,bytea[],timestamptz,interval),
-    tammarpg.publish_frame(bigint,uuid[],text,bytea[],bytea,timestamptz,interval),
-    tammarpg.publish_frames(bigint,uuid[],text,bytea[],bytea[],timestamptz,interval) FROM PUBLIC;
+    tammarpg._publish_frames(bigint,uuid[],text,bytea[],bytea,bytea[],timestamptz,interval,text[]),
+    tammarpg.publish_frame(bigint,uuid[],text,bytea[],bytea,timestamptz,interval,text[]),
+    tammarpg.publish_frames(bigint,uuid[],text,bytea[],bytea[],timestamptz,interval,text[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION
-    tammarpg._publish_events(bigint,uuid[],text[],bytea[],timestamptz[],interval,boolean),
-    tammarpg.publish_events_mask(bigint,uuid[],text[],bytea[],timestamptz[],interval),
-    tammarpg.publish_event(bigint,uuid,text,bytea,timestamptz,interval),
-    tammarpg.publish_events(bigint,uuid[],text[],bytea[],timestamptz[],interval) FROM PUBLIC;
+    tammarpg._publish_events(bigint,uuid[],text[],bytea[],timestamptz[],interval,boolean,text[]),
+    tammarpg.publish_events_mask(bigint,uuid[],text[],bytea[],timestamptz[],interval,text[]),
+    tammarpg.publish_event(bigint,uuid,text,bytea,timestamptz,interval,text[]),
+    tammarpg.publish_events(bigint,uuid[],text[],bytea[],timestamptz[],interval,text[]) FROM PUBLIC;

@@ -7,7 +7,7 @@ with `psql -X -v ON_ERROR_STOP=1 -f sql/install.sql`.
 
 ```toml
 [dependencies]
-tammarpg = { git = "https://github.com/junyeongCHOI/tammarpg.git", tag = "v1.4.0" }
+tammarpg = { git = "https://github.com/junyeongCHOI/tammarpg.git", tag = "v1.5.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -50,7 +50,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `publish_events` commits up to 1,000 events at once. Reuse an event's UUID,
   type, payload and schedule when retrying publication. Lanes and subscription
   IDs use signed 64-bit integers.
-- Set `Event::scheduled_at` and read it with `ConsumeOptions { scheduled: true,
+- Start events from `Event::new` and set optional fields with struct update
+  syntax, as in `Event { scheduled_at: Some(at), ..Event::new(id, kind, body) }`.
+  Code written this way keeps compiling when `Event` gains a field, as it gained
+  `required` in 1.5. Read scheduled events with `ConsumeOptions { scheduled: true,
   ..Default::default() }`. A time to live starts at the scheduled time.
 - `run_event_workers` polls ready lanes. Pass a `CancellationToken` to stop
   polling and settle active batches. Use `dead_letters`, `redrive_events` and
@@ -58,6 +61,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Use `create_group` and `attach_group` to share a rate limit across lanes. Run
   the [maintenance jobs](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md#operations)
   for timeouts and cleanup.
+
+## Topics and required consumers
+
+A topic is a lane named by a path of any depth, such as `orders:kr:paid`.
+`topic(path)` returns its lane and creates it on first use. Rules set on a
+prefix apply to every topic below it, including topics created later, and are
+resolved when the topic or rule is created. Publishing and claiming cost the
+same as on a numbered lane.
+
+```rust,no_run
+use tammarpg::{uuid7, ConsumerGroupOptions, Event, Queue, RequiredConsumers};
+
+async fn route(queue: &Queue) -> tammarpg::Result<()> {
+    let options = ConsumerGroupOptions::default();
+    queue.create_subscription("ledger", &["orders:**"], options).await?;
+    queue.create_subscription("kr-billing", &["orders:kr:*", "~^orders:(jp|tw):paid$"], options).await?;
+    queue.set_topic_limit("orders:kr", 500, 1, None).await?; // 500 claims per second
+    queue.set_topic_weight("orders:vip", Some(4)).await?;    // four times the worker turns
+
+    // Build a set once and reuse it. It is validated and encoded only here.
+    let required = RequiredConsumers::new(["ledger", "fraud"])?;
+    let lane = queue.topic("orders:kr:paid").await?;
+    let event = Event::new(uuid7(), "order.paid", br#"{"id":7}"#).with_required(&required);
+    queue.publish_event(lane, event, None).await?;
+    Ok(())
+}
+```
+
+- In a pattern, `*` matches one segment, `**` any number of segments, and `*`
+  inside a segment matches part of it. A pattern that starts with `~` is a
+  PostgreSQL regular expression. Anchor it with literal text, as in
+  `~^orders:(kr|jp):`, so that new topics outside that prefix skip it.
+  `create_subscription` returns how many
+  existing topics it subscribed. `drop_subscription` stops matching new topics
+  and keeps existing groups.
+- `RequiredConsumers` names up to 64 consumers that must receive an event even
+  if their group does not exist yet. The event and its payload wait until
+  `create_consumer_group` registers that name, even after other groups
+  acknowledge it. Every event in one `publish_events` call must name the same set.
+- `set_topic_limit(prefix, capacity, window_seconds, quantum)` caps claims
+  across every topic and consumer below the prefix. Nested limits all apply.
+  `clear_topic_limit` removes one.
+- `pause_topic(prefix, group)` stops claims for one consumer, or all of them
+  with `None`, while publishing continues. `resume_topic` lifts only holds set
+  on that exact prefix, and never a `pause_consumer_group` hold or a pending
+  registration.
+- `drop_events(lane, DropEventsOptions { .. })` and `drop_topic_events` discard
+  queued and dead-lettered events but not those a worker holds.
+  `drop_consumer_group(lane, group, None)` removes a group and its backlog.
+  Stop naming the group in `required` first, or the next publish reserves the
+  name again.
+- `run_event_workers` gives each ready lane `burst × weight` batches per turn.
+  Set weights with `set_topic_weight` (`None` clears it) or `set_lane_weight`. `topic_lanes` lists
+  topics in path order.
 
 ## Text, byte ranges and scheduling
 
