@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-# Requires a fresh database, Node dependencies, the Python SDK dependencies, and Go, Rust, Bun.
-# Set TAMMARPG_INTEROP_DATABASE to the test database and use the usual PG* connection variables.
-# TAMMARPG_INTEROP_SDKS limits the run to a subset, for example "node bun python".
+# Needs a fresh database, Node and Python SDK dependencies, Go, Rust and Bun.
+# TAMMARPG_INTEROP_DATABASE names the database; the usual PG* variables apply.
+# TAMMARPG_INTEROP_SDKS selects a subset, e.g. "node bun python".
 : "${TAMMARPG_INTEROP_DATABASE:?set TAMMARPG_INTEROP_DATABASE to a fresh test database}"
 case "$TAMMARPG_INTEROP_DATABASE" in
     *[!a-zA-Z0-9_-]*) printf '%s\n' 'Expected a database name, not a connection string' >&2; exit 2 ;;
@@ -120,8 +120,8 @@ SQL
     done
 done
 
-# Exercise SDK-assisted compaction one frame at a time. SQL settles the
-# acknowledged members first so each SDK's maintenance call has one frame to rewrite.
+# SDK-assisted compaction, one frame per SDK. SQL settles acked members first
+# so each SDK's maintenance call has exactly one frame to rewrite.
 query -c 'CALL tammarpg.run_consumer_maintenance(0)' >/dev/null
 frame_size() {
     query -c "SELECT octet_length(f.data) FROM tammarpg.shared_frame f

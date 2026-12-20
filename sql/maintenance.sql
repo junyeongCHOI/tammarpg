@@ -8,8 +8,7 @@ BEGIN
         PERFORM pg_catalog.set_config('lock_timeout','250ms',false);
         CALL tammarpg.run_group_maintenance(256,64,3);
     END IF;
-    -- Keep retry/DLQ processing independent of the hourly body retirements.
-    -- An idle tick probes partial indexes only. No other cron job is needed.
+    -- Retry/DLQ runs every tick, apart from hourly retirement; idle ticks only probe indexes.
     IF EXISTS(SELECT FROM tammarpg.consumer_delivery WHERE state='inflight' AND ack_due_at<=statement_timestamp())
        OR EXISTS(SELECT FROM tammarpg.consumer_pack WHERE state='inflight' AND ack_due_at<=statement_timestamp())
        OR EXISTS(SELECT FROM tammarpg.consumer_delivery WHERE state IN ('acked','discarded'))
@@ -21,16 +20,17 @@ BEGIN
         LOOP
             n:=tammarpg._maintain_consumer_events(5000,0);
             COMMIT;
-            EXIT WHEN n=0 OR clock_timestamp()>=stop_at;
+            -- A slice under 1000 (the minimum limit) took all it could see; repeating
+            -- would rescan the entries it just deleted. New work waits for the next tick.
+            EXIT WHEN n<1000 OR clock_timestamp()>=stop_at;
             PERFORM pg_catalog.pg_sleep(0.001);
         END LOOP;
     END IF;
 END
 $$;
 
--- Find expired leases by deadline, not by walking a million mostly empty
--- lanes. The extra indexes cover only expiring leases. No S1 or
--- at-most-once block write maintains them.
+-- Find expired leases by deadline, not by walking mostly empty lanes.
+-- The indexes are partial, so S1 and at-most-once block writes never maintain them.
 DO $leases$
 BEGIN
     IF to_regclass('tammarpg.job') IS NOT NULL THEN
@@ -80,8 +80,7 @@ BEGIN
 END
 $$;
 
--- One transaction per slice. On lock contention only this slice is rolled
--- back, so other queues and retention stages can still make progress.
+-- One transaction per slice: lock contention rolls back only this slice.
 CREATE FUNCTION tammarpg._retention_slice(p_stage text,p_keep integer,p_ahead integer)
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
@@ -167,10 +166,11 @@ BEGIN
     IF p_history>0 THEN
         CALL tammarpg.maintain_s1_recent(p_history,p_batches,p_keep);
         IF all_modes THEN CALL tammarpg.clean_batch_history(p_history,p_keep); END IF;
-        IF EXISTS(SELECT FROM tammarpg.shared_event WHERE
-                  closed_at<=statement_timestamp()-make_interval(hours=>p_history))
-           OR EXISTS(SELECT FROM tammarpg.closed_frame WHERE
-                  closed_at<=statement_timestamp()-make_interval(hours=>p_history)) THEN
+        -- min(), not EXISTS: the generic plan can't see the cutoff, so EXISTS may scan every event.
+        IF (SELECT min(closed_at) FROM tammarpg.shared_event)
+               <=statement_timestamp()-make_interval(hours=>p_history)
+           OR (SELECT min(closed_at) FROM tammarpg.closed_frame)
+               <=statement_timestamp()-make_interval(hours=>p_history) THEN
             stop_at:=clock_timestamp()+interval '35 seconds';
             LOOP
                 n:=tammarpg._purge_consumer_history(10000,p_history);

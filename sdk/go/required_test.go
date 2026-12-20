@@ -83,7 +83,6 @@ func TestRequiredConsumersQuoteEveryName(t *testing.T) {
 	}
 }
 
-// A repeated set costs no allocation, and its parameter costs none in pgx.
 func TestRequiredConsumersReuseWithoutAllocating(t *testing.T) {
 	r := MustRequiredConsumers("billing", "audit")
 	if n := testing.AllocsPerRun(100, func() { MustRequiredConsumers("billing", "audit") }); n != 0 {
@@ -220,8 +219,7 @@ func sameType(int) string { return "job.a" }
 func tiny(i int) []byte   { return []byte(fmt.Sprint("p", i)) }
 func large(i int) []byte  { return bytes.Repeat([]byte{byte(i)}, 4096) }
 
-// The statements without required consumers are byte for byte those of
-// tammarpg 1.4, with the same argument count.
+// Each publish path has a plain statement and a required one with one extra argument.
 func TestRequiredConsumersUseSeparateStatements(t *testing.T) {
 	audit := MustRequiredConsumers("billing", "audit")
 	cases := []struct {
@@ -277,7 +275,6 @@ func TestRequiredConsumersUseSeparateStatements(t *testing.T) {
 	}
 }
 
-// Naming required consumers adds one prebuilt argument and no allocation.
 func TestRequiredPublishAllocatesLikePlain(t *testing.T) {
 	q, _ := recordingQueue(t, Options{Compression: CompressionOptions{Mode: DecodeOnly}})
 	ctx := context.Background()
@@ -383,8 +380,7 @@ func BenchmarkNewRequiredConsumersParallel(b *testing.B) {
 	})
 }
 
-// Every required publish encodes this parameter. The []string form was the
-// 1.5 draft; the literal is what publishes send now.
+// Compares a []string parameter with the prebuilt literal that publishes send.
 func BenchmarkRequiredParamEncode(b *testing.B) {
 	m := pgtype.NewMap()
 	desc := &pgconn.StatementDescription{ParamOIDs: []uint32{pgtype.TextArrayOID}}

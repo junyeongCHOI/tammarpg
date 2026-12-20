@@ -5,11 +5,9 @@ use std::sync::{PoisonError, RwLock};
 use crate::wire::Interval;
 use crate::*;
 
-// A topic's lane never changes, so the cache only needs a size bound. 65536
-// hash buckets hold 57344 entries; one more entry would double the table.
+// Lanes never change, so only size is bounded: 57344 entries fill 65536 buckets without growing.
 const CACHE_LIMIT: usize = 57344;
-// Recently used topics per thread, across every queue on that thread: two
-// ways in each of 64 sets, so three hot paths must share a set to evict.
+// Per-thread recent topics for every queue: a two-way cache of 64 sets.
 const RECENT_SETS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,9 +80,7 @@ struct Recent {
 }
 
 thread_local! {
-    // A lookup in the shared map writes its lock word, and under load that
-    // cache line bounces between cores. A hit here writes nothing shared.
-    // Allocated on a thread's first topic.
+    // A hit here skips the shared lock, whose cache line bounces between cores under load.
     static RECENT_TOPICS: RefCell<Vec<Recent>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -145,8 +141,7 @@ impl Topics {
             .copied()
     }
 
-    // A failed or cancelled query is not shared: the next waiting caller runs
-    // its own, one at a time, so a transient error costs one more query.
+    // A failed or cancelled query is not shared; the next waiter runs its own.
     async fn lane(&self, queue: &Queue, path: &str) -> Result<LaneId> {
         let set = recent_set(self.id, path);
         if let Some(lane) = self.recent(set, path) {
@@ -205,9 +200,8 @@ impl Topics {
     }
 }
 
-// Removes the shared load once its lane is cached, or once no caller still
-// waits on a failed or cancelled load. Every clone and release of the cell
-// happens under the loading lock, so the reference count is exact there.
+// Removes the shared load once cached, or once no caller waits on a failed one.
+// Cells are cloned and released only under the loading lock, so strong_count is exact.
 struct Load<'a> {
     topics: &'a Topics,
     path: &'a str,
@@ -233,14 +227,11 @@ impl Drop for Load<'_> {
     }
 }
 
-/// A topic path is ':'-separated nonempty segments without '*', spaces or
-/// controls, 1..=1024 UTF-8 bytes. A root prefix may also be ''.
 pub(crate) fn check_topic_path(path: &str, root: bool) -> Result<()> {
     if root && path.is_empty() {
         return Ok(());
     }
-    // The same character set as the SQL check under the C collation, where
-    // [:cntrl:] also covers C1 controls (U+0080..U+009F).
+    // Mirrors the SQL check under the C collation, where [:cntrl:] includes C1 controls.
     if path.len() > 1024
         || path.split(':').any(|segment| {
             segment.is_empty()
@@ -304,9 +295,8 @@ fn check_drop(options: &DropEventsOptions<'_>) -> Result<()> {
 }
 
 impl Queue {
-    /// The lane of a ':'-separated topic path, created on first use with every
-    /// matching subscription and inherited rule. Cached by this queue and its
-    /// clones, and concurrent first uses of one path share a single query.
+    /// The lane of a ':'-separated topic path, created with matching subscriptions and
+    /// rules on first use. Cached per queue and clones; concurrent first uses share one query.
     pub async fn topic(&self, path: &str) -> Result<LaneId> {
         self.topics.lane(self, path).await
     }

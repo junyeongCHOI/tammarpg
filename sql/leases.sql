@@ -78,8 +78,8 @@ BEGIN
     END IF;
     lease_end := tammarpg._deadline(cutoff, p_lease);
     IF p_limit = 1 THEN
-        -- Preserve the missing-lane error, including an otherwise empty poll.
-        -- The candidate lock keeps its expiration and ownership stable until commit.
+        -- STRICT on the lane keeps the missing-lane error on an empty poll.
+        -- The candidate lock keeps its expiry and ownership stable until commit.
         SELECT l.quota_keys, c.job_id, c.expires_at INTO STRICT keys, one_id, one_expiry
         FROM tammarpg.lane AS l LEFT JOIN LATERAL (
             SELECT j.job_id, j.expires_at FROM tammarpg.job AS j
@@ -109,8 +109,8 @@ BEGIN
     END IF;
     SELECT l.quota_keys INTO STRICT keys FROM tammarpg.lane AS l WHERE l.lane_id = p_lane FOR KEY SHARE OF l;
 
-    -- Lock candidates before touching quota. Empty polls do not acquire a global
-    -- counter lock. Each call acquires exactly one lane's sorted set of quota locks.
+    -- Lock candidates before quota, so empty polls take no counter lock.
+    -- Each call takes one lane's quota locks, in sorted order.
     SELECT array_agg(p.job_id ORDER BY p.visible_at, p.job_id) INTO ids
     FROM (
         SELECT j.job_id, j.visible_at FROM tammarpg.job AS j
@@ -121,8 +121,7 @@ BEGIN
     IF ids IS NULL THEN RETURN; END IF;
 
     IF cardinality(keys) = 0 THEN
-        -- Direct primary-key lookups avoid a generic UPDATE...FROM plan that
-        -- can compare a whole backlogged lane against each candidate in turn.
+        -- PK lookups: a generic UPDATE...FROM plan can rescan a backlogged lane per candidate.
         cutoff := clock_timestamp();
         lease_end := tammarpg._deadline(cutoff, p_lease);
         RETURN QUERY UPDATE tammarpg.job AS j SET visible_at = lease_end, lease_until = lease_end, generation = j.generation + 1
@@ -135,7 +134,7 @@ BEGIN
     PERFORM tammarpg.lock_quota_keys(keys);
     cutoff := clock_timestamp();
     lease_end := tammarpg._deadline(cutoff, p_lease);
-    -- Time can advance while a different lane holds a shared quota row.
+    -- Recheck expiry: time advances while waiting on a shared quota row.
     SELECT array_agg(u.id ORDER BY u.ord) INTO ids
     FROM unnest(ids) WITH ORDINALITY AS u(id, ord)
     JOIN tammarpg.job AS j ON j.lane_id = p_lane AND j.job_id = u.id
@@ -214,8 +213,8 @@ REVOKE ALL ON FUNCTION tammarpg._deadline(timestamptz, interval),
     tammarpg.ack_batch(bigint,bigint[],bigint[]), tammarpg.prune_expired(bigint,integer)
     FROM PUBLIC;
 
--- A pack shares one lane and expiry. ACK the returned range only after processing it.
--- After a crash, replay begins at the first unacknowledged offset.
+-- A pack shares one lane and expiry. ACK a returned range only after processing it;
+-- replay restarts at the first unacknowledged offset.
 
 CREATE TABLE tammarpg.pack_state (
     lane_id bigint NOT NULL REFERENCES tammarpg.lane,
@@ -295,8 +294,7 @@ BEGIN
       AND (s.expires_at IS NULL OR s.expires_at > cutoff)
     ORDER BY s.visible_at, s.pack_id LIMIT 1 FOR UPDATE SKIP LOCKED;
     IF NOT FOUND THEN RETURN; END IF;
-    -- After a lost lease, restart at the durable checkpoint. A smaller current
-    -- limit/quota may divide the replay into multiple ranges.
+    -- After a lost lease, replay from the checkpoint, possibly split over several ranges.
     wanted := least(p_limit,
         CASE WHEN chosen.issued_through > chosen.acked_through
              THEN chosen.issued_through ELSE chosen.item_count END - chosen.acked_through);
@@ -353,8 +351,8 @@ BEGIN
 END
 $$;
 
--- Drop an acknowledged prefix off the hot ACK path. Lock the same state row
--- as issue/ACK so its offset and the corresponding array version move together.
+-- Trims acknowledged prefixes off the ACK path, locking the state row as issue/ACK
+-- do so the offset and array move together.
 CREATE FUNCTION tammarpg.prune_pack_bodies(p_limit integer DEFAULT 500)
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE n integer;
@@ -404,8 +402,7 @@ REVOKE ALL ON FUNCTION tammarpg.enqueue_pack(bigint,text[],interval),
     tammarpg.claim_pack(bigint,integer,interval), tammarpg.ack_pack(bigint,bigint,bigint),
     tammarpg.prune_expired_packs(bigint,integer) FROM PUBLIC;
 
--- Optional single-message admission with bounded, per-lane permit reservations.
--- All participating lanes must use the same writer.
+-- Optional per-lane permit reservations for single-message claims; all lanes share one writer.
 
 CREATE TABLE tammarpg.lane_reserve (
     lane_id bigint PRIMARY KEY REFERENCES tammarpg.lane ON DELETE CASCADE,
@@ -416,14 +413,11 @@ CREATE TABLE tammarpg.lane_reserve (
     valid_until timestamptz
 ) WITH (fillfactor = 70);
 
--- Only the holder of this lane's row lock writes a denial. It commits or
--- rolls back with the corresponding quota charge. While this timestamp is
--- in the future and no reservation remains, at least one dimension cannot
--- reopen. Key changes and reservation reconfiguration invalidate the cache.
+-- Negative cache, written only under the lane's row lock together with the quota charge.
+-- Until retry_at, some key cannot reopen; key or block changes clear it.
 ALTER TABLE tammarpg.lane_reserve ADD COLUMN retry_at timestamptz;
 
--- Administrative operations follow lane -> reserve order. A policy change
--- discards unused permits without adding them back to a shared counter.
+-- Lock order: lane, then reserve. A policy change discards unused permits without refunding.
 CREATE FUNCTION tammarpg._reset_reserve() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
@@ -444,8 +438,7 @@ BEGIN
     IF p_block_size IS NULL OR p_block_size NOT BETWEEN 1 AND 1024 THEN
         RAISE EXCEPTION 'reserve block size must be 1..1024' USING ERRCODE = '22023';
     END IF;
-    -- Serialize first provisioning with group policy changes. A newly
-    -- created cache cannot be missed by an in-progress pause or rate edit.
+    -- Serialize with group policy changes so a pause or rate edit cannot miss a new reserve.
     PERFORM pg_advisory_xact_lock(1634828657,7);
     SELECT l.quota_keys INTO STRICT keys FROM tammarpg.lane AS l WHERE l.lane_id = p_lane FOR NO KEY UPDATE;
     INSERT INTO tammarpg.lane_reserve(lane_id, block_size, quota_keys) VALUES(p_lane, p_block_size, keys)
@@ -455,8 +448,7 @@ BEGIN
 END
 $$;
 
--- Returns no rows for an unconfigured lane. Both queue modes lock their
--- candidate first and use the same reservation accounting in this transaction.
+-- Returns no rows for an unconfigured lane. Callers lock their candidate first.
 CREATE FUNCTION tammarpg._reserve_one(p_lane bigint, expiry timestamptz)
 RETURNS TABLE(allowed boolean, retry_at timestamptz, admitted_at timestamptz)
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
@@ -476,8 +468,6 @@ BEGIN
     IF cardinality(s.quota_keys) = 0 THEN
         allowed := true;
     ELSIF s.remaining > 0 AND t >= s.valid_from AND t < s.valid_until THEN
-        -- A live reservation never needs a global quota read. Check the TTL
-        -- after the row lock, even on a cache hit.
         UPDATE tammarpg.lane_reserve SET remaining = s.remaining - 1 WHERE lane_id = p_lane;
         allowed := true;
     ELSIF t < s.retry_at THEN
@@ -499,8 +489,7 @@ BEGIN
                 valid_until = NULL, retry_at = next_time WHERE lane_id = p_lane;
             retry_at := next_time;
         ELSE
-            -- The first permit is spent at the same instant used for TTL and
-            -- quota. Remaining permits are valid only in the intersection.
+            -- The first permit is spent now; the rest are valid only in the windows' intersection.
             SELECT max(q.window_start), min(q.window_start + make_interval(secs => q.window_seconds))
             INTO s.valid_from, s.valid_until FROM tammarpg.quota AS q WHERE q.quota_key = ANY(s.quota_keys);
             UPDATE tammarpg.lane_reserve SET remaining = n - 1, valid_from = s.valid_from,
@@ -551,8 +540,6 @@ REVOKE ALL ON TABLE tammarpg.lane_reserve FROM PUBLIC;
 REVOKE ALL ON FUNCTION tammarpg._reset_reserve(), tammarpg.configure_reserve(bigint,integer),
     tammarpg.claim_reserved(bigint,interval) FROM PUBLIC;
 
--- One completed job per ACK, and at most one next job.
-
 CREATE FUNCTION tammarpg.ack_and_claim(
     p_lane bigint,
     p_done_id bigint,
@@ -574,8 +561,7 @@ BEGIN
 
     acknowledged := tammarpg.ack(p_lane, p_done_id, p_done_generation);
     IF acknowledged THEN
-        -- Both changes commit together. A replay of an already committed call
-        -- must not claim a second item. An unseen lease can expire and be reissued.
+        -- A replayed call fails the ACK and claims nothing; a lost lease expires and is reissued.
         SELECT c.job_id, c.generation, c.payload, c.expires_at, c.lease_until
         INTO job_id, generation, payload, expires_at, lease_until
         FROM tammarpg.claim(p_lane, 1, p_lease) AS c;

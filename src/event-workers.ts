@@ -6,7 +6,7 @@ import { runPool, type WorkerPoolOptions } from './workers.js';
 
 export interface EventLanePage {
   readonly lanes: LaneId[];
-  /** Null marks the end of a scan. An intermediate page may have no matches. */
+  /** Null at the end of a scan; an intermediate page may be empty. */
   readonly next: bigint | null;
   /** Per lane, or null while every lane has the default weight 1. */
   readonly weights?: readonly number[] | null;
@@ -19,11 +19,7 @@ export interface EventWorkerOptions extends WorkerPoolOptions, ProcessEventsOpti
   burst?: number;
 }
 
-/**
- * One shared page and a bounded number of active lanes per process.
- * Each processEvents call independently rechecks policy and claims rows.
- * Run maintenance to turn timed-out deliveries into retries or dead letters.
- */
+/** Timed-out deliveries become retries or dead letters only when maintenance runs. */
 export async function runEventWorkers(
   queue: Pick<Queue, 'readyEventLanes' | 'processEvents'>,
   group: string,
@@ -57,19 +53,17 @@ export async function runEventWorkers(
     if (lane === undefined) {
       while (cursor >= page.lanes.length) {
         if (performance.now() < idleUntil) return 0;
-        // Coalesce simultaneous reads. A peer may take the last available
-        // lane while this slot waits, in which case advance the shared cursor.
+        // Coalesce concurrent refills; a peer may take the last lane meanwhile, so loop.
         loading ??= refill(stopped).finally(() => { loading = undefined; });
         await loading;
         if (stopped() || !page.lanes.length) return 0;
         if (singlePage) break;
       }
-      // Only share a short page if the entire scan fits. Claims use SKIP LOCKED.
+      // Slots share lanes only when one page covers the scan; claims use SKIP LOCKED.
       const index = cursor++ % page.lanes.length;
       lane = page.lanes[index];
       active[slot] = lane;
-      // SQL keeps weights in 1..1000. Anything else from a server counts as 1,
-      // so a turn always ends.
+      // SQL bounds weights to 1..1000; treat anything else as 1 so turns always end.
       const weight = page.weights?.[index];
       remaining[slot] = burst * (Number.isInteger(weight) && weight! > 1 ? weight! : 1);
     }

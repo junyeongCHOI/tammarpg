@@ -1,5 +1,4 @@
-// The producer owns each checked-out client until all Sync replies arrive.
-// Only the version-pinned pg.Query transport is used for framing and decoding.
+// A publisher holds its client until all Sync replies arrive; relies on pinned pg.Query internals.
 import { createRequire } from 'node:module';
 import pg from 'pg';
 
@@ -100,8 +99,7 @@ class Publisher {
         const rejected = entry.query.submit(c.connection) as unknown;
         if (rejected || entry.error) throw rejected ?? entry.error;
         entry.query.submit = submitted;
-        // Bind has copied the parameters. Keep only the decoder and callbacks
-        // while PostgreSQL processes the already serialized request.
+        // Bind already serialized the values; drop them while awaiting the reply.
         entry.query.values = undefined;
         if (this.sent.length === 1) this.activate(c);
       }
@@ -111,7 +109,7 @@ class Publisher {
   }
 
   private activate(c: WireClient) {
-    // The request is already on the wire. Activate only its response decoder.
+    // Already on the wire; this only activates the response decoder.
     c.query(this.sent[0].query);
     if (this.timer) this.timer.refresh();
     else this.timer = setTimeout(() => this.fail(new Error('Publisher response timeout, commit status unknown')),
@@ -172,7 +170,7 @@ class Publisher {
   }
 }
 
-/** Internal producer transport. Each request gets a separate autocommit. */
+/** Producer transport; each request commits separately. */
 export class Pipeline {
   private readonly publishers: Publisher[];
   private closing?: Promise<void>;
@@ -203,8 +201,7 @@ export class Pipeline {
   }
 }
 
-// Gate one hot lane before pool checkout. Other lanes and administration can still
-// use the rest of the pool. Every operation keeps its own statement and commit.
+// Per-key gate before pool checkout, so one hot lane can't take the whole pool.
 export class SingleQueries {
   private readonly keys = new Map<string, { active: number; waiting: Set<() => void> }>();
   private drained?: () => void;

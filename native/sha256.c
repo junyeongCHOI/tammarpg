@@ -32,7 +32,7 @@ static napi_value hash_batch(napi_env env, napi_callback_info info) {
       !space || space > 36000 || space % 36) goto invalid;
   if ((uintptr_t)src < (uintptr_t)dst + space && (uintptr_t)dst < (uintptr_t)src + left) goto invalid;
 #ifndef __APPLE__
-  // Fetch the provider once per batch, using the process's OpenSSL settings.
+  // Fetch once per batch so the process's OpenSSL config applies.
   sha256 = EVP_MD_fetch(NULL, "SHA256", NULL);
   if (!sha256) goto failed;
 #endif

@@ -329,8 +329,7 @@ impl Discovery {
                 return Ok(None);
             };
 
-            // Fetch only after every lane in the page was assigned or skipped.
-            // Active lanes remain reserved across subsequent scans.
+            // Fetch only once this page is used up; active lanes stay reserved across scans.
             let page = tokio::select! {
                 _ = stop.cancelled() => return Ok(None),
                 _ = queue.scope.stop.cancelled() => return Ok(None),

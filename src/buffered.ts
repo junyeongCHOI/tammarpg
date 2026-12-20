@@ -39,7 +39,7 @@ function positive(value: number, name: string): number {
   return value;
 }
 
-/** Bounded grouping of individual producer calls for a single lane. */
+/** Batches individual producer calls for one lane. */
 export class BufferedLane {
   private readonly maxItems: number;
   private readonly maxWaitMs: number;
@@ -66,7 +66,7 @@ export class BufferedLane {
     }
   }
 
-  /** Resolves after commit. Full queues reject before accepting another item. */
+  /** Resolves after commit; rejects immediately when capacity is full. */
   enqueue(eventId: string, payload: Buffer): Promise<boolean> {
     if (this.closing) return Promise.reject(new Error('Buffered lane closed'));
     if (!Buffer.isBuffer(payload)) return Promise.reject(new TypeError('Expected a Buffer payload'));
@@ -124,7 +124,7 @@ export class BufferedLane {
 
   private async commit(entries: Pending[], bytes: number, sent: Promise<number[]>): Promise<void> {
     try {
-      // DB returns original 1-based positions, including only newly inserted IDs.
+      // The DB returns 1-based positions of newly inserted IDs only.
       const positions = await sent;
       const inserted = new Uint8Array(entries.length);
       for (const position of positions) {
@@ -145,7 +145,7 @@ export class BufferedLane {
     }
   }
 
-  /** Flush pending sends and wait for every group already submitted. */
+  /** Sends queued items and waits for all in-flight sends. */
   async flush(): Promise<void> {
     this.dispatch();
     const results = await Promise.allSettled(this.sends);
@@ -153,7 +153,7 @@ export class BufferedLane {
     if (rejected.length) throw new AggregateError(rejected.map(r => r.reason), 'Buffered send failed');
   }
 
-  /** Pull at most one committed range. Runs the handler once for each item. */
+  /** Processes at most one committed range, calling the handler once per item. */
   async process(handler: Handler): Promise<number> {
     if (this.closing) throw new Error('Buffered lane closed');
     if (this.active) throw new Error('A receive is already in progress on this lane');
@@ -187,8 +187,7 @@ export class BufferedLane {
       if (!await this.transport.ackBlock(block)) throw new Error('Buffered range ACK rejected');
       return block.count;
     }
-    // Avoid overwriting a failure with a whole-range ACK. Settle the remaining
-    // items even if an earlier individual confirmation loses its response.
+    // Settle items one by one so a range ACK can't mask failures; continue past confirmation errors.
     const errors = Array.from(failures.values());
     for (let i = 0; i < block.count; i++) {
       const failure = failures.get(i);

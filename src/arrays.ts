@@ -52,8 +52,7 @@ export function eventTimestamps(values: readonly (Date | null)[]): Buffer {
   return complete(data, pos);
 }
 
-// A mutable or custom iterable can yield fewer bytes than its declared size.
-// Never hand unused bytes from allocUnsafe to the driver.
+// Inputs mutated mid-encode must not leak uninitialized allocUnsafe bytes to the driver.
 function complete(data: Buffer, written: number): Buffer {
   if (written !== data.length) throw new Error('Array changed during encoding');
   return data;
@@ -73,7 +72,7 @@ function arrayBuffer(count: number, byteLength: number, type: number, spare?: Bu
   return data;
 }
 
-/** Reserve a bytea[] header and element lengths for direct frame encoding. */
+/** Writes the header only; `bytes` excludes the 4-byte element lengths the caller writes. */
 export function byteaBuffer(count: number, bytes: number, spare?: Buffer): Buffer {
   return arrayBuffer(count, bytes, BYTEA, spare);
 }
@@ -95,7 +94,7 @@ export function byteaArray(values: readonly Buffer[], spare?: Buffer): Buffer {
   return complete(data, pos);
 }
 
-/** Hash original snapshots directly, independent of compression boundaries. */
+/** Hashes uncompressed bodies, so digests don't depend on frame boundaries. */
 export function bodyDigests(sources: readonly Buffer[], count: number, spare?: Buffer): Buffer {
   if (!Number.isInteger(count) || count < 1 || count > 1000) throw new RangeError('Expected 1..1000 bodies');
   const data = byteaBuffer(count, count * 32, spare);
@@ -138,7 +137,6 @@ export function textArray(values: readonly string[]): Buffer {
   return complete(data, pos);
 }
 
-// Decode UUID pairs directly into the wire buffer.
 const hexDigit = new Int8Array(128).fill(-1);
 for (let i = 0; i < 10; i++) hexDigit[48 + i] = i;
 for (let i = 0; i < 6; i++) hexDigit[65 + i] = hexDigit[97 + i] = 10 + i;
@@ -172,7 +170,7 @@ export function uuidArray(values: readonly string[]): Buffer {
     for (let i = 0; i < 16; i++) {
       const start = uuidOffsets[i];
       const high = hexDigit[value.charCodeAt(start)], low = hexDigit[value.charCodeAt(start + 1)];
-      // Non-ASCII code units index outside the table and return undefined.
+      // Code units past the table yield undefined, which fails >= 0.
       if (!(high >= 0 && low >= 0)) throw new TypeError('Expected a canonical UUID');
       data[pos++] = (high << 4) | low;
     }
@@ -180,16 +178,16 @@ export function uuidArray(values: readonly string[]): Buffer {
   return complete(data, pos);
 }
 
-/** A single issued range. Its body views share one backing buffer. */
+/** One issued range of a stored block. */
 export interface Block {
   readonly blockId: string;
-  /** Zero-based offset of this range inside the original block. */
+  /** Zero-based offset of this range within the block. */
   readonly first: number;
   readonly receipt: string;
   readonly count: number;
   readonly expiresAt: Date | null;
   readonly ackDueAt: Date;
-  /** Index relative to this range, starting at zero. */
+  /** Zero-based index within this range. */
   body(index: number): Buffer;
 }
 
@@ -228,7 +226,7 @@ function offsets(count: number, data: Buffer, prefix = 0): Uint32Array {
   return starts;
 }
 
-// An exported item must not keep a whole decoded frame or a range alive.
+// Copy so a returned body doesn't retain the whole frame or range.
 function copyBody(data: Buffer, start: number, end: number): Buffer {
   const result = Buffer.allocUnsafe(end - start);
   data.copy(result, 0, start, end);
@@ -252,11 +250,11 @@ export function decodeBlock(
 export interface ScheduledBlock extends Block {
   readonly scheduledAt: Date;
   readonly shard: number;
-  /** Null for immutable fixed blocks, where (blockId, first + index) is the key. */
+  /** Null for fixed blocks, keyed by (blockId, first + index). */
   eventId(index: number): string | null;
 }
 
-// Fill a fixed-width UUID synchronously. The returned string owns its bytes.
+// Shared scratch; safe because toString copies.
 const uuidText = Buffer.from('00000000-0000-0000-0000-000000000000');
 const hexChars = Buffer.from('0123456789abcdef');
 
@@ -290,7 +288,7 @@ export function decodeScheduledBlock(
   };
 }
 
-/** Single scheduled row has a fixed 16-byte UUID prefix and no array framing. */
+/** A single scheduled row: 16-byte UUID prefix, no array framing. */
 export function decodeSolo(
   blockId: string, first: number, receipt: string, count: number, data: Buffer,
   expiresAt: Date | null, ackDueAt: Date, scheduledAt: Date, shard: number
@@ -305,7 +303,6 @@ export function decodeSolo(
   };
 }
 
-/** Copy consecutive elements including their original length words. */
 export function bodyRange(source: Buffer, offset: number, count: number, limit: number, scratch?: Buffer): Buffer | null {
   let end = offset;
   for (let i = 0; i < count; i++) end = bodyEnd(source, end, 0);
@@ -316,7 +313,7 @@ export function bodyRange(source: Buffer, offset: number, count: number, limit: 
   return data;
 }
 
-/** Keep internal views only until the payloads leave the decoder. */
+/** Copies only if all `count` bodies are delivered; otherwise returns views callers must not retain. */
 export function unpackBodies(data: Buffer, framed = false, delivered = 0): Buffer[] {
   if (data.length < HEADER || data.readInt32BE(16) !== 1) throw new Error('Invalid array bounds');
   const count = data.readInt32BE(12);

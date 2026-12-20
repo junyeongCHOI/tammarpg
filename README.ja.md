@@ -21,7 +21,7 @@ tammarpg は Node.js、Bun、Go、Python、Rust で使える PostgreSQL ジョ�
 PostgreSQL 15 以上と Node.js が必要です。Node.js は 22 系なら 22.15 以上、それ以外は 23.8 以上に対応しています。書き込み先の `PGHOST`、`PGPORT`、`PGUSER` を設定し、Node.js プロジェクト内でデータベース所有者として一度だけ実行します。レーン（lane）は番号で識別するキューです。以下のコマンドで 42 番のキューを作成します。
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.5.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.5.1
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql

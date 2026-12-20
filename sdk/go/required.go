@@ -7,35 +7,24 @@ import (
 	"sync"
 )
 
-// RequiredConsumers names up to 64 consumers that must each receive an event,
-// whatever their filters, including a name that has not registered on the lane
-// yet. Its copy waits, payload included, until CreateConsumerGroup or
-// CreateSubscription adopts the name.
-//
-// Build a set once with NewRequiredConsumers and reuse it. Validation, sorting
-// and deduplication happen there, never per publish, and equal sets usually
-// share one value, so their events share automatic batches. Compare sets with
-// Equal: == also tells apart equal sets built before and after the shared
-// table was reset. The zero value names no consumers and publishes exactly as
-// before.
+// RequiredConsumers names up to 64 consumers that must each receive an event
+// regardless of filters. A copy for a name not yet on the lane waits until
+// CreateConsumerGroup or CreateSubscription adopts it. Build a set once with
+// NewRequiredConsumers, reuse it, and compare sets with Equal, not ==. The zero
+// value names no consumers.
 type RequiredConsumers struct{ set *requiredSet }
 
 type requiredSet struct {
-	// literal is the canonical text[] literal: the distinct names sorted by
-	// byte, each double-quoted with '"' and '\' escaped. Distinct sets have
-	// distinct literals, so it is also the cache key.
+	// Canonical text[] literal of the sorted distinct names, also the cache key.
 	literal string
-	// param is literal, boxed once. pgx sends a string argument in text
-	// format as is, so a publish neither allocates nor encodes the array.
+	// literal boxed once; pgx sends strings as text, skipping array encoding.
 	param any
 	count int
 }
 
 const (
 	maxRequiredConsumers = 64
-	// Distinct sets are few in practice. After a reset, an equal set built
-	// again gets a new value, which only keeps it out of older batches. The
-	// byte budget bounds the table at about 2 MiB even for 64 long names.
+	// A full table resets; equal sets rebuilt afterwards only miss older batches.
 	requiredCacheLimit = 4096
 	requiredCacheBytes = 1 << 20
 )
@@ -70,8 +59,7 @@ func NewRequiredConsumers(names ...string) (RequiredConsumers, error) {
 	}
 	var space [256]byte
 	literal := appendTextArray(space[:0], sorted)
-	// A hit skips validation: the literal encodes the names injectively, and
-	// only validated sets enter the table.
+	// A hit skips validation: literals are injective and only validated sets are cached.
 	requiredSets.RLock()
 	set := requiredSets.sets[string(literal)]
 	requiredSets.RUnlock()
@@ -130,8 +118,7 @@ func appendTextArray(dst []byte, names []string) []byte {
 	return append(dst, '}')
 }
 
-// MustRequiredConsumers is NewRequiredConsumers for package-level sets. It
-// panics on an invalid name.
+// MustRequiredConsumers is like NewRequiredConsumers but panics on error.
 func MustRequiredConsumers(names ...string) RequiredConsumers {
 	r, err := NewRequiredConsumers(names...)
 	if err != nil {

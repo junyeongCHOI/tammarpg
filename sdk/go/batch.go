@@ -27,8 +27,7 @@ const (
 	bufferedSend
 )
 
-// The map hashes and compares typ, then lane through scheduled as one
-// padding-free run of memory. Keep the string first and the bytes last.
+// Keep the string first and the bytes last so the map hashes one padding-free run.
 type bucketKey struct {
 	typ  string
 	lane int64
@@ -43,7 +42,7 @@ type bucketKey struct {
 type bucket struct {
 	bucketKey
 	events       []Event
-	slab         *[]Event // Returns events' storage to eventSlabs.
+	slab         *[]Event
 	texts        []string
 	size, charge int
 	ids          map[UUID]struct{}
@@ -54,8 +53,7 @@ type bucket struct {
 	err          error
 }
 
-// A bucket's event slice and duplicate set are dead once its write starts.
-// Recycling them lets steady traffic batch without growing either.
+// Reuse each bucket's event slice and duplicate set after its write.
 var (
 	eventSlabs = sync.Pool{New: func() any { return new([]Event) }}
 	idSets     = sync.Pool{New: func() any { return make(map[UUID]struct{}) }}
@@ -180,8 +178,7 @@ func (b *batcher) push(ctx context.Context, kind sendKind, lane int64, ttl time.
 	case index == 0:
 		group.timer = time.AfterFunc(b.MaxWait, func() { b.commitPending(group, false) })
 	case combine && len(group.events)%frameMembers == 0 && !group.checking:
-		// Let waiting submissions share the write without splitting a frame.
-		// The original timer still bounds the wait for a partial frame.
+		// Let waiting submissions join whole frames; the timer bounds a partial one.
 		group.checking = true
 		if b.count > frameMembers {
 			go func() {

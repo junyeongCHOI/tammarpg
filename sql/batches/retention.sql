@@ -1,5 +1,4 @@
--- All administrative calls run as the owner, in separate READ COMMITTED
--- transactions. Copy only issued and unresolved items, never the ACK history.
+-- Admin calls run as the owner in separate READ COMMITTED transactions.
 CREATE FUNCTION tammarpg.retire_ttl_hour(p_keep_hours integer, p_limit integer DEFAULT 500)
 RETURNS TABLE(starts_at timestamptz, preserved integer, dropped boolean, bytes_released bigint)
 LANGUAGE plpgsql SET search_path = pg_catalog,pg_temp SET TimeZone = 'UTC' SET lock_timeout='15ms' AS $$
@@ -27,9 +26,8 @@ BEGIN
         dropped := false;
         bytes_released := 0;
         BEGIN
-            -- In-flight and failed messages retain their original receipts. Under
-            -- concurrent ACK the locked row either disappears from this predicate
-            -- or ACK runs after the archive operation and clears the inline body.
+            -- Receipts are kept. A concurrent ACK either drops the row from this
+            -- predicate or runs after the archive and clears the inline body.
             WITH todo AS MATERIALIZED (
                 SELECT j.event_id,j.expires_at FROM tammarpg.once_job j WHERE j.hourly
                 AND j.receipt IS NOT NULL AND j.acked_at IS NULL
@@ -82,8 +80,7 @@ BEGIN
     END LOOP;
 END
 $$;
--- Out-of-coverage TTLs have inline bodies. Touch
--- only those rows, never all the historical ownership or hourly records.
+-- TTLs outside prepared hours keep inline bodies; touch only those rows.
 CREATE FUNCTION tammarpg.prune_inline_ttl(p_keep_hours integer,p_limit integer DEFAULT 500)
 RETURNS integer LANGUAGE plpgsql SET search_path = pg_catalog,pg_temp AS $$
 DECLARE
@@ -196,8 +193,7 @@ BEGIN
 END
 $$;
 
--- An hour can contain both permanent pending work and expired siblings.
--- Retire those siblings individually while keeping unresolved issue offsets.
+-- Retire expired siblings in hours pinned by TTL-free work, keeping unresolved issue offsets.
 CREATE FUNCTION tammarpg.prune_scheduled_ttl(p_keep_hours integer,p_limit integer DEFAULT 256)
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' AS $$
 DECLARE cutoff timestamptz; n integer;
@@ -229,11 +225,9 @@ END
 $$;
 REVOKE ALL ON FUNCTION tammarpg.prune_block_bodies(integer),tammarpg.prune_scheduled_ttl(integer,integer) FROM PUBLIC;
 
--- Payload cleanup never makes work eligible. Run in short, autocommitted
--- READ COMMITTED calls on the writer. Lifetime of ownership is independent.
+-- Payload cleanup never makes work eligible.
 
--- Only expired, undelivered state rows need this change. It removes an old
--- prefix from the two due indexes without deleting any payload or receipt.
+-- Drops expired undelivered rows from the due indexes; no payload or receipt is deleted.
 CREATE FUNCTION tammarpg.expire_schedule_index(p_limit integer DEFAULT 5000)
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE
@@ -254,8 +248,7 @@ BEGIN
 END
 $$;
 
--- Skip a bucket with live undelivered jobs, even if only one slot remains.
--- A TTL-free backlog holds its own hour open, never subsequent hours.
+-- An hour with live undelivered jobs is skipped; a TTL-free backlog holds only its own hour.
 CREATE FUNCTION tammarpg.retire_schedule_hour(p_keep_hours integer,p_limit integer DEFAULT 500)
 RETURNS TABLE(starts_at timestamptz,preserved integer,dropped boolean,bytes_released bigint)
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' SET lock_timeout='15ms' AS $$
@@ -340,26 +333,22 @@ END
 $$;
 REVOKE ALL ON FUNCTION tammarpg.expire_schedule_index(integer),tammarpg.retire_schedule_hour(integer,integer) FROM PUBLIC;
 
--- Optional full-schema history maintenance. No trigger on enqueue, claim or ACK.
--- Every successful once_job ACK has its own time. A block allows late ACKs and
--- has no such timestamp, so start its protection at the first *observation* of
--- a complete block, never at the issue time or the (possibly earlier) timeout.
+-- Blocks allow late ACKs and have no ACK time, so their history window starts when a
+-- complete block is first observed, never at issue or timeout.
 
 CREATE INDEX once_ack_history ON tammarpg.once_job(acked_at) WHERE acked_at IS NOT NULL;
--- The original once_expiry index already covers never-issued singles.
+-- once_expiry already covers never-issued singles.
 CREATE INDEX block_history_pending ON tammarpg.once_block
     ((CASE WHEN next_offset=item_count THEN '-infinity'::timestamptz ELSE expires_at END))
     WHERE history_at IS NULL AND next_offset>0 AND next_offset=ack_count AND (next_offset=item_count OR expires_at IS NOT NULL);
--- A never-issued expiration has a known finish time. Directly index it
--- alongside observed completions to avoid rewriting an expiring row.
+-- Never-issued expirations are indexed by their known end, so expiring rows are not rewritten.
 CREATE INDEX block_history_closed ON tammarpg.once_block
     (coalesce(history_at,greatest(created_at,expires_at)))
     WHERE history_at IS NOT NULL OR (next_offset=0 AND expires_at IS NOT NULL);
 -- All UUIDs in an automatic batch are retired in the same transaction.
 CREATE INDEX buffered_event_owner ON tammarpg.buffered_event(block_id);
 
--- Use only small, separately committed calls by the maintenance role. Never
--- treat failed or unconfirmed deliveries as complete, including late ACKs.
+-- Small, separately committed calls only. Failed or unconfirmed deliveries never count as complete.
 CREATE FUNCTION tammarpg.prune_batch_history(
     p_history_hours integer DEFAULT 24, p_keep_hours integer DEFAULT 1, p_limit integer DEFAULT 5000
 ) RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' AS $$
@@ -406,8 +395,7 @@ BEGIN
     )
     SELECT count(*),array_agg(event_id) FILTER (WHERE hourly),array_agg(expires_at) FILTER (WHERE hourly)
     INTO n,hr_ids,hr_times FROM gone;
-    -- Ordinarily the whole payload hour was already dropped. Only visit the
-    -- payload parent when a due hour still exists, e.g. after a cron outage.
+    -- Visit payloads only if a due hour survives (e.g. a cron outage); usually it is dropped.
     IF hr_ids IS NOT NULL AND EXISTS (
         SELECT FROM tammarpg.ttl_hour h WHERE h.starts_at<body_cutoff
         AND h.starts_at IN (SELECT date_trunc('hour',x) FROM unnest(hr_times) x)
@@ -416,8 +404,7 @@ BEGIN
         WHERE p.expires_at=v.expiry AND p.id=v.id AND NOT p.is_block;
     END IF;
 
-    -- Stage only complete blocks or blocks whose unissued suffix has expired.
-    -- The lock ensures that an in-progress claim or ACK wins or is skipped.
+    -- The row lock makes an in-progress claim or ACK either win or be skipped.
     WITH eligible AS MATERIALIZED (
         SELECT b.ctid AS pos FROM tammarpg.once_block b
         WHERE b.history_at IS NULL AND b.next_offset>0 AND b.next_offset=b.ack_count
@@ -431,8 +418,7 @@ BEGIN
     GET DIAGNOSTICS m=ROW_COUNT;
     n:=n+m;
 
-    -- Bound the work by individual messages, not just blocks. Keep all the
-    -- receipts for a range together even when it exceeds the remaining slice.
+    -- Bound work by messages, not blocks, but never split a range's receipts.
     hr_ids:=NULL;
     hr_times:=NULL;
     FOR r IN SELECT b.block_id,b.item_count,b.buffered,b.hourly,b.scheduled_at,b.expires_at,b.trimmed
@@ -461,8 +447,7 @@ BEGIN
         EXIT WHEN items>=p_limit;
     END LOOP;
     IF ids IS NULL THEN RETURN n; END IF;
-    -- A different non-expiring message can pin a scheduled hour indefinitely.
-    -- Remove only these completed bodies, before allowing the same IDs again.
+    -- A TTL-free message can pin a scheduled hour; delete these bodies before their IDs are reused.
     IF scheduled_ids IS NOT NULL AND EXISTS (
         SELECT FROM tammarpg.schedule_hour h WHERE h.starts_at<body_cutoff
         AND h.starts_at IN (SELECT date_trunc('hour',x) FROM unnest(scheduled_times) x)

@@ -1,5 +1,4 @@
--- S1: one active record per external ID, optionally compacted after body retirement, one immutable binary body.
--- Both kinds of publication use the same ID domain. No block or item bitmap.
+-- S1: one record and one immutable body per external ID; both publish paths share the ID domain.
 CREATE TABLE tammarpg.s1_job (
     shard integer NOT NULL,
     lane_id bigint NOT NULL REFERENCES tammarpg.lane,
@@ -28,8 +27,7 @@ CREATE TABLE tammarpg.s1_job (
     CHECK (acked_at IS NULL OR (receipt IS NOT NULL AND failed_at IS NULL)),
     CHECK (failed_at IS NULL OR receipt IS NOT NULL)
 ) WITH (fillfactor=70);
--- Scheduling, eligibility and timeouts are based on DB time, never producer time.
--- Nothing in the indexes below changes on ACK. Finished rows stay out of the ready index.
+-- Scheduling, eligibility and timeouts use DB time, never producer time.
 
 CREATE INDEX s1_job_sleeping ON tammarpg.s1_job(lane_id) WHERE hibernated;
 CREATE INDEX s1_ready ON tammarpg.s1_job
@@ -40,17 +38,15 @@ CREATE INDEX s1_scheduled ON tammarpg.s1_job(lane_id,shard,scheduled_at)
 -- Expiry is global across lanes, shards, schedules and cold routes.
 CREATE INDEX s1_pending_expiry ON tammarpg.s1_job(expires_at)
     WHERE expires_at IS NOT NULL AND receipt IS NULL AND NOT expired AND NOT trimmed;
--- Usually a prepared expiry hour can retire the whole body table. Index only
--- acknowledgments whose bodies would otherwise wait for a later expiry hour.
--- date_trunc(text,timestamptz,text) is only STABLE before PostgreSQL 16, so
--- compare UTC wall-clock hours with the IMMUTABLE timezone() form instead.
+-- Only acks whose bodies would otherwise wait for a later expiry hour. Uses timezone()
+-- because date_trunc(text,timestamptz,text) is only STABLE before PostgreSQL 16.
 CREATE INDEX s1_future_body ON tammarpg.s1_job(acked_at)
     WHERE slot<>'infinity' AND NOT trimmed
       AND date_trunc('hour',timezone('UTC',slot))>date_trunc('hour',timezone('UTC',acked_at));
 CREATE INDEX s1_unordered_closed ON tammarpg.s1_job
     (greatest(created_at,coalesce(acked_at,expires_at))) WHERE unordered_v7;
 CREATE INDEX s1_retention ON tammarpg.s1_job USING brin(slot) WITH(pages_per_range=32);
--- Unprepared hours and TTL-free traffic alone need individual pruning.
+-- Only unprepared hours and TTL-free jobs need individual pruning.
 CREATE INDEX s1_cold_jobs ON tammarpg.s1_job (event_id)
     WHERE slot='infinity' AND NOT trimmed;
 CREATE TABLE tammarpg.s1_body(
@@ -67,8 +63,8 @@ CREATE TABLE tammarpg.s1_hour(
 );
 REVOKE ALL ON TABLE tammarpg.s1_job,tammarpg.s1_body,tammarpg.s1_hour,tammarpg.s1_cold FROM PUBLIC;
 
--- Administrative functions. Run independently, autocommit, on the writer.
--- One partition per UTC expiry hour for both immediate and scheduled jobs.
+-- Admin functions: run alone, autocommit, on the writer.
+-- One body partition per UTC expiry hour.
 
 CREATE FUNCTION tammarpg.prepare_s1_hours(
     p_start timestamptz DEFAULT clock_timestamp(), p_hours integer DEFAULT 6
@@ -144,8 +140,7 @@ BEGIN
         bytes_released := 0;
 
         BEGIN
-            -- Copy only issued, unresolved bodies. A concurrent ACK either wins
-            -- before the copy or clears the archived body afterwards.
+            -- A concurrent ACK either wins before the copy or clears the archived body after.
             WITH todo AS MATERIALIZED (
                 SELECT j.shard,j.event_id,j.slot FROM tammarpg.s1_job j
                 WHERE j.slot>=h.starts_at AND j.slot<hi AND j.receipt IS NOT NULL
@@ -159,8 +154,7 @@ BEGIN
             GET DIAGNOSTICS preserved=ROW_COUNT;
             IF preserved>0 THEN RETURN NEXT; RETURN; END IF;
 
-            -- Finalize abandoned ready entries without touching ACKed history.
-            -- A worker that already locked such an entry prevents DROP below.
+            -- Finalize abandoned ready entries; a worker that locked one blocks the DROP below.
             WITH stale AS MATERIALIZED (
                 SELECT j.shard,j.event_id FROM tammarpg.s1_job j
                 WHERE j.slot>=h.starts_at AND j.slot<hi AND j.receipt IS NULL AND NOT j.expired
@@ -196,8 +190,8 @@ BEGIN
 END
 $$;
 
--- Only out-of-coverage and TTL-free jobs use this branch. A TTL-free
--- unresolved body never expires. Confirmed bodies respect the grace period.
+-- Unprepared hours and TTL-free jobs only. A TTL-free unresolved body never
+-- expires; acked bodies wait out the grace period.
 CREATE FUNCTION tammarpg.prune_s1_cold(p_keep_hours integer,p_limit integer DEFAULT 500)
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE
@@ -226,8 +220,7 @@ BEGIN
 END
 $$;
 
--- Bodies with a much later partition expiry can go once the ACK grace
--- ends, independently of the retained replay key and receipt.
+-- Bodies in a later expiry hour go once the ACK grace ends; the replay key and receipt stay.
 CREATE FUNCTION tammarpg.prune_s1_future_bodies(p_keep_hours integer,p_limit integer)
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE cutoff timestamptz; n integer;
@@ -258,10 +251,8 @@ REVOKE ALL ON FUNCTION tammarpg.prepare_s1_hours(timestamptz,integer),
     tammarpg.retire_s1_hour(integer,integer),tammarpg.prune_s1_cold(integer,integer) FROM PUBLIC;
 SELECT tammarpg.prepare_s1_hours();
 
--- No scheduled task is installed. Each maintenance run can compact closed
--- records and retire a whole UTC hour (default protection: 24 complete hours).
--- The active PK serializes all writers. A new writer must also check every
--- applicable history partition AFTER winning the active PK (see s1_put).
+-- The active PK serializes writers. After winning it, a writer must also check
+-- every applicable history partition (see s1_put).
 CREATE TABLE tammarpg.s1_recent (
     event_id uuid NOT NULL,
     receipt uuid,
@@ -285,7 +276,7 @@ CREATE TABLE tammarpg.s1_floor (
 INSERT INTO tammarpg.s1_floor DEFAULT VALUES;
 REVOKE ALL ON TABLE tammarpg.s1_floor FROM PUBLIC;
 
--- Decode the leading 48 bits directly. -1 means an ID without an RFC v7 timestamp.
+-- Leading 48-bit milliseconds of a v7 ID, else -1.
 CREATE FUNCTION tammarpg._s1_id_ms(p_id uuid)
 RETURNS bigint LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
     SELECT CASE WHEN pg_catalog.get_byte(pg_catalog.uuid_send(p_id),6) >> 4 = 7
@@ -298,8 +289,7 @@ RETURNS bigint LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
            | pg_catalog.get_byte(pg_catalog.uuid_send(p_id),5)::bigint
         ELSE -1::bigint END
 $$;
--- Generate once per logical message and persist before the first attempt.
--- Keep 74 random bits and the RFC variant; use actual UTC Unix milliseconds.
+-- Generate once per logical message and persist it before the first attempt.
 CREATE FUNCTION tammarpg.s1_new_id()
 RETURNS uuid LANGUAGE sql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
     WITH seed AS MATERIALIZED (SELECT uuid_send(gen_random_uuid()) AS r)
@@ -310,8 +300,7 @@ RETURNS uuid LANGUAGE sql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
 $$;
 REVOKE ALL ON FUNCTION tammarpg.s1_new_id() FROM PUBLIC;
 
--- The BRIN index covers retired finite slots. This index lets compaction also
--- find bodies trimmed individually in either storage path.
+-- Lets compaction find individually trimmed bodies, which the BRIN index misses.
 CREATE INDEX s1_body_trimmed ON tammarpg.s1_job(slot)
     WHERE trimmed;
 

@@ -9,7 +9,7 @@ const count = 128;
 const batch = 64;
 const eventType = 'interop.binary';
 const retainedIndex = 47;
-// Consumers that must receive every event even though they register later.
+// Consumers that register later yet must receive every event.
 const required = process.env.TAMMARPG_INTEROP_REQUIRED?.split(',');
 
 function eventId(i) {
@@ -31,8 +31,7 @@ const queue = new Queue({
 try {
   if (mode === 'prepare-compaction') {
     const items = Array.from({ length: batch }, (_, i) => {
-      // Repeat independent random chunks so the frame compresses well but
-      // removing 63 bodies frees substantially more than the frame header.
+      // Repeated random chunks compress well, yet removing 63 bodies frees far more than the header.
       const chunk = randomBytes(2048);
       return {
         eventId: eventId(i),
@@ -61,7 +60,7 @@ try {
   } else if (mode === 'read') {
     const seen = new Set();
     while (seen.size < count) {
-      // Claim one member first to split one frame. Larger claims can keep the other intact.
+      // Claim one member first to split one frame; larger claims may keep the other intact.
       const items = await queue.consumeEvents(lane, group, seen.size ? batch : 1);
       assert(items.length > 0 && seen.size + items.length <= count);
       for (const item of items) {

@@ -1,6 +1,5 @@
 -- Only policy edits take the group administration lock.
 
--- Keep vetoes off the common path.
 CREATE INDEX lane_publish_veto ON tammarpg.lane(lane_id) WHERE NOT accepting;
 CREATE INDEX lane_groups_idx ON tammarpg.lane USING gin(quota_keys);
 
@@ -16,7 +15,6 @@ CREATE VIEW tammarpg.group_members AS
 SELECT l.lane_id,q.quota_key AS group_key FROM tammarpg.lane l
 JOIN tammarpg.quota q ON l.quota_keys @> ARRAY[q.quota_key] AND q.group_state IS NOT NULL;
 
--- Compute the publish veto per lane, including direct owner inserts.
 CREATE FUNCTION tammarpg._group_admin() RETURNS void
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
@@ -98,15 +96,13 @@ BEGIN
 END
 $$;
 
--- Refund shared credits only while their original quota windows remain valid.
 DO $view$
 DECLARE ddl text:='CREATE VIEW tammarpg._group_balances AS
     SELECT lane_id,quota_keys,remaining,valid_from,valid_until FROM tammarpg.scale_credit';
     routes text:='CREATE VIEW tammarpg._group_routes AS
         SELECT lane_id,quota_keys FROM tammarpg.scale_credit WHERE shard=0';
 BEGIN
-    -- configure_scale provisions all 16 shards together. One representative
-    -- per configured lane also covers an empty cache racing its first refill.
+    -- configure_scale provisions all 16 shards together, so shard 0 represents each lane.
     CREATE INDEX IF NOT EXISTS scale_credit_groups ON tammarpg.scale_credit USING gin(quota_keys) WHERE shard=0;
     IF to_regclass('tammarpg.lane_reserve') IS NOT NULL THEN
         CREATE INDEX IF NOT EXISTS lane_reserve_groups ON tammarpg.lane_reserve USING gin(quota_keys);
@@ -131,8 +127,7 @@ BEGIN
     PERFORM FROM tammarpg.scale_credit c WHERE c.lane_id=ANY(ids)
         ORDER BY c.lane_id,c.shard FOR NO KEY UPDATE;
     IF EXISTS(SELECT FROM tammarpg._group_balances WHERE lane_id=ANY(ids) AND remaining>0) THEN
-        -- Lock all lanes sharing the refunded quotas before the counters.
-        -- Otherwise a concurrent denial could restore a stale retry_at.
+        -- Lock peer lanes before the counters, or a denial could restore a stale retry_at.
         refund_keys:=ARRAY(SELECT DISTINCT unnest(b.quota_keys) FROM tammarpg._group_balances b
                            WHERE b.lane_id=ANY(ids) AND b.remaining>0);
         peers:=ARRAY(SELECT r.lane_id FROM tammarpg._group_routes r WHERE r.quota_keys && refund_keys
@@ -166,8 +161,7 @@ BEGIN
 END
 $$;
 
--- Keep ordinary quota dimensions, canonicalize group membership, and
--- invalidate local permits only on a real change. Do not rewrite messages.
+-- Settles local permits only on a real change; queued messages are not rewritten.
 CREATE FUNCTION tammarpg.set_lane_groups(p_lane bigint,p_groups text[]) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE old_keys text[]; new_keys text[];
@@ -209,8 +203,7 @@ LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
     SELECT tammarpg._edit_group(p_lane,p_key,false)
 $$;
 
--- The caller holds the group administration lock and has fenced all 16
--- slots before taking any ledger locks. Refund only the matching window.
+-- The caller holds the admin lock and has locked all 16 slots before any ledger lock.
 CREATE FUNCTION tammarpg._refund_group_credit(p_key text) RETURNS void
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE started timestamptz; refund bigint;
@@ -252,7 +245,6 @@ END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._refund_group_credit(text),tammarpg.configure_group_scale(text,integer) FROM PUBLIC;
 
--- One transaction for a state/rate change, including all pre-issued credit.
 CREATE FUNCTION tammarpg._change_group(p_key text,p_state text,p_capacity bigint,p_window interval)
 RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE
@@ -276,9 +268,8 @@ BEGIN
     IF policy.group_state='CANCELLED' THEN
         RAISE EXCEPTION 'group % is cancelled',p_key USING ERRCODE='55000';
     END IF;
-    -- Publishers lock the route, unbuffered claims lock the ledger,
-    -- prepaid claims lock their local caches. Fence only the relevant sets,
-    -- always in this order. A soft pause leaves the publish route open.
+    -- Publishers lock the route, unbuffered claims the ledger, prepaid claims their caches.
+    -- Fence only the relevant sets, in this order. A pause leaves publishing open.
     IF p_state IS NOT NULL AND
        (policy.group_state IN ('ACTIVE','PAUSED'))<>(p_state IN ('ACTIVE','PAUSED')) THEN
         PERFORM FROM tammarpg.lane l WHERE l.quota_keys @> ARRAY[p_key]

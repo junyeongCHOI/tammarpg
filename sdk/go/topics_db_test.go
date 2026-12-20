@@ -18,8 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Database tests run against TAMMARPG_TOPICS_DATABASE, a database name, with
-// the other connection settings taken from the PG* environment variables.
+// Database tests use the database named by TAMMARPG_TOPICS_DATABASE and PG* settings.
 func testPoolConfig(t *testing.T) *pgxpool.Config {
 	t.Helper()
 	name := os.Getenv("TAMMARPG_TOPICS_DATABASE")
@@ -164,8 +163,7 @@ func TestRequiredConsumersKeepEventsUntilRegistration(t *testing.T) {
 			if err != nil || n != 128 {
 				t.Fatalf("framed batch published %d: %v", n, err)
 			}
-			// Concurrent singles go through the batcher and its frames. The
-			// same names in another order are the same set.
+			// Concurrent singles use the batcher's frames; reordered names are the same set.
 			burst := eventsOf(128, sameType, func(i int) []byte { return bytes.Repeat([]byte{byte(i)}, 512) },
 				MustRequiredConsumers(c, b))
 			var wg sync.WaitGroup
@@ -514,8 +512,8 @@ func TestWeightedLanesTakeProportionallyLongerTurns(t *testing.T) {
 	}
 }
 
-// A role that may not call ready_event_turns stands in for a database from
-// before tammarpg 1.5. Grants change only the test database.
+// A role denied ready_event_turns stands in for an older database. Grants
+// change only the test database.
 func TestReadyEventLanesFallsBackWithoutWeights(t *testing.T) {
 	config := testPoolConfig(t)
 	q := openQueue(t, config, Options{})
@@ -558,10 +556,8 @@ func TestReadyEventLanesFallsBackWithoutWeights(t *testing.T) {
 	}
 }
 
-// Client checks fail fast on what the server rejects. Paths, limit prefixes
-// and drop filters match the SQL exactly. Names and patterns follow the other
-// SDKs, which also reject Unicode spaces and C1 controls, so there the client
-// may only be stricter.
+// Paths, limit prefixes and drop filters match the SQL checks exactly. Names
+// and patterns follow the other SDKs and may be stricter than the SQL.
 func TestClientChecksAgreeWithSQL(t *testing.T) {
 	q := openTestQueue(t, Options{})
 	ctx := testContext(t)

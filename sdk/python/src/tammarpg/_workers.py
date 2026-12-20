@@ -119,8 +119,7 @@ async def run_event_workers(
                     weights = page.weights
                     if weights and index < len(weights):
                         weight = weights[index]
-                        # A missing, short or invalid list keeps the default of 1,
-                        # so the turn counter always reaches 0 and moves on.
+                        # Missing or invalid weights stay 1, so the turn counter still reaches 0.
                         if isinstance(weight, int) and weight > 1:
                             turns = burst * weight
                     return page.lanes[index], turns

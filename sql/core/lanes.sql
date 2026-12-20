@@ -6,7 +6,7 @@ CREATE TABLE tammarpg.lane (
     waking boolean NOT NULL DEFAULT false,
     hibernate_due timestamptz,
     hibernate_run timestamptz,
-    -- Batches a worker takes from this lane per turn, relative to other ready lanes.
+    -- Batches per worker turn, relative to other ready lanes.
     weight smallint NOT NULL DEFAULT 1 CHECK (weight BETWEEN 1 AND 1000)
 );
 
@@ -15,9 +15,7 @@ LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
     SELECT pg_catalog.get_byte(pg_catalog.sha256(pg_catalog.uuid_send(id)),0) & 15
 $$;
 
--- Internal receipts and batch IDs: 48-bit UTC milliseconds, then 74 random
--- bits (UUIDv7 layout). New B-tree keys land near the right edge instead of on
--- a random leaf, so a large index needs far fewer full-page images in WAL.
+-- UUIDv7 keeps B-tree inserts at the right edge, cutting full-page images in WAL.
 CREATE FUNCTION tammarpg._uuid7() RETURNS uuid
 LANGUAGE sql VOLATILE PARALLEL SAFE AS $$
     SELECT overlay(overlay(pg_catalog.gen_random_uuid()::text
@@ -59,7 +57,7 @@ CREATE TABLE tammarpg.quota (
     CHECK (used>=0 AND (group_state IS NOT NULL OR used<=capacity))
 ) WITH (fillfactor = 70);
 
--- Replaying setup must not reset counters or change a live policy.
+-- Idempotent: never resets counters or changes a live policy.
 CREATE FUNCTION tammarpg.set_quota(
     i_key text, i_window_seconds integer, i_capacity bigint
 ) RETURNS void
@@ -84,7 +82,7 @@ BEGIN
 END
 $$;
 
--- Always lock quota rows in bytewise order until the claim commits.
+-- Lock quota rows in bytewise order so concurrent claims cannot deadlock.
 CREATE FUNCTION tammarpg.lock_quota_keys(i_keys text[])
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
@@ -99,8 +97,7 @@ BEGIN
     PERFORM q.quota_key FROM tammarpg.quota AS q WHERE q.quota_key = ANY(i_keys)
     ORDER BY q.quota_key FOR NO KEY UPDATE;
     GET DIAGNOSTICS v_locked = ROW_COUNT;
-    -- The constrained unique primary key yields one row per distinct valid
-    -- key. Expand and classify the input array only when the count differs.
+    -- The PK yields one row per distinct valid key; validate input only on a mismatch.
     IF v_locked <> v_count THEN
         IF EXISTS (SELECT 1 FROM unnest(i_keys) AS k(value)
                    WHERE k.value IS NULL OR btrim(k.value) = '' OR octet_length(k.value) > 256) THEN
@@ -115,8 +112,8 @@ BEGIN
 END
 $$;
 
--- The caller locks all keys before sampling p_now for TTL and quota checks.
--- Charge the largest prefix all dimensions allow and return the next window.
+-- The caller locks all keys before sampling p_now.
+-- Charges the largest prefix every key allows and returns the next window.
 CREATE FUNCTION tammarpg._take_locked_quota_at(
     i_keys text[], i_wanted integer, p_now timestamptz
 )
@@ -147,7 +144,6 @@ BEGIN
     END IF;
     FOR v_quota IN SELECT * FROM tammarpg.quota AS q WHERE q.quota_key = ANY(i_keys)
     LOOP
-        -- Inspect the same locked tuple already needed for rate accounting.
         IF v_quota.group_state IS NOT NULL THEN
             IF v_quota.group_state NOT IN ('ACTIVE','DRAINING') THEN
                 granted:=0; retry_at:='infinity'; RETURN NEXT; RETURN;
@@ -155,7 +151,6 @@ BEGIN
                 granted:=0; retry_at:=v_quota.group_hold_until; RETURN NEXT; RETURN;
             END IF;
         END IF;
-        -- Reuse the window boundary while adjacent quotas have the same width.
         IF v_seconds IS DISTINCT FROM v_quota.window_seconds THEN
             IF v_seconds IS NOT NULL THEN v_uniform := false; END IF;
             v_seconds := v_quota.window_seconds;
@@ -164,7 +159,7 @@ BEGIN
         END IF;
         v_next := v_start + v_width;
         IF v_quota.window_start > v_start THEN
-            -- If the wall clock moves backwards, never reopen a past window.
+            -- Clock moved backwards: never reopen a past window.
             v_available := 0;
             v_next := v_quota.window_start;
             IF v_quota.used >= v_quota.capacity THEN
@@ -200,7 +195,6 @@ BEGIN
 END
 $$;
 
--- Compatibility for existing callers which don't record a dispatch timestamp.
 CREATE FUNCTION tammarpg._take_locked_quota(i_keys text[], i_wanted integer)
 RETURNS TABLE(granted integer, retry_at timestamptz)
 LANGUAGE sql SET search_path = pg_catalog AS $$

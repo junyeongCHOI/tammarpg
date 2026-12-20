@@ -183,8 +183,7 @@ func (p *publisher) loop() {
 	}
 }
 
-// Each Sync closes one implicit transaction. A rejected write cannot roll back
-// unrelated publications sharing the same socket.
+// Each publication gets its own Sync, so a rejected write cannot roll back the others.
 func (p *publisher) publish(ctx context.Context, batch []*publication) error {
 	conn, err := p.pool.Acquire(ctx)
 	if err != nil {

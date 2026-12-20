@@ -11,15 +11,11 @@ class Event:
     type: str
     payload: bytes
     scheduled_at: datetime | None = None
-    # Up to 64 consumer names that each receive this event whatever their
-    # filters, including a name not registered on the lane yet: its copy and
-    # payload wait until create_consumer_group adopts the name. Order and
-    # repeats do not matter.
+    # Up to 64 consumers that receive this event whatever their filters; an unregistered
+    # name's copy waits until create_consumer_group adopts it. Order and repeats are ignored.
     required: Sequence[str] | None = field(default=None, hash=False)
 
-    # The generated frozen __init__ calls object.__setattr__ once per field.
-    # Writing the slots directly builds an Event about 1.5x faster, so the
-    # fifth field does not slow down publishers that never use it.
+    # Faster than the generated frozen __init__, which calls object.__setattr__ per field.
     def __init__(
         self, event_id: UUID, type: str, payload: bytes,
         scheduled_at: datetime | None = None, required: Sequence[str] | None = None,
@@ -31,8 +27,7 @@ class Event:
         _set_required(self, required)
 
     def __setstate__(self, state: Sequence[object]) -> None:
-        # A pickle from 1.4 has four fields. The missing one takes its default
-        # instead of leaving the slot unset.
+        # Older pickles lack required; let it take its default.
         Event.__init__(self, *state)  # type: ignore[arg-type]
 
 

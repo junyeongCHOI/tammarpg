@@ -1,4 +1,4 @@
-// Bun writes the digest into caller-owned memory. Copy before the next synchronous call.
+// Shared scratch: Bun writes the digest here, so copy it out before the next hash.
 const scratch = Buffer.allocUnsafe(32);
 export const hashBatch: ((source: Buffer, output: Buffer) => void) | undefined = undefined;
 

@@ -1,4 +1,4 @@
--- Keep one pause timer per group off the hot quota ledger.
+-- Pause timers live here, off the hot quota ledger.
 CREATE TABLE tammarpg.group_timer (
     group_key text COLLATE "C" PRIMARY KEY REFERENCES tammarpg.quota(quota_key) ON DELETE CASCADE,
     after_seconds integer DEFAULT 3600 CHECK(after_seconds>=0),
@@ -14,8 +14,7 @@ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
     NEW.scan_due:=NEW.paused_at+make_interval(secs=>NEW.after_seconds);
     NEW.scan_last:=NULL;
-    -- A later pause may reverse or postpone a partially completed wake.
-    -- In that case revisit the already-cold routes before the next deadline.
+    -- A pause during a partial wake rescans already-cold routes before the next deadline.
     IF TG_OP='UPDATE' AND (OLD.wake_scan OR
             OLD.paused_at+make_interval(secs=>OLD.after_seconds)<=clock_timestamp())
             AND (NEW.scan_due IS NULL OR NEW.scan_due>clock_timestamp()) THEN
@@ -63,8 +62,7 @@ BEGIN
 END
 $$;
 
--- The membership trigger and the control API already serialize policy edits.
--- The actual route is only changed under an exclusive lock on this lane.
+-- Policy edits are already serialized; the route changes only under this lane's exclusive lock.
 CREATE FUNCTION tammarpg._schedule_lane_sleep() RETURNS trigger
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE t timestamptz:=clock_timestamp();
@@ -91,8 +89,8 @@ EXECUTE FUNCTION tammarpg._schedule_lane_sleep();
 CREATE TRIGGER sleep_policy BEFORE UPDATE OF quota_keys,hibernate_due ON tammarpg.lane
 FOR EACH ROW EXECUTE FUNCTION tammarpg._schedule_lane_sleep();
 
--- Writing the deadline column invokes the same aggregate rule for overlapping
--- groups and for membership changes. A resume can cancel an unfinished pass.
+-- Writing hibernate_due re-runs the lane trigger's rule across overlapping groups.
+-- A resume can cancel an unfinished pass.
 CREATE FUNCTION tammarpg._pause_timer(p_key text,paused boolean) RETURNS void
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
@@ -142,7 +140,7 @@ CROSS JOIN LATERAL (
     FROM tammarpg.lane l WHERE l.quota_keys @> ARRAY[q.quota_key]
 ) a WHERE q.group_state IS NOT NULL;
 
--- Advance in batches of 256. Defer a locked slice without advancing its cursor.
+-- A locked slice is deferred without advancing its cursor.
 CREATE FUNCTION tammarpg._discover_group_sleep(t timestamptz) RETURNS boolean
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_custom_plan
 SET enable_bitmapscan=on SET enable_seqscan=on AS $$
@@ -160,13 +158,11 @@ BEGIN
                 WHERE (timer.scan_last IS NULL OR l.lane_id>timer.scan_last)
                   AND l.quota_keys @> ARRAY[timer.group_key]
                   AND (NOT timer.wake_scan OR l.hibernate)
-                  -- A different deadline can mature during a multi-slice wake.
-                  -- Recheck that route before advancing a freeze cursor past it.
+                  -- A deadline may mature mid-wake: recheck before the freeze cursor passes it.
                   AND (l.hibernate_run IS NULL OR (NOT timer.wake_scan AND l.waking))
                 ORDER BY l.lane_id LIMIT 256 FOR UPDATE NOWAIT
             ), staged AS (
-                -- Re-freeze a previously cold lane after an interrupted wake.
-                -- It may now have hot rows published between resume and pause.
+                -- Re-freeze lanes from an interrupted wake; they may have new rows.
                 UPDATE tammarpg.lane l SET hibernate_due=timer.scan_due,
                     hibernate_run=CASE WHEN NOT timer.wake_scan THEN timer.scan_due END
                 FROM candidates c WHERE l.lane_id=c.lane_id RETURNING l.lane_id
@@ -186,10 +182,9 @@ BEGIN
 END
 $$;
 
--- Route flips take the same lock as a membership change. Later slices use
--- NO KEY UPDATE so publishing directly to the chosen index stays concurrent.
--- Only pending rows are parked. A later restore never alters issuance,
--- scheduling, expiration, idempotency or ACK fields.
+-- Route flips take the membership-change lock; later slices use NO KEY UPDATE so
+-- publishing stays concurrent. Only pending rows are parked, and a restore never
+-- alters issuance, scheduling, expiry, idempotency or ACK fields.
 CREATE FUNCTION tammarpg.maintain_groups(p_limit integer DEFAULT 1000)
 RETURNS TABLE(lane_id bigint,phase text,changed integer)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp
@@ -208,8 +203,7 @@ BEGIN
     IF current_setting('transaction_isolation')<>'read committed' THEN
         RAISE EXCEPTION 'maintenance requires READ COMMITTED' USING ERRCODE='0A000';
     END IF;
-    -- Refill near the end of a page. A small set of continuously busy
-    -- or skipped lanes must not hold up discovery of the next page.
+    -- Refill near a page's end so a few busy or skipped lanes cannot stall discovery.
     IF EXISTS(SELECT FROM tammarpg.group_timer WHERE scan_due<=t)
        AND NOT EXISTS(SELECT FROM tammarpg.lane WHERE hibernate_run<=t OFFSET 16) THEN
         PERFORM tammarpg._discover_group_sleep(t);
@@ -405,8 +399,7 @@ BEGIN
             END IF;
         END IF;
     END IF;
-    -- Rotate by DB time across lanes. If SKIP LOCKED skipped an eligible
-    -- row the nonlocking existence check kept this lane on the work list.
+    -- Rotate by DB time; the nonlocking check keeps lanes with SKIP LOCKED rows listed.
     IF more THEN
         phase:=CASE WHEN freezing THEN 'HIBERNATING' ELSE 'RESUMING' END;
         UPDATE tammarpg.lane l SET hibernate_run=clock_timestamp() WHERE l.lane_id=rec.lane_id;
@@ -419,8 +412,7 @@ BEGIN
 END
 $$;
 
--- Standalone CALL only. Do not wrap in an outer transaction. Each step
--- commits independently so foreground workers can use newly restored data.
+-- Standalone CALL only: each step commits so workers see restored rows promptly.
 CREATE PROCEDURE tammarpg.run_group_maintenance(p_limit integer DEFAULT 1000,p_steps integer DEFAULT 16,p_gap_ms integer DEFAULT 3)
 LANGUAGE plpgsql AS $$
 DECLARE i integer; moved integer; idle boolean; budget integer;
@@ -429,9 +421,8 @@ BEGIN
         RAISE EXCEPTION 'expected 1..10000 steps and a 0..1000 ms gap' USING ERRCODE='22023';
     END IF;
     FOR i IN 1..p_steps LOOP
-        -- Sparse groups should not pay a commit plus a sleep per lane.
-        -- Retain the original row budget per commit. Cap route locks even
-        -- when every lane is empty or all candidate jobs are locked.
+        -- One row budget per commit across up to 32 routes: sparse groups skip a
+        -- commit and sleep per lane, and route locks stay capped.
         budget:=p_limit;
         FOR route IN 1..32 LOOP
             BEGIN

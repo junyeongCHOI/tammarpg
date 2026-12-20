@@ -9,7 +9,7 @@ use crate::*;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AutoBatchOptions {
-    /// Item limit for one batch. At 64, compatible full shared frames can share a request.
+    /// Item limit for one batch; 64 lets full shared frames share a request.
     pub max_items: usize,
     pub max_wait: Duration,
     pub max_bytes: usize,
@@ -139,15 +139,14 @@ struct Key {
     codec: CompressionOptions,
     pipeline: usize,
     route: Option<(Arc<str>, Option<DateTime<Utc>>)>,
-    // Different sets never share a statement. A set hashes one precomputed
-    // word, and no set hashes nothing.
+    // Part of the key, so different sets never share a statement.
     required: RequiredKey,
 }
 
 type BatchResult<T> = std::result::Result<T, Arc<Error>>;
 type DrainResult = Option<BatchResult<()>>;
 
-// Keep the common push inline to avoid an extra allocation per submission.
+// Unboxed so each push avoids an allocation.
 #[allow(clippy::large_enum_variant)]
 enum Command {
     Push(Key, Pending),
@@ -510,8 +509,7 @@ impl Driver {
                             }
                         }
                     }
-                    // Combine complete frames already received in this turn. A full
-                    // batch can dispatch immediately without waiting for the timer.
+                    // Send frames completed this turn without waiting for the timer.
                     self.dispatch_sealed().await;
                 }
             }
@@ -520,8 +518,7 @@ impl Driver {
 
     async fn push(&mut self, key: Key, pending: Pending) {
         let uuid_key = (key.kind.ledger(), pending.id);
-        // A route change or replay can block on earlier SQL. Submit the sealed
-        // frames first so an unrelated write cannot hold them back.
+        // Submit sealed frames first: a route change or replay can wait on earlier SQL.
         if self.sealed.as_ref().is_some_and(|(route, _)| route != &key) {
             self.dispatch_sealed().await;
         }
@@ -632,8 +629,7 @@ impl Driver {
         if let Some(error) = confirm(done.entries, done.result) {
             self.first_error.get_or_insert(error);
         }
-        // A fallback keeps its original dispatch slot, but each frame's UUIDs
-        // and capacity are released as soon as that frame settles.
+        // A fallback keeps its dispatch slot; each frame frees UUIDs and capacity as it settles.
         if let Some(fallback) = done.fallback {
             self.sending.push(fallback.next().boxed());
         }
@@ -690,8 +686,7 @@ async fn publish(queue: Queue, key: Key, bucket: Bucket, coalesced: bool) -> Com
             Ok(Some(flags)) => Ok(flags),
             Err(error) => Err(Arc::new(error)),
             Ok(None) => {
-                // Retry the original frames when the combined write needs replay
-                // checks or could not use shared storage.
+                // Replay checks or no shared storage: retry the original frames.
                 return FrameFallback {
                     queue,
                     key,

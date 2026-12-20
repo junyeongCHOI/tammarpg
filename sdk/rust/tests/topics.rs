@@ -1,6 +1,5 @@
 //! Database tests for required consumers, topics and weighted turns.
-//! Set TAMMARPG_TOPICS_DATABASE to an installed test database and use the
-//! usual PG* variables. The tests skip when it is unset.
+//! Set TAMMARPG_TOPICS_DATABASE and the usual PG* variables to run them; otherwise they skip.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -345,7 +344,6 @@ async fn subscriptions_limits_holds_weights_and_drops_follow_topic_prefixes() {
     let (us_path, refund_path) = (path("us:paid"), path("kr:refund"));
     let (us, refund) = tokio::join!(queue.topic(&us_path), queue.topic(&refund_path));
     let (us, refund) = (us.unwrap(), refund.unwrap());
-    // Concurrent first uses of one path agree.
     let jp_path = path("jp:paid");
     let lanes = join_all((0..8).map(|_| queue.topic(&jp_path))).await;
     let jp_early = *lanes[0].as_ref().unwrap();

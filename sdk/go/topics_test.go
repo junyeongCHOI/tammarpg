@@ -148,7 +148,7 @@ func TestTopicWaiterRetriesAfterTheLeaderGivesUp(t *testing.T) {
 	}
 }
 
-// entries counts cached paths. Caller holds no lock and runs no loads.
+// entries counts cached paths; call it only while no loads run.
 func (c *topicCache) entries() int { return len(c.snapshot()) + len(c.dirty) }
 
 func TestTopicCacheIsBounded(t *testing.T) {
@@ -268,8 +268,7 @@ func TestTopicCacheBoundsPathBytes(t *testing.T) {
 	}
 }
 
-// Concurrent loads, promotions and byte-budget resets always return the
-// path's own lane.
+// Concurrent loads, promotions and budget resets always return the path's own lane.
 func TestTopicCacheUnderConcurrentChurn(t *testing.T) {
 	var c topicCache
 	var queries atomic.Int32
@@ -279,7 +278,7 @@ func TestTopicCacheUnderConcurrentChurn(t *testing.T) {
 		return laneOf(path), nil
 	}
 	long := strings.Repeat("x", 900)
-	paths := make([]string, 6000) // About 4.5 MB of paths, over the budget.
+	paths := make([]string, 6000) // Paths total more than the byte budget.
 	for i := range paths {
 		paths[i] = fmt.Sprintf("%s:%d", long[:900-i%300], i)
 	}

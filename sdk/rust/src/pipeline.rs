@@ -134,8 +134,7 @@ impl Drop for SingleSlot<'_> {
     fn drop(&mut self) {
         drop(self.permit.take());
         let mut gates = self.calls.gates.lock().expect("single-call gates poisoned");
-        // Release this reference before releasing the registry lock. A concurrent
-        // drop can then observe that its reference really is the remaining one.
+        // Drop this reference under the lock so a concurrent drop sees an exact count.
         drop(self.gate.take());
         if gates
             .get(&self.key)

@@ -10,18 +10,18 @@ export interface AuroraMetricRequest {
 }
 
 export interface AuroraWriterOptions {
-  /** Current writer instance identifier. Recreate the reader after failover. */
+  /** Current writer instance; recreate the reader after failover. */
   instanceId: string;
   fallbackCapacity: number;
   refreshMs?: number;
   staleMs?: number;
-  /** Set a request deadline in the injected transport. */
+  /** Must enforce its own request deadline. */
   getMetricStatistics: (input: AuroraMetricRequest) => Promise<{
     Datapoints?: readonly { Timestamp?: Date; Average?: number }[];
   }>;
 }
 
-/** One shared readLoad callback per writer, independent of AWS SDK dependencies. */
+/** Builds a readLoad callback; share one per writer. */
 export function auroraWriterLoad(options: AuroraWriterOptions): () => Promise<{ capacity: number }> {
   const { instanceId, fallbackCapacity, refreshMs = 60_000, staleMs = 180_000, getMetricStatistics } = options;
   if (typeof instanceId !== 'string' || !instanceId.trim() || typeof getMetricStatistics !== 'function' ||
@@ -42,15 +42,14 @@ export function auroraWriterLoad(options: AuroraWriterOptions): () => Promise<{ 
         StartTime: new Date(now - staleMs), EndTime: new Date(now),
         Period: 60, Statistics: ['Average'],
       });
-      // CloudWatch returns unordered points. Never replace a newer observation
-      // with an older one or extend its lifetime based on response arrival.
+      // CloudWatch points are unordered; keep the newest by timestamp, not arrival.
       for (const {Timestamp, Average} of result.Datapoints ?? []) {
         if (!(Timestamp instanceof Date) || Average === undefined || !Number.isFinite(Average) || Average < 0) continue;
         const at = Timestamp.getTime();
         if (at > now - staleMs && at <= now && (!latest || at >= latest.at)) latest = { at, capacity: Average };
       }
     } catch {
-      // A transient transport failure must not invalidate a recent observation.
+      // Keep the last observation on transport errors.
     }
   }
 

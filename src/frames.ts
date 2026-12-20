@@ -13,12 +13,12 @@ const BULK_SCRATCH_LIMIT = 64 * 1024;
 const SEND_SCRATCH_LIMIT = 128 * 1024;
 type Submit = (name: string, text: string, args: unknown[]) => Promise<boolean[]>;
 
-// Custom pg parsers may return a non-Date. Clone only mutable Date objects.
+// Custom pg type parsers may return non-Date values.
 function copyDate(value: Date): Date {
   return value instanceof Date ? new Date(value.getTime()) : value;
 }
 
-// Maintenance is database-wide and independent of the caller's codec settings.
+// Database-wide maintenance, so ignore the caller's codec settings.
 export function compactFrame(wire: Buffer, removed: bigint): Buffer | null {
   const codec = new PayloadCodec({ thresholdBytes: 0, minSavingsBytes: 0 });
   const bodies = unpackBodies(codec.decodeFrame(wire), true);
@@ -72,17 +72,14 @@ export class EventFrames {
                              packed: Buffer | CompressedFrame[], submit: Submit) {
     const single = Buffer.isBuffer(packed);
     const at = b.dates?.[0];
-    // The driver can defer serialization. A send owns its buffer until the
-    // database has replied, including when multiple calls overlap.
+    // The driver may serialize lazily, so a send owns its scratch until the reply.
     const spare = single ? undefined : this.sendScratch;
     if (spare) this.sendScratch = undefined;
     const frames = single ? packed : frameParameter(packed, spare);
     if (!single) packed.length = 0;
     try {
-      // A packed write is all-new or a complete replay. Mixed results raise
-      // TP001 and go through per-event checks, so one flag covers this send.
+      // All-new or full replay; mixed results raise TP001, so one flag covers the send.
       const args = [b.lane, ids, b.types![0], digests, frames, at ? timestamp(at) : null, b.ttl];
-      // Without required consumers the statement is unchanged.
       const result = await (b.required
         ? submit(single ? 'tammarpg_publish_frame_required' : 'tammarpg_publish_frames_required',
           single ? 'SELECT (tammarpg.publish_frame($1,$2::uuid[],$3,$4::bytea[],$5::bytea,$6::timestamptz,$7,$8::text[]))[1:1]'
@@ -101,7 +98,7 @@ export class EventFrames {
       if (digests.buffer.byteLength <= BULK_SCRATCH_LIMIT) this.digestScratch = digests;
       return result[0];
     } catch (error) {
-      // Only TP001 confirms rollback. The caller can retry at the original boundaries.
+      // Only TP001 confirms rollback; the caller retries at the original boundaries.
       if ((error as {code?: string})?.code !== 'TP001') throw error;
       return;
     }
@@ -114,14 +111,12 @@ export class EventFrames {
 
   private pack(bodies: Buffer, count: number): Buffer | CompressedFrame[] | undefined {
     if (count <= 64) {
-      // One frame is already the exact bytea parameter. No array assembly
-      // or extra compression workspace tuning is needed.
+      // A single frame is already the bytea parameter.
       if (bodies.length > FRAME_LIMIT) return;
       const wire = this.frame.encode(bodies);
       return wire !== bodies && wire.length + 36 * count < bodies.length ? wire : undefined;
     }
-    // Each compressed part owns its bytes. The input scratch can be reused
-    // synchronously, even if the previous send is still awaiting its reply.
+    // Compressed parts own their bytes, so scratch is reusable while a prior send awaits.
     const compressed: CompressedFrame[] = [];
     let scratch = this.bulkScratch;
     let offset = HEADER;
@@ -195,7 +190,7 @@ export class EventFrames {
       if (ids.length !== bodies.length) throw new Error('Frame membership mismatch');
       const prefix = first.slice(0, 33);
       for (let i = 0; i < ids.length; i++) {
-        // Dates are mutable. Give each caller independent values.
+        // Dates are mutable; copy them per event.
         events[count++] = {
           eventId: ids[i], type, payload: bodies[i], receipt: prefix + frameReceiptSuffixes[i], attempt,
           scheduledAt: scheduled && copyDate(scheduled),

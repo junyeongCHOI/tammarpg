@@ -319,7 +319,7 @@ def aurora_writer_load(
                         if now.timestamp() - stale < at <= now.timestamp() and latest <= at:
                             latest, capacity = at, avg
                 except Exception:
-                    # Retain the last good observation only until its own expiry.
+                    # Keep the last good value until it goes stale.
                     pass
             age = datetime.now(UTC).timestamp() - latest
             return WorkerLoad(capacity if 0 <= age < stale else fallback_capacity)

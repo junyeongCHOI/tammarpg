@@ -5,13 +5,13 @@ import { uuidParam } from './arrays.js';
 import type { RequiredConsumers } from './events.js';
 
 export interface AutoBatchOptions {
-  /** Flush after this many events sharing the same publishing API, lane, TTL and required consumers. */
+  /** Flush after this many items with the same API, lane, TTL and required consumers. */
   readonly maxItems?: number;
-  /** Timer from the first event, not reset by later events. */
+  /** Measured from the first item; not reset by later ones. */
   readonly maxWaitMs?: number;
-  /** Body array bytes per request (before compression for events). A larger single event is sent alone. */
+  /** Uncompressed body bytes per request; a larger single item is sent alone. */
   readonly maxBytes?: number;
-  /** Includes in-flight batches. New submissions reject at either bound. */
+  /** Includes in-flight batches; new submissions reject at either bound. */
   readonly maxPending?: number;
   readonly maxPendingBytes?: number;
 }
@@ -29,7 +29,7 @@ export interface Batch {
   required?: RequiredConsumers;
 }
 
-// A shared frame commits as a unit. Other writes report one flag per item.
+// A shared frame commits as one; other writes return one flag per item.
 export type BatchResult = boolean | boolean[];
 
 export interface PublicationBudget {
@@ -46,8 +46,7 @@ interface Bucket extends Batch {
   result: PromiseWithResolvers<BatchResult>;
 }
 
-// One completion per batch. Each call still has its own promise and only
-// sees its position in the result. Positions are bounded by maxItems.
+// Cached per-position result selectors; positions are bounded by maxItems.
 const selectors: ((result: BatchResult) => boolean)[] = [];
 function select(index: number) {
   return selectors[index] ??= result => typeof result === 'boolean' ? result : result[index];
@@ -70,7 +69,7 @@ export function validateMask(mask: boolean[], count: number): void {
   }
 }
 
-/** Snapshot directly into PostgreSQL array_send format. */
+/** Copies each body into an array_send buffer at push time. */
 export class AutoBatcher {
   private readonly items: number;
   private readonly wait: number;
@@ -82,7 +81,6 @@ export class AutoBatcher {
   private closed = false;
   private buckets = new Map<string, Bucket>();
   private recent?: Bucket;
-  // Keep at most one burst of completed buffers. Sparse lanes still start small.
   private spares: Buffer[] = [];
   private frames = new Map<string, Bucket[]>();
   private sends = new Set<Promise<void>>();
@@ -114,7 +112,7 @@ export class AutoBatcher {
         length + HEADER + 4 > MAX_ARRAY) throw new RangeError('Auto batch capacity exceeded');
     this.budget?.admit(1, charge);
 
-    // A run of matching events reuses the open bucket without formatting its key.
+    // Fast path: reuse the last bucket without building its key.
     const last = this.recent;
     const key = last && last.lane === lane && last.ttl === ttl && last.kind === kind &&
         last.types?.[0] === type && last.dates?.[0]?.getTime() === time && last.required === required
@@ -129,7 +127,7 @@ export class AutoBatcher {
       bucket = undefined;
     }
     if (!bucket) {
-      // Many lanes accept only one small publication per timer window.
+      // Start small: many lanes get one small publication per timer window.
       const spare = this.spares.at(-1);
       const bodies = spare && spare.length >= HEADER + length + 4 ? this.spares.pop()!
         : Buffer.allocUnsafe(Math.max(HEADER + length + 4, Math.min(this.bytes + HEADER, INITIAL_BYTES)));
@@ -144,7 +142,7 @@ export class AutoBatcher {
     const b = this.recent = bucket;
     const next = b.size + length + 4;
     if (b.bodies.length < next) {
-      // Grow faster during short bursts without sizing sparse lanes for a full frame.
+      // Grow fast for bursts without sizing sparse lanes for a full frame.
       const growth = b.bodies.length < 8192 ? 4 : 2;
       const spare = this.spares.at(-1);
       const larger = spare && spare.length >= next ? this.spares.pop()!

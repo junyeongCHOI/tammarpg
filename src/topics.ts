@@ -17,7 +17,7 @@ export interface TopicPage {
 }
 
 export interface DropEventsOptions {
-  /** One consumer group. Omit to drop for every group. */
+  /** Omit to drop for every group. */
   readonly group?: string;
   /** Event types in filter syntax: exact, prefix.* or *. Omit for all types. */
   readonly types?: readonly string[];
@@ -25,8 +25,7 @@ export interface DropEventsOptions {
   readonly batchSize?: number;
 }
 
-// The same character set as the SQL check under the C collation, where
-// [:cntrl:] also covers C1 controls (U+0080..U+009F).
+// Mirrors the SQL check; under the C collation [:cntrl:] includes C1 (U+0080..U+009F).
 const pathPattern = /^[^\x00-\x20\x7f-\x9f:*]+(?::[^\x00-\x20\x7f-\x9f:*]+)*$/;
 const CACHE_LIMIT = 65536;
 

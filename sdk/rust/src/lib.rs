@@ -75,9 +75,6 @@ pub enum Error {
 }
 
 /// Returns a time-ordered UUIDv7: 48 bits of Unix milliseconds, then 74 random bits.
-/// Use it for event and job IDs. New keys land near the end of PostgreSQL's
-/// B-tree indexes instead of on a random page, so each write logs far fewer
-/// full-page images to WAL than with `Uuid::new_v4()`.
 pub fn uuid7() -> Uuid {
     let mut b = *Uuid::new_v4().as_bytes();
     let ms = std::time::SystemTime::now()
@@ -176,8 +173,7 @@ pub struct ReadyLanes {
     pub lanes: Vec<LaneId>,
     /// Pass this subscription ID as the next cursor. An empty page can have a cursor.
     pub next: Option<i64>,
-    /// Per lane, or None while every lane has the default weight 1 or the
-    /// database predates lane weights.
+    /// Per lane; None when every lane has weight 1 or the database lacks weights.
     pub weights: Option<Vec<i16>>,
 }
 
@@ -445,7 +441,6 @@ impl Queue {
                 .inserted()
                 == 1);
         }
-        // Without required consumers, the statement is exactly the plain one.
         let (sql, count) = match required {
             None => ("SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6)", 6),
             Some(_) => ("SELECT tammarpg.publish_event($1,$2,$3,$4,$5,$6,$7)", 7),
@@ -492,7 +487,6 @@ impl Queue {
         check_count(events.len(), 1000)?;
         let ttl = ttl.map(wire::Interval::positive).transpose()?;
         let first = &events[0];
-        // One statement routes one set of required consumers.
         let required = required::required(first);
         let mut raw_size = 0usize;
         for event in events {
@@ -603,7 +597,6 @@ impl Queue {
                     .map(|event| event.scheduled_at)
                     .collect::<Vec<_>>()
             });
-        // Without required consumers, every statement is exactly the plain one.
         let named = required.is_some();
         if !changed {
             let args: [&(dyn ToSql + Sync); 7] =
@@ -641,9 +634,8 @@ impl Queue {
         Ok(Publication::Mask(flags))
     }
 
-    /// Lanes with ready events for a consumer name, with their worker-turn
-    /// weights. Against a database without `ready_event_turns`, this queue
-    /// falls back once to `ready_event_lanes` and reports no weights.
+    /// Lanes with ready events for a consumer name, with their worker-turn weights.
+    /// Falls back once to `ready_event_lanes`, without weights, if `ready_event_turns` is missing.
     pub async fn ready_event_lanes(
         &self,
         group: &str,
@@ -674,7 +666,7 @@ impl Queue {
                         weights: row.try_get(2)?,
                     });
                 }
-                // An older database has no weights. Every lane then takes equal turns.
+                // Older databases lack weights, so every lane takes equal turns.
                 Err(error) if missing_compact_function(&error) => {
                     self.inner.legacy_turns.store(true, Ordering::Relaxed)
                 }

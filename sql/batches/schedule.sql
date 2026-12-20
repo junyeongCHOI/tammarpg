@@ -1,7 +1,5 @@
--- The immutable array and small dispatch row commit together. A worker reads
--- that same array directly. No timer inserts into a second queue.
--- All-shard and shard-specific scans use the exact same due ordering. A block
--- stays on its original shard even after a partial grant or a server upgrade.
+-- All-shard and per-shard scans share one due order. A block stays on its shard
+-- even after a partial grant or an upgrade.
 CREATE INDEX scheduled_due ON tammarpg.once_block
     (lane_id,buffered,scheduled_at,block_id)
     WHERE scheduled_at IS NOT NULL AND NOT schedule_expired AND NOT trimmed AND next_offset<item_count AND NOT hibernated;
@@ -11,24 +9,21 @@ CREATE INDEX scheduled_shard_due ON tammarpg.once_block
 CREATE INDEX scheduled_expiry ON tammarpg.once_block(expires_at)
     WHERE scheduled_at IS NOT NULL AND NOT schedule_expired AND NOT trimmed
       AND next_offset<item_count AND expires_at IS NOT NULL;
--- Two bounded lookups for retention. Even a fully expired hour with millions
--- of records must not require an index walk under the parent's DDL lock.
+-- Bounded retention lookups: no index walk over a whole expired hour under the parent's DDL lock.
 CREATE INDEX scheduled_outstanding ON tammarpg.once_block (scheduled_at)
     WHERE scheduled_at IS NOT NULL AND NOT trimmed AND ack_count<next_offset;
 CREATE INDEX scheduled_keep_until ON tammarpg.once_block
     (date_bin(interval '1 hour',scheduled_at,timestamptz 'epoch'),coalesce(expires_at,'infinity'::timestamptz))
     WHERE scheduled_at IS NOT NULL AND NOT trimmed AND next_offset<item_count;
 
--- Hot hours are prepared ahead of time. A sparse far-future reservation
--- only needs its own hour. Never create thousands of intervening partitions.
+-- Creates only the target hour, never the partitions in between.
 CREATE FUNCTION tammarpg._ensure_schedule_hour(p_at timestamptz)
 RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
     IF p_at IS NULL OR NOT isfinite(p_at) THEN
         RAISE EXCEPTION 'a finite scheduled time is required' USING ERRCODE='22023';
     END IF;
-    -- Take the INSERT relation lock before checking membership. Retirement
-    -- cannot drop an old hour between the lookup and a backdated insert.
+    -- Lock before the lookup so retirement cannot drop the hour before a backdated insert.
     LOCK TABLE ONLY tammarpg.schedule_payload IN ROW EXCLUSIVE MODE;
     IF NOT EXISTS (SELECT FROM tammarpg.schedule_hour h WHERE h.starts_at=date_trunc('hour',p_at,'UTC')) THEN
         PERFORM tammarpg.prepare_schedule_hours(p_at,1);
@@ -60,8 +55,7 @@ BEGIN
         END IF;
         RETURN false;
     END IF;
-    -- Only new registrations may create an hour. Replays after retention
-    -- must not recreate old partitions.
+    -- Only new registrations create an hour; replays after retention must not.
     PERFORM tammarpg._ensure_schedule_hour(p_at);
     INSERT INTO tammarpg.schedule_payload(scheduled_at,block_id,bodies) VALUES(p_at,p_id,p_bodies);
     RETURN true;
@@ -117,8 +111,7 @@ BEGIN
 END
 $$;
 
--- One helper validates both overloads before registering IDs in a common
--- order. Matching retries preserve the original TTL and never reissue work.
+-- Validates both overloads. Matching retries keep the original TTL and never reissue work.
 CREATE FUNCTION tammarpg._schedule_input(p_lane bigint,p_ids uuid[],p_bodies bytea[])
 RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
@@ -175,8 +168,7 @@ BEGIN
 END
 $$;
 
--- Different timestamps in one SQL call. Deduplicate globally in UUID order
--- BEFORE grouping. One block per distinct instant, never round to a minute.
+-- Deduplicate in UUID order BEFORE grouping; one block per distinct instant, never rounded.
 CREATE FUNCTION tammarpg.send_at_batch(
     p_lane bigint,p_ids uuid[],p_bodies bytea[],p_times timestamptz[],p_ttl interval DEFAULT NULL
 ) RETURNS integer[] LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' AS $$
@@ -219,8 +211,6 @@ BEGIN
         RAISE EXCEPTION 'event UUID reused for another schedule, lane or payload' USING ERRCODE='22023';
     END IF;
     IF n=0 THEN RETURN positions; END IF;
-    -- Touch the catalog once per distinct hour, not once per event. Carry
-    -- fresh block IDs from RETURNING instead of reading the UUID ledger back.
     FOR bucket IN
         SELECT DISTINCT date_trunc('hour',p_times[v]) FROM unnest(positions) v ORDER BY 1
     LOOP
@@ -260,8 +250,7 @@ BEGIN
         RAISE EXCEPTION 'expected lane, limit 1..1000, timeout, mode and optional shard 0..15' USING ERRCODE='22023';
     END IF;
     PERFORM tammarpg._deadline(t,p_timeout);
-    -- The visible tuple must pass BOTH normal MVCC visibility and our
-    -- upper bound. A session never advances a global time watermark.
+    -- A row must be both MVCC-visible and within the upper bound; there is no global watermark.
     IF p_shard IS NULL THEN
         SELECT s.* INTO b FROM tammarpg.once_block s
         WHERE NOT s.hibernated AND s.lane_id=p_lane AND s.buffered=p_buffered AND NOT s.schedule_expired AND NOT s.trimmed
@@ -301,8 +290,7 @@ BEGIN
 END
 $$;
 
--- Combine completion and the next claim. A replay of a completed ticket
--- cannot advance the cursor a second time. Plain ack_block stays idempotent.
+-- A replayed ticket cannot advance the cursor twice; plain ack_block stays idempotent.
 CREATE FUNCTION tammarpg.ack_and_consume_scheduled(
     p_lane bigint,p_previous uuid,p_first integer,p_receipt uuid,
     p_limit integer DEFAULT 1000,p_timeout interval DEFAULT interval '15 minutes',
@@ -340,8 +328,7 @@ END
 $$;
 REVOKE ALL ON FUNCTION tammarpg.ack_and_consume_scheduled(bigint,uuid,integer,uuid,integer,interval,boolean,integer) FROM PUBLIC;
 
--- On an empty poll the SDK sleeps outside the transaction and connection
--- pool. A bounded delay also discovers earlier or late-committing arrivals.
+-- The SDK sleeps outside the transaction; the cap catches earlier or late-committing arrivals.
 CREATE FUNCTION tammarpg.schedule_wait_ms(
     p_lane bigint,p_buffered boolean DEFAULT true,p_shard integer DEFAULT NULL,p_cap_ms integer DEFAULT 200
 ) RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
@@ -380,8 +367,7 @@ BEGIN
 END
 $$;
 
--- A logical bucket does not round actual due times and needs no mutable
--- counter shared by all publishers. Filter by lane and time for monitoring.
+-- Monitoring view: computed buckets, so publishers share no counter. Filter by lane and time.
 CREATE VIEW tammarpg.schedule_minutes AS
 SELECT lane_id, buffered, schedule_shard AS shard,
        date_bin(interval '1 minute',scheduled_at,timestamptz 'epoch') AS minute_start,

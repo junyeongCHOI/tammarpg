@@ -9,12 +9,11 @@ export interface CompressionOptions {
   readonly thresholdBytes?: number;
   /** Minimum reduction including framing overhead. Default 32 bytes. */
   readonly minSavingsBytes?: number;
-  /** Maximum uncompressed size for one message, on both reads and writes. Default 16 MiB. */
+  /** Max uncompressed message size, enforced on reads and writes. Default 16 MiB. */
   readonly maxBytes?: number;
 }
 
-// Big-endian envelope: magic[8], version[1], kind[1], size[4], body, CRC32[4].
-// The checksum covers the header and body.
+// Big-endian envelope: magic[8] version[1] kind[1] size[4] body CRC32[4]; CRC covers header and body.
 const MAGIC_HIGH = 0x89545047;
 const MAGIC_LOW = 0x0d0a1a0a;
 const VERSION = 1;
@@ -58,7 +57,7 @@ function validFrame(body: Buffer, expected: number): boolean {
   const n = 1 << flag;
   if (body.readUIntLE(pos, n) + (n === 2 ? 256 : 0) !== expected) return false;
   pos += n;
-  const end = body.length - 4; // native content checksum
+  const end = body.length - 4; // content checksum
   while (pos + 3 <= end) {
     const header = body.readUIntLE(pos, 3);
     const type = (header >>> 1) & 3;
@@ -69,7 +68,7 @@ function validFrame(body: Buffer, expected: number): boolean {
   return false;
 }
 
-/** Codec for individual bytea values. Unframed bytes are returned by reference. */
+/** Unframed payloads pass through by reference, not copied. */
 export class PayloadCodec {
   private readonly threshold: number;
   private readonly savings: number;
@@ -135,7 +134,7 @@ export class PayloadCodec {
     if (input.length > this.max) throw new RangeError('Message exceeds maxBytes');
   }
 
-  /** Raw bodies below the compression threshold still need escaping if marked. */
+  /** Marked bodies need escaping even below the threshold. */
   canStoreRaw(input: Buffer): boolean {
     return input.length < this.threshold && !marked(input);
   }
@@ -189,8 +188,7 @@ export class PayloadCodec {
     const decoded = zlib.zstdDecompressSync(body, {
       params: this.decompress,
       maxOutputLength: size,
-      // Let common shared frames finish in one chunk and avoid a second full
-      // output allocation, while limiting the initial allocation for large frames.
+      // One chunk for typical frames avoids a second output copy; cap it at 1 MiB.
       chunkSize: Math.max(64, Math.min(1048576, size + 1)),
     });
     if (decoded.length !== size) throw new Error('Compressed payload length mismatch');
@@ -203,9 +201,9 @@ export interface CompressedFrame {
   body: Buffer;
 }
 
-/** Internal codec for shared frames. Individual message encoding stays independent. */
+/** Shared-frame codec; its settings don't affect per-message encoding. */
 export class FrameCodec extends PayloadCodec {
-  // Bound the native match table to 1,024 entries for small level-one frames.
+  // hashLog 10: a 1,024-entry match table for small level-1 frames.
   private readonly small = this.compress[zlib.constants.ZSTD_c_compressionLevel] === 1
     ? { ...this.compress, [zlib.constants.ZSTD_c_hashLog]: 10 }
     : this.compress;
@@ -217,7 +215,6 @@ export class FrameCodec extends PayloadCodec {
   }
 }
 
-// Write envelopes and checksums straight into the final PostgreSQL argument.
 export function frameParameter(frames: CompressedFrame[], spare?: Buffer): Buffer {
   let bytes = 0;
   for (const f of frames) bytes += OVERHEAD + f.body.length;

@@ -156,10 +156,42 @@ test('subscriptions, limits, holds, weights and drops follow topic prefixes', { 
     assert.equal(await queue.dropTopicEvents(root, {types: ['e']}), 10 + 9 + 10)
     assert.equal(await queue.dropEvents(kr), 0)
     await queue.dropConsumerGroup(kr, sink)
-    // The group is gone. Claims report an unknown group, as for any lane.
+    // Claims on the dropped group report an unknown group.
     await assert.rejects(queue.consumeEvents(kr, sink, 10), {code: 'P0002'})
     assert.ok(await queue.dropSubscription(sink))
     assert.ok(!(await queue.dropSubscription(sink)))
+  } finally {
+    await queue.close()
+  }
+})
+
+test('discovery skips another name\'s backlog, and a subtree hold outlasts an ancestor resume', { skip: !database }, async () => {
+  const queue = new Queue({database})
+  const root = 't' + tag()
+  const [busy, late] = ['busy' + tag(), 'late' + tag()]
+  try {
+    await queue.createSubscription(busy, [`${root}:**`], {filters: ['a.*']})
+    // An unregistered required consumer gets a group on each topic right after this subscription's.
+    const lanes = []
+    for (let i = 0; i < 300; i++) {
+      const lane = await queue.topic(`${root}:${i % 2 ? 'kr' : 'us'}:t${i}`)
+      lanes.push(lane)
+      await queue.publishEvent(lane, {eventId: randomUUID(), type: 'z', payload: Buffer.alloc(1), required: [late]})
+    }
+    const active = [lanes[7], lanes[150], lanes[299]]
+    for (const lane of active) await queue.publishEvent(lane, {eventId: randomUUID(), type: 'a.e', payload: Buffer.alloc(1)})
+    // One page of 128 finds every ready lane among 300 interleaved backlogs.
+    const page = await queue.readyEventLanes(busy, {limit: 128})
+    assert.deepEqual(new Set(page.lanes), new Set(active))
+    assert.equal(page.next, null)
+
+    await queue.pauseTopic(`${root}:kr`, busy)
+    await queue.pauseTopic(root)
+    await queue.resumeTopic(root)
+    assert.deepEqual(new Set((await queue.readyEventLanes(busy)).lanes), new Set([lanes[150]]))
+    assert.deepEqual((await queue.readyEventLanes(late)).lanes, [])
+    await queue.resumeTopic(`${root}:kr`, busy)
+    assert.deepEqual(new Set((await queue.readyEventLanes(busy)).lanes), new Set(active))
   } finally {
     await queue.close()
   }

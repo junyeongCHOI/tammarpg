@@ -217,9 +217,8 @@ impl Queue {
         .await
     }
 
-    /// Runs one bounded database-wide maintenance step. Returns the rows
-    /// changed, or 0 when nothing is due or another session is already running
-    /// maintenance.
+    /// Runs one bounded database-wide maintenance step and returns the rows changed,
+    /// or 0 when nothing is due or another session is running maintenance.
     pub async fn maintain_consumer_events(&self, limit: i32) -> Result<i32> {
         check_limit(limit, 50_000)?;
         let row = match self

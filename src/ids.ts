@@ -1,10 +1,8 @@
 import { randomFillSync } from 'node:crypto';
 
 /**
- * Returns a time-ordered UUIDv7: 48 bits of Unix milliseconds, then 74 random bits.
- * Use it for event and job IDs. New keys land near the end of PostgreSQL's B-tree
- * indexes instead of on a random page, so each write logs far fewer full-page
- * images to WAL than with `crypto.randomUUID()`.
+ * Time-ordered UUIDv7 for event and job IDs. New keys append to B-tree indexes,
+ * so writes log fewer full-page images to WAL than `crypto.randomUUID()`.
  */
 export function uuidv7(): string {
   const b = randomFillSync(new Uint8Array(16));

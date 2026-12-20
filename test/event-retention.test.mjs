@@ -174,3 +174,37 @@ test('event maintenance reclaims the shared member list after concurrent splits'
     await Promise.all([admin.end(), a.end(), b.end()])
   }
 })
+
+test('scheduled maintenance purges history once the oldest closed entry passes the cutoff', { skip: !database }, async () => {
+  const db = connection()
+  await db.connect()
+  try {
+    const framed = await lane(db, [['whole']])
+    const { ids, packId } = await publishFrame(db, framed)
+    const [receipt] = await claim(db, framed, 'whole', 64)
+    assert.equal(await value(db, 'SELECT tammarpg.ack_event_frames($1,$2,$3)', [framed, 'whole', [receipt]]), 64)
+    const single = await lane(db, [['single']])
+    const [old, fresh] = [randomUUID(), randomUUID()]
+    for (const eventId of [old, fresh]) {
+      await db.query("SELECT tammarpg.publish_event($1,$2,'event.test','one'::bytea)", [single, eventId])
+    }
+    assert.equal(await ack(db, single, 'single', await claim(db, single, 'single', 2)), 2)
+    await db.query('SELECT tammarpg.maintain_consumer_events()')
+    const kept = () => count(db, 'SELECT count(*) FROM tammarpg.shared_event WHERE event_id=ANY($1)', [[...ids, old, fresh]])
+    assert.equal(await kept(), 66)
+
+    // Only a frame is old enough, so the frame branch alone starts the purge.
+    await db.query("UPDATE tammarpg.closed_frame SET closed_at=now()-interval '25 hours' WHERE frame_id=$1", [packId])
+    await db.query('CALL tammarpg.cron_maintenance(1,6,24,0)')
+    assert.equal(await count(db, 'SELECT count(*) FROM tammarpg.closed_frame WHERE frame_id=$1', [packId]), 0)
+    assert.equal(await kept(), 2)
+
+    // Then only a single event is old enough.
+    await db.query("UPDATE tammarpg.shared_event SET closed_at=now()-interval '25 hours' WHERE event_id=$1", [old])
+    await db.query('CALL tammarpg.cron_maintenance(1,6,24,0)')
+    assert.deepEqual((await db.query('SELECT event_id FROM tammarpg.shared_event WHERE event_id=ANY($1)', [[old, fresh]]))
+      .rows.map(r => r.event_id), [fresh])
+  } finally {
+    await db.end()
+  }
+})

@@ -4,7 +4,7 @@ import { byteaArray, textArray, uuidArray } from './arrays.js';
 import { rateParams } from './groups.js';
 import { laneParam, type LaneId } from './lane.js';
 
-/** Subscription and delivery policy, scoped to one lane and one group name. */
+/** Policy for one (lane, group name) pair. */
 export interface ConsumerGroupOptions {
   /** Exact event types, a dotted prefix ending in .* or *. Empty disables new deliveries. */
   readonly filters?: readonly string[];
@@ -31,9 +31,8 @@ export interface EventToPublish {
   /** Null or omitted for immediate delivery. TTL starts at the scheduled instant. */
   readonly scheduledAt?: Date | null;
   /**
-   * Up to 64 consumer names that must each receive this event, whatever their
-   * filters, including a name that has not registered on this lane yet. Its
-   * copy waits, payload included, until createConsumerGroup adopts it.
+   * Up to 64 consumers that must receive this event regardless of filters. A copy for
+   * an unregistered name waits, payload included, until createConsumerGroup adopts it.
    */
   readonly required?: readonly string[];
 }
@@ -41,7 +40,7 @@ export interface EventToPublish {
 export interface ConsumeEventOptions {
   /** False reads immediate events, true reads due scheduled events. */
   readonly scheduled?: boolean;
-  /** Optional worker label for diagnostics. It does not define the subscription. */
+  /** Diagnostic label only; it does not define the subscription. */
   readonly worker?: string;
 }
 
@@ -89,9 +88,9 @@ export function consumerName(value: string): string {
   return value;
 }
 
-/** A canonical, reusable form of EventToPublish.required. */
+/** Canonical, cached form of EventToPublish.required. */
 export interface RequiredConsumers {
-  /** Sorted and distinct. Identical sets share one key, so they share a batch. */
+  /** Sorted and distinct; identical sets share one key and so one batch. */
   readonly key: string;
   /** Binary text[] parameter, immutable and reused by every send. */
   readonly param: Buffer;
@@ -100,8 +99,7 @@ export interface RequiredConsumers {
 const requiredSets = new WeakMap<readonly string[], { source: readonly string[]; set: RequiredConsumers }>();
 const requiredKeys = new Map<string, RequiredConsumers>();
 
-// Callers usually pass the same constant array. Validate and encode it once,
-// but still notice if the caller mutated it since. Equal sets return the same
+// Cached by array identity, rechecked for mutation. Equal sets return the same
 // object, so the batcher compares them by identity.
 export function requiredConsumers(names: readonly string[] | null | undefined): RequiredConsumers | undefined {
   if (names == null) return;
@@ -113,7 +111,7 @@ export function requiredConsumers(names: readonly string[] | null | undefined): 
   const key = sorted.join('\n');
   let set = requiredKeys.get(key);
   if (!set) {
-    // Bounded: distinct sets are few in practice, and a miss only costs an encode.
+    // Bounded; a miss only costs an encode.
     if (requiredKeys.size >= 4096) requiredKeys.clear();
     set = { key, param: textArray(sorted) };
     requiredKeys.set(key, set);
@@ -209,7 +207,7 @@ export function failureReason(error: string): string {
   return error;
 }
 
-/** Split once, snapshot into binary PostgreSQL arrays before any pool or pipeline wait. */
+/** Snapshots events into binary arrays before any pool or pipeline wait. */
 export function eventBatch(lane: LaneId, events: readonly EventToPublish[], ttl: string | null,
                            codec?: PayloadCodec, admit?: (count: number, bytes: number) => Buffer | undefined): Batch {
   laneParam(lane);

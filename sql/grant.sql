@@ -11,8 +11,7 @@ GRANT EXECUTE ON FUNCTION
     tammarpg.publish_frame(bigint,uuid[],text,bytea[],bytea,timestamptz,interval,text[]),
     tammarpg.publish_frames(bigint,uuid[],text,bytea[],bytea[],timestamptz,interval,text[])
 TO :"publisher";
--- Both sides resolve topic paths to lanes. Topics inherit their subscriptions
--- and rules, so creating one on first use grants nothing else.
+-- Both roles resolve topics; a new topic inherits its subscriptions and rules, granting nothing.
 GRANT EXECUTE ON FUNCTION tammarpg.ensure_topic(text) TO :"publisher", :"worker";
 GRANT EXECUTE ON FUNCTION tammarpg.topic_lanes(text,text,integer) TO :"worker";
 GRANT EXECUTE ON FUNCTION

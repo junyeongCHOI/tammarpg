@@ -54,11 +54,11 @@ export interface ShardOptions {
 export interface QueueOptions extends Omit<pg.PoolConfig, 'onConnect' | 'Client' | 'types'> {
   /** Use the opt-in single-message SQL functions. */
   fastSingle?: boolean;
-  /** Concurrent single SQL calls per lane for publishing and per subscription for claims and ACKs.
-   * Defaults to 2. Set to max to use the full pool on one lane. Does not limit batches or explicit pipelines. */
+  /** Concurrent single-item calls per lane (publish) or subscription (claim, ACK). Default 2.
+   * Batches and pipelines are not limited. */
   singleConcurrency?: number;
-  /** Automatic microbatching (64 items or 2 ms). Compatible full event frames can share
-   * one SQL request in the same turn unless maxItems is explicitly configured. */
+  /** Automatic microbatching, default 64 items or 2 ms. Full event frames may share
+   * one request unless maxItems is set. */
   autoBatch?: boolean | AutoBatchOptions;
   /** Total queued and in-flight producer items. Defaults to autoBatch.maxPending or 8192. */
   maxPending?: number;
@@ -86,8 +86,8 @@ export interface ScheduledWaitOptions {
 }
 
 export interface ProcessEventsOptions extends ConsumeEventOptions {
-  /** Maximum number of committed deliveries claimed by this call. */
+  /** Max deliveries claimed per call. */
   readonly limit?: number;
-  /** Maximum handlers running in parallel within this batch. */
+  /** Max handlers running in parallel per batch. */
   readonly concurrency?: number;
 }

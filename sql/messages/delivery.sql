@@ -27,8 +27,8 @@ BEGIN
     IF expiry<statement_timestamp() THEN
         LOCK TABLE ONLY tammarpg.s1_body IN ROW EXCLUSIVE MODE;
     END IF;
-    -- Pick the expiry partition and serialize concurrent publishers on
-    -- the active UUID in one executor call. Only sparse schedules need DDL.
+    -- One statement picks the expiry partition and serializes publishers on the UUID.
+    -- Only sparse schedules need DDL.
     INSERT INTO tammarpg.s1_job(shard,lane_id,event_id,scheduled_at,expires_at,slot,signature,hibernated,unordered_v7)
     SELECT n,p_lane,p_id,p_at,expiry,coalesce(
         (SELECT expiry FROM tammarpg.s1_hour h WHERE h.starts_at=date_trunc('hour',expiry,'UTC')),
@@ -42,9 +42,8 @@ BEGIN
             bucket:=expiry;
             UPDATE tammarpg.s1_job SET slot=bucket WHERE event_id=p_id;
         END IF;
-        -- Publication observed a locked lane before choosing the index.
-        -- This second statement MUST have a fresh snapshot after the active
-        -- UUID lock. The bounds and insertion share the same snapshot.
+        -- The lane was locked before choosing the index. This statement MUST see a
+        -- fresh snapshot taken after the UUID lock; the bounds and insert share it.
         IF id_ms>=0 AND NOT unordered THEN
             INSERT INTO tammarpg.s1_body(slot,event_id,payload)
             SELECT bucket,p_id,p_payload FROM tammarpg.s1_floor f
@@ -178,9 +177,8 @@ BEGIN
         LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED;
     END IF;
     IF NOT FOUND THEN RETURN NEXT; RETURN; END IF;
-    -- Spend exactly one already-paid permit with one UPDATE. The row lock
-    -- can outlast either the quota window or the TTL, so sample the clock
-    -- *after* the update and reverse the debit on the locked row if stale.
+    -- The row lock can outlast the window or TTL, so sample the clock after the
+    -- update and reverse the debit if stale.
     UPDATE ONLY tammarpg.scale_credit c SET remaining=c.remaining-1
     WHERE c.lane_id=p_lane AND c.shard=p_shard AND c.remaining>0
       AND c.valid_from<=statement_timestamp() AND c.valid_until>statement_timestamp()
@@ -211,8 +209,7 @@ $$;
 REVOKE ALL ON FUNCTION tammarpg.s1_put(bigint,uuid,bytea,timestamptz,interval),tammarpg.s1_ack(uuid,uuid),
  tammarpg.s1_fail(uuid,uuid,text),tammarpg.s1_turn(bigint,integer,boolean,uuid,uuid,interval,tid) FROM PUBLIC;
 
--- The single-message and grouped producer share the same ID ledger, shards
--- and worker API. An array of booleans preserves each caller's result.
+-- Shares s1_put's ID ledger, shards and worker API; returns one result per input.
 CREATE FUNCTION tammarpg.s1_put_batch(
     p_lane bigint,p_ids uuid[],p_payloads bytea[],p_at timestamptz[] DEFAULT NULL,p_ttl interval DEFAULT NULL
 ) RETURNS boolean[] LANGUAGE plpgsql SECURITY DEFINER
@@ -253,8 +250,7 @@ BEGIN
     IF p_ttl IS NOT NULL AND EXISTS (SELECT FROM unnest(p_at) v WHERE v+p_ttl<t) THEN
         LOCK TABLE ONLY tammarpg.s1_body IN ROW EXCLUSIVE MODE;
     END IF;
-    -- Stream the input once for signatures. Keep the payloads out of the
-    -- ordered insert and avoid indexing the variable-width array on retries.
+    -- Hash once so payloads stay out of the ordered insert and retries don't index the array.
     signatures:=ARRAY(SELECT sha256(unnest(p_payloads)));
     -- Acquire overlapping unique keys in a common order. Do not write a
     -- payload until the active and compacted versions have been reconciled.
@@ -309,9 +305,7 @@ BEGIN
         END IF;
         IF cardinality(fresh)=coalesce(cardinality(historical),0) THEN RETURN mask; END IF;
     END IF;
-    -- A sparse request cannot create a thousand partitions in one commit.
-    -- Remaining schedules use the same cold storage and expiration path as
-    -- a single job outside preallocated hours.
+    -- Bound partition DDL per call; remaining schedules use cold storage like unprepared hours.
     IF p_at IS NOT NULL AND p_ttl IS NOT NULL AND array_position(slots,'infinity'::timestamptz) IS NOT NULL THEN
         SELECT array_agg(DISTINCT date_trunc('hour',j.expires_at)) INTO missing
         FROM tammarpg.s1_job j WHERE j.event_id=ANY(fresh) AND j.slot='infinity'
@@ -321,7 +315,7 @@ BEGIN
             UPDATE tammarpg.s1_job SET slot=expires_at WHERE event_id=ANY(fresh) AND slot='infinity'
                 AND scheduled_at IS NOT NULL AND expires_at>=t
                 AND date_trunc('hour',expires_at)=ANY(missing[1:8]);
-            -- Preserve the alignment with fresh, including deleted replays.
+            -- Keep slots aligned with fresh, including deleted replays.
             SELECT array_agg(j.slot ORDER BY a.ord) INTO slots
             FROM unnest(fresh) WITH ORDINALITY a(id,ord)
             LEFT JOIN tammarpg.s1_job j ON j.event_id=a.id;

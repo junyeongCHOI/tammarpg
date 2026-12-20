@@ -1,32 +1,27 @@
-"""Client-side checks that mirror the SQL ones, run once per distinct value."""
+"""Client-side checks that mirror the SQL ones."""
 import re
 from collections.abc import Iterable
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _EVENT_TYPE = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
-# The same character set as the SQL check: under the C collation [:space:] is
-# ASCII only, while PostgreSQL's [:cntrl:] always includes U+0080..U+009F.
+# Mirrors the SQL check under the C collation: ASCII-only spaces, plus C1 controls.
 _PATH = re.compile(r"[^\x00-\x20\x7f-\x9f:*]+(?::[^\x00-\x20\x7f-\x9f:*]+)*")
-# The cache holds at most this many names in its keys, so its memory stays
-# bounded whatever the callers send. Distinct sets are few in practice.
+# Caps the names held in cache keys, bounding its memory.
 _REQUIRED_NAMES = 65536
 _MISS = object()
 
 Required = tuple[str, ...]
-# Input tuple -> canonical set. An empty input maps to None.
 _required: dict[tuple[object, ...], Required | None] = {(): None}
 _required_names = 0
 
 
 def _sequence(values: object, what: str) -> tuple[object, ...]:
-    # A string is a sequence of characters, never a list of names.
     if isinstance(values, (str, bytes, bytearray, memoryview)) or not isinstance(values, Iterable):
         raise TypeError(f"expected a sequence of {what}")
     return values if type(values) is tuple else tuple(values)
 
 
 def consumer_name(value: object) -> str:
-    """A trimmed consumer or worker name of 1..128 UTF-8 bytes without controls."""
     if type(value) is not str:
         raise TypeError("expected a consumer name string")
     if (not value or value.strip() != value or _CONTROL.search(value) is not None
@@ -36,11 +31,7 @@ def consumer_name(value: object) -> str:
 
 
 def required_consumers(names: Iterable[str] | None) -> Required | None:
-    """Canonical Event.required: distinct, sorted names, or None when empty.
-
-    The result is cached by content, so a list or tuple seen before costs one
-    dict lookup without validation, and equal sets map to the same tuple.
-    """
+    """Canonical Event.required: sorted distinct names or None, cached so equal sets share one tuple."""
     if names is None:
         return None
     kind = type(names)
@@ -62,7 +53,7 @@ def _canonical(names: object, lookup: bool) -> Required | None:
     global _required_names
     key = _sequence(names, "consumer names")
     if lookup:
-        # Another iterable, such as a set, still reuses the entry for its contents.
+        # Other iterables, such as sets, can still hit the cache.
         try:
             hit = _required.get(key, _MISS)
         except TypeError:
@@ -94,7 +85,6 @@ def event_type(value: object) -> str:
 
 
 def event_filters(filters: Iterable[str]) -> list[str]:
-    """Consumer filter syntax: '*', an exact type, or a 'prefix.*'."""
     values = _sequence(filters, "event filters")
     if len(values) > 256:
         raise ValueError("expected 0..256 event filters")
@@ -109,7 +99,6 @@ def event_filters(filters: Iterable[str]) -> list[str]:
 
 
 def topic_path(path: object, root: bool = False) -> str:
-    """A topic path: nonempty ':'-separated segments, 1..1024 UTF-8 bytes. Root '' if allowed."""
     if type(path) is not str:
         raise TypeError("expected a topic path string")
     # Length first, so an oversized input never reaches the regex.

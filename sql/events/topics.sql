@@ -1,7 +1,5 @@
--- Topic administration. Lock order: topic tree (1634828657,11), then the group
--- administration lock (1634828657,7), then lanes in ID order. Creating a topic
--- takes the tree lock shared, so topics are created concurrently, while a rule
--- or subscription change sees a stable tree.
+-- Lock order: topic tree (1634828657,11), group admin (1634828657,7), then lanes by ID.
+-- Topic creation takes the tree lock shared; rule and subscription changes see a stable tree.
 
 CREATE FUNCTION tammarpg._topic_path(p_path text,p_root boolean DEFAULT false) RETURNS text
 LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
@@ -41,12 +39,9 @@ BEGIN
 END
 $$;
 
--- The literal text that every match of an anchored regex starts with, or ''.
--- Topic creation then skips the regex for unrelated paths, and a new
--- subscription scans an index range. The run stops at the first
--- metacharacter, loses a character that a quantifier makes optional, and is
--- void under a top-level alternation. Escapes and bracket expressions cannot
--- hide one, and alternations inside groups are harmless.
+-- Literal prefix of every match of an anchored regex, or '', so topic creation can skip
+-- unrelated paths and subscriptions can scan an index range. Stops at the first metacharacter,
+-- drops a character a quantifier makes optional, and is '' under a top-level alternation.
 CREATE FUNCTION tammarpg._regex_prefix(p_regex text) RETURNS text
 LANGUAGE plpgsql IMMUTABLE STRICT SET search_path=pg_catalog,pg_temp AS $$
 DECLARE run text; c text; i integer:=2; n integer:=length(p_regex); depth integer:=0; k integer;
@@ -90,9 +85,8 @@ BEGIN
 END
 $$;
 
--- Glob: '*' is one segment, '**' any number (at least one when alone), and
--- '*' inside a segment matches within it. '~' introduces a raw regex. The
--- literal prefix lets subscription scans use the path index.
+-- Glob: '*' is one segment, '**' any number (at least one when alone), and '*' inside
+-- a segment matches within it. '~' introduces a raw regex.
 CREATE FUNCTION tammarpg._topic_pattern(p_pattern text,OUT regex text,OUT prefix text)
 LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
 DECLARE segs text[]; seg text; n integer; out text:='^'; literal boolean:=true; joined boolean:=false;
@@ -170,9 +164,9 @@ BEGIN
     END LOOP;
     INSERT INTO tammarpg.topic(lane_id,path) VALUES(id,p_path);
     WITH ins AS (
-        INSERT INTO tammarpg.consumer_group(lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
+        INSERT INTO tammarpg.consumer_group(group_id,lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
             retry_max,required,capacity,window_seconds,topic_paused,paused)
-        SELECT id,s.group_name,s.filters,s.ack_timeout,s.max_retries,s.retry_delay,s.retry_max,s.required,
+        SELECT tammarpg._group_slot(s.group_name)|nextval('tammarpg.consumer_group_id'),id,s.group_name,s.filters,s.ack_timeout,s.max_retries,s.retry_delay,s.retry_max,s.required,
             s.capacity,s.window_seconds,h,h FROM tammarpg.subscription s
         CROSS JOIN LATERAL (SELECT EXISTS(SELECT FROM tammarpg.topic_rule r WHERE r.prefix=ANY(ancestors)
             AND (r.paused @> ARRAY['*'] OR r.paused @> ARRAY[s.group_name::text])) AS h) x
@@ -227,10 +221,8 @@ BEGIN
 END
 $$;
 
--- Topic limits are claims per window, summed over every topic and consumer
--- below the prefix, like any shared group. A quantum spreads the counter over
--- 16 prepaid shards (configure_group_scale) so that a busy prefix does not
--- serialize its claims on one row.
+-- Claims per window, summed over every topic and consumer below the prefix. p_quantum
+-- spreads the counter over 16 prepaid shards so a busy prefix does not serialize on one row.
 CREATE FUNCTION tammarpg.set_topic_limit(p_prefix text,p_capacity bigint,p_window interval DEFAULT '1 second',
     p_quantum integer DEFAULT NULL) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
@@ -271,9 +263,8 @@ BEGIN
 END
 $$;
 
--- Holds a consumer, or every consumer when p_name is NULL, on each topic at or
--- below the prefix, including topics and groups created later. Publishing
--- continues. Claims read the same flag as pause_consumer_group.
+-- Holds a consumer (all when p_name is NULL) on every topic at or below the prefix,
+-- including later ones. Publishing continues.
 CREATE FUNCTION tammarpg.pause_topic(p_prefix text,p_name text DEFAULT NULL) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
@@ -284,9 +275,14 @@ BEGIN
     PERFORM pg_advisory_xact_lock(1634828657,11);
     INSERT INTO tammarpg.topic_rule AS r(prefix,paused) VALUES(p_prefix,ARRAY[coalesce(p_name,'*')])
         ON CONFLICT(prefix) DO UPDATE SET paused=ARRAY(SELECT DISTINCT x FROM unnest(r.paused||excluded.paused) x ORDER BY 1);
+    -- Probe each lane's groups by index: stale stats on topic_paused could make a
+    -- filtering join scan the whole tree once per group.
     UPDATE tammarpg.consumer_group g SET topic_paused=true,paused=true
-    FROM tammarpg._topic_tree(p_prefix) x
-    WHERE g.lane_id=x.lane_id AND (p_name IS NULL OR g.group_name=p_name) AND NOT g.topic_paused;
+    FROM tammarpg._topic_tree(p_prefix) x CROSS JOIN LATERAL (
+        SELECT c.group_id FROM tammarpg.consumer_group c
+        WHERE c.lane_id=x.lane_id AND (p_name IS NULL OR c.group_name=p_name) AND NOT c.topic_paused OFFSET 0
+    ) c
+    WHERE g.group_id=c.group_id;
 END
 $$;
 
@@ -299,11 +295,17 @@ BEGIN
     PERFORM pg_advisory_xact_lock(1634828657,11);
     UPDATE tammarpg.topic_rule SET paused=CASE WHEN p_name IS NULL THEN ARRAY[]::text[]
         ELSE array_remove(paused,p_name) END WHERE prefix=p_prefix;
+    -- Same walk as pause_topic. Holds that remain are read once per lane.
     UPDATE tammarpg.consumer_group g SET topic_paused=false,paused=g.user_paused OR g.provisional
     FROM tammarpg._topic_tree(p_prefix) x
-    WHERE g.lane_id=x.lane_id AND g.topic_paused AND (p_name IS NULL OR g.group_name=p_name)
-      AND NOT EXISTS(SELECT FROM tammarpg.topic_rule r WHERE r.prefix=ANY(tammarpg._topic_prefixes(x.path))
-          AND (r.paused @> ARRAY['*'] OR r.paused @> ARRAY[g.group_name::text]));
+    CROSS JOIN LATERAL (SELECT coalesce(array_agg(n),'{}') AS held FROM tammarpg.topic_rule r,unnest(r.paused) n
+        WHERE r.prefix=ANY(tammarpg._topic_prefixes(x.path))) h
+    CROSS JOIN LATERAL (
+        SELECT c.group_id FROM tammarpg.consumer_group c
+        WHERE c.lane_id=x.lane_id AND c.topic_paused AND (p_name IS NULL OR c.group_name=p_name)
+          AND NOT h.held @> ARRAY[c.group_name::text] OFFSET 0
+    ) c
+    WHERE g.group_id=c.group_id AND NOT h.held @> ARRAY['*'];
     DELETE FROM tammarpg.topic_rule WHERE prefix=p_prefix AND NOT limited AND weight IS NULL
         AND paused=ARRAY[]::text[];
 END
@@ -342,9 +344,8 @@ BEGIN
 END
 $$;
 
--- A subscription is one consumer name and policy across every topic its
--- patterns match, now or later. Replaying the same definition is a no-op.
--- Returns the number of topics newly subscribed by this call.
+-- One consumer name and policy on every topic its patterns match, now or later.
+-- Idempotent; returns the number of topics newly subscribed.
 CREATE FUNCTION tammarpg.create_subscription(p_name text,p_patterns text[],p_filters text[] DEFAULT ARRAY['*'],
     p_ack_timeout interval DEFAULT '15 minutes',p_max_retries integer DEFAULT 0,
     p_retry_delay interval DEFAULT '1 second',p_retry_max interval DEFAULT '5 minutes',
@@ -401,9 +402,9 @@ BEGIN
     WHERE lane_id=ANY(ids) AND group_name=p_name AND provisional;
     GET DIAGNOSTICS m=ROW_COUNT;
     WITH ins AS (
-        INSERT INTO tammarpg.consumer_group(lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
+        INSERT INTO tammarpg.consumer_group(group_id,lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
             retry_max,required,capacity,window_seconds,topic_paused,paused)
-        SELECT t.lane_id,p_name,kinds,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,
+        SELECT tammarpg._group_slot(p_name)|nextval('tammarpg.consumer_group_id'),t.lane_id,p_name,kinds,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,
             p_capacity,secs,h,h FROM tammarpg.topic t
         CROSS JOIN LATERAL (SELECT EXISTS(SELECT FROM tammarpg.topic_rule r
             WHERE r.prefix=ANY(tammarpg._topic_prefixes(t.path))

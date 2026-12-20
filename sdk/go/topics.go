@@ -21,9 +21,8 @@ type TopicLane struct {
 	Path string
 }
 
-// TopicPage reads topics in path order. After is an exclusive lower bound, a
-// path from a previous page. Empty starts at the first topic. Limit is
-// 1..10000 and defaults to 1000.
+// TopicPage pages topics in path order after the exclusive path After, or from
+// the first topic when empty. Limit is 1..10000 and defaults to 1000.
 type TopicPage struct {
 	After string
 	Limit int
@@ -42,8 +41,7 @@ type DropEventsOptions struct {
 }
 
 const (
-	topicCacheLimit = 65536
-	// Paths may be 1 KiB each. The budget keeps a full cache near 6 MiB.
+	topicCacheLimit     = 65536
 	topicCacheBytes     = 4 << 20
 	maxTopicBytes       = 1024
 	maxLimitPrefixBytes = 250
@@ -55,9 +53,8 @@ var (
 	errEventFilter = errors.New("expected event filters of *, an event type or a type prefix ending in .*")
 )
 
-// The SQL check excludes [:space:] and [:cntrl:] under the C collation:
-// bytes 0x00-0x20 and 0x7f, and U+0080..U+009F, which PostgreSQL's regex
-// counts as controls in every collation. Other UTF-8 is allowed.
+// Mirrors the SQL check: [:space:] and [:cntrl:] are bytes 0x00-0x20 and 0x7f
+// under the C collation, plus U+0080..U+009F in every collation.
 func checkTopicPath(path string, root bool) error {
 	if root && path == "" {
 		return nil
@@ -146,12 +143,9 @@ func optionalConsumer(name string) (pgtype.Text, error) {
 	return pgtype.Text{String: name, Valid: true}, checkConsumerName(name)
 }
 
-// topicCache maps paths to lanes for the life of a Queue. A topic's lane never
-// changes, so entries need no invalidation. Hits read an immutable map without
-// a lock or a write to shared memory. Paths loaded since that map was built
-// wait in dirty until as many lookups have taken the lock as the cache holds,
-// so each rebuild is paid for by the slow lookups it ends. Misses for one path
-// share a single query.
+// topicCache maps paths to lanes, which never change. Hits read an immutable
+// map lock-free; new paths wait in dirty until locked lookups reach the cache
+// size, which pays for the merge. Misses for one path share one query.
 type topicCache struct {
 	read    atomic.Pointer[map[string]int64]
 	mu      sync.Mutex
@@ -165,14 +159,12 @@ type topicLoad struct {
 	done chan struct{}
 	lane int64
 	err  error
-	// The leader's context ended, or its query panicked, so a waiter with
-	// time left asks again.
+	// The leader was canceled or panicked, so a waiter with time left retries.
 	abandoned bool
 }
 
-// Topic returns the lane of a ':'-separated topic path, creating the topic on
-// first use with every matching subscription and inherited rule. The result
-// is cached per Queue. Publish to the lane with the usual event methods.
+// Topic returns the lane of a ':'-separated topic path, creating the topic with
+// matching subscriptions and inherited rules on first use. Lanes are cached per Queue.
 func (q *Queue) Topic(ctx context.Context, path string) (int64, error) {
 	if lane, ok := q.topics.snapshot()[path]; ok {
 		return lane, nil
@@ -311,12 +303,10 @@ func (q *Queue) TopicLanes(ctx context.Context, prefix string, page TopicPage) (
 	})
 }
 
-// CreateSubscription subscribes one consumer name to every topic its patterns
-// match, now and later, with the same options as CreateConsumerGroup. In a
-// glob, '*' is one segment, '**' any number, and '*' inside a segment matches
-// within it. A pattern starting with '~' is a regular expression. It returns
-// the number of existing topics newly subscribed. Replaying the same
-// definition subscribes nothing new.
+// CreateSubscription subscribes a consumer name to every topic its patterns
+// match, now and later, with CreateConsumerGroup's options. In a glob, '*' is
+// one segment or part of one and '**' any number; a leading '~' makes a regular
+// expression. It returns the number of existing topics newly subscribed.
 func (q *Queue) CreateSubscription(ctx context.Context, group string, patterns []string, options ConsumerGroupOptions) (int, error) {
 	if err := checkConsumerName(group); err != nil {
 		return 0, err

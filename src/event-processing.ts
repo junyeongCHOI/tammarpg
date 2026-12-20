@@ -36,7 +36,7 @@ export async function processEventBatch(
   };
   if (concurrency === 1) await work();
   else await Promise.all(Array.from({ length: Math.min(events.length, concurrency) }, work));
-  // Only receipts and failure details are needed while the database responds.
+  // Release events while awaiting the DB; only receipts are needed.
   events = [];
   // Preserve delivery order for the compact whole-batch ACK.
   const successes = rejected.size ? tickets.filter(Boolean) : tickets;

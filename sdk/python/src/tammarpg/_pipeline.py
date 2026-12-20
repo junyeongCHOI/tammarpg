@@ -1,4 +1,4 @@
-"""Optional writer transport. A Sync after each query isolates failures and commits."""
+"""Optional pipelined writer: a Sync after each query isolates failures and commits it."""
 import asyncio
 from collections import deque
 from functools import partial

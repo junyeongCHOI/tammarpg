@@ -1,6 +1,6 @@
 import pg from 'pg';
 
-// Keep frame IDs lossless even if the application globally converts BIGINT to Number.
+// Keep INT8 frame IDs lossless despite any global BIGINT-to-Number parser.
 const frameId = (value: string) => value;
 const TIMESTAMPTZ = pg.types.builtins.TIMESTAMPTZ;
 const timestamp = pg.types.getTypeParser(TIMESTAMPTZ, 'text');

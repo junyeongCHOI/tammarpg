@@ -12,7 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// Block represents one claimed range. Body and EventID take a zero-based index within this range.
+// Block is one claimed range. Body and EventID take a zero-based index within it.
 type Block struct {
 	ID, Receipt            UUID
 	First, Count           int
@@ -35,7 +35,7 @@ type BlockTurn struct {
 type BlockOptions struct {
 	Limit   int
 	Timeout time.Duration
-	// Fixed selects blocks without individual IDs. The default selects buffered UUIDs.
+	// Fixed selects blocks without individual IDs instead of buffered UUIDs.
 	Fixed   bool
 	Shard   *int
 	MaxPoll time.Duration

@@ -53,7 +53,6 @@ class NameTests(unittest.TestCase):
         for bad in ("audit", b"audit", [1], 5, [None], [["a"]], (["a"],)):
             with self.subTest(bad=bad), self.assertRaises(TypeError):
                 required_consumers(bad)
-        # Other iterables share the entry of their contents.
         self.assertIs(required_consumers({"c", "b"}), first)
         self.assertIs(required_consumers(name for name in ("b", "c", "b")), first)
         self.assertIsNone(required_consumers(iter(())))
@@ -91,7 +90,6 @@ class NameTests(unittest.TestCase):
         self.assertEqual(topic_path("", True), "")
         with self.assertRaises(TypeError):
             topic_path(None)
-        # An oversized input is rejected by length, before the regex.
         with patch("tammarpg._names._PATH") as pattern, self.assertRaises(ValueError):
             topic_path("a" * 1025)
         pattern.fullmatch.assert_not_called()
@@ -131,7 +129,7 @@ class NameTests(unittest.TestCase):
         self.assertIsNone(Event(UUID(int=1), "t", b"x").scheduled_at)
         self.assertEqual(dataclasses.replace(event, required=None).required, None)
         self.assertEqual(pickle.loads(pickle.dumps(event)), event)
-        # The state a 1.4 pickle stores has no required field.
+        # An older pickle's state has no required field.
         old = Event.__new__(Event)
         old.__setstate__([UUID(int=1), "t", b"x", None])
         self.assertEqual(old, Event(UUID(int=1), "t", b"x"))
@@ -189,7 +187,6 @@ class RequiredPublishTests(unittest.IsolatedAsyncioTestCase):
         sql, *args = pool.fetchval.await_args.args
         self.assertEqual((sql, len(args)), ("SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6)", 6))
 
-        # Equal sets in another order or container are one set.
         batch = [Event(uuid7(), "t", b"1", required=["a", "b"]), Event(uuid7(), "t", b"2", required=("b", "a"))]
         self.assertEqual(await queue.publish_events(7, batch), 2)
         sql, *args = pool.fetchval.await_args.args
@@ -203,7 +200,6 @@ class RequiredPublishTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "same required consumers"):
                 await queue.publish_events(7, mixed)
         self.assertEqual(pool.fetchval.await_count, calls)
-        # An empty list is the same as no list.
         self.assertEqual(await queue.publish_events(7, [Event(uuid7(), "t", b"1", required=[]), Event(uuid7(), "t", b"2")]), 2)
         self.assertEqual(pool.fetchval.await_args.args[0], "SELECT tammarpg.publish_events($1,$2,$3,$4,$5,$6)")
 
@@ -251,8 +247,7 @@ class RequiredPublishTests(unittest.IsolatedAsyncioTestCase):
     async def test_pipeline_writes_send_the_required_set(self):
         pool = SimpleNamespace(fetchval=AsyncMock())
         queue = Queue(pool, auto_batch=False, compression=False)
-        # The psycopg transport converts tuple arguments to lists, so the set
-        # is dumped as a binary text[] for the explicit ::text[] cast.
+        # psycopg sends the tuple as a list, dumped as binary text[] for the ::text[] cast.
         sent = []
 
         async def pipeline_write(sql, *args):
@@ -541,9 +536,7 @@ class ClientCheckDatabaseTests(unittest.IsolatedAsyncioTestCase):
             for c in chars:
                 for text in (f"a{c}b", f"{c}ab", f"ab{c}"):
                     with self.subTest(char=hex(ord(c)), text=text):
-                        # Paths match exactly. Names, filters and patterns are never
-                        # rejected by the client when the database accepts them, or
-                        # accepted when it rejects them, beyond the documented subsets.
+                        # Paths and filters agree with SQL; so do accepted names and rejected patterns.
                         self.assertEqual(checks(topic_path, text),
                                          await accepts("SELECT tammarpg._topic_path($1)", text))
                         if checks(consumer_name, text):
@@ -619,7 +612,7 @@ class TopicDatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await queue.drop_topic_events(root, types=["e"]), 10 + 9 + 10)
             self.assertEqual(await queue.drop_events(kr), 0)
             await queue.drop_consumer_group(kr, sink)
-            # The group is gone. Claims report an unknown group, as for any lane.
+            # Claims on a dropped group fail as for any unknown group.
             with self.assertRaises(asyncpg.PostgresError) as caught:
                 await queue.consume_events(kr, sink, 10)
             self.assertEqual(caught.exception.sqlstate, "P0002")

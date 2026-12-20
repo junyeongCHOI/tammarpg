@@ -1,4 +1,4 @@
--- Publish the original and its deliveries in one READ COMMITTED transaction.
+-- Events and their deliveries commit in one READ COMMITTED transaction.
 CREATE FUNCTION tammarpg._consumer_route_keys(kind text)
 RETURNS text[] LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
 SET search_path=pg_catalog,pg_temp AS $$
@@ -47,7 +47,7 @@ BEGIN
     IF current_setting('transaction_isolation')<>'read committed' THEN
         RAISE EXCEPTION 'publication requires READ COMMITTED' USING ERRCODE='0A000';
     END IF;
-    -- Lock the subscription set before checking admission, as for batch publication.
+    -- Lock the subscription set before checking admission.
     SELECT l.accepting INTO STRICT allowed FROM tammarpg.lane l WHERE l.lane_id=p_lane FOR KEY SHARE;
     IF NOT allowed THEN RAISE EXCEPTION 'lane closed to publishing' USING ERRCODE='55000'; END IF;
     INSERT INTO tammarpg.shared_event(event_id,lane_id,event_type,created_at,scheduled_at,expires_at,payload,signature)
@@ -69,8 +69,7 @@ BEGIN
         END IF;
         RETURN true;
     END IF;
-    -- Route and count the named groups in one statement. Only a name that has
-    -- never been seen on this lane takes the provisioning branch.
+    -- Only names never seen on this lane take the provisioning branch.
     WITH routes AS MATERIALIZED (
         SELECT g.group_id,g.group_name=ANY(p_required) AS named FROM tammarpg.consumer_group g
         WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(p_type))
@@ -123,7 +122,7 @@ BEGIN
     END IF;
     SELECT l.accepting INTO STRICT allowed FROM tammarpg.lane l WHERE l.lane_id=p_lane FOR KEY SHARE;
     IF NOT allowed THEN RAISE EXCEPTION 'lane closed to publishing' USING ERRCODE='55000'; END IF;
-    -- One probe per batch. Routing below then sees every required group.
+    -- Provision once per batch so routing below sees every required group.
     IF cardinality(p_required)>0 AND (cardinality(p_required)>64 OR (SELECT count(*) FROM tammarpg.consumer_group g
         WHERE g.lane_id=p_lane AND g.group_name=ANY(p_required))<>cardinality(p_required)) THEN
         PERFORM tammarpg._provision_consumers(p_lane,p_required);
@@ -132,8 +131,7 @@ BEGIN
        AND (p_at IS NULL OR NOT EXISTS(SELECT FROM unnest(p_at) ts WHERE ts IS DISTINCT FROM first_at)) THEN
         -- A homogeneous batch needs only one delivery row per group.
         pack:=nextval('tammarpg.consumer_pack_id');
-        -- Check the unique index before storing a body, including a large
-        -- body that would otherwise be written to TOAST on a replay.
+        -- Check uniqueness before storing a body, so a replay never writes it to TOAST.
         WITH ins AS (
             INSERT INTO tammarpg.shared_event(event_id,lane_id,event_type,pack_id,created_at,scheduled_at,expires_at,payload,signature)
             SELECT id,p_lane,first_kind,pack,created,first_at,coalesce(first_at,created)+p_ttl,body,coalesce(sig,sha256(body))
@@ -173,7 +171,7 @@ BEGIN
                       AND (c.filters&&t.keys OR c.group_name=ANY(p_required))
                     OFFSET 0
                 ) g ON true
-                -- Resolve each distinct type before joining back to its events.
+                -- OFFSET 0 resolves each distinct type once before joining back to its events.
                 OFFSET 0
             ) g USING(event_type)
         )
@@ -280,8 +278,7 @@ BEGIN
         WHERE g.lane_id=p_lane AND g.group_name=ANY(p_required))<>cardinality(p_required)) THEN
         PERFORM tammarpg._provision_consumers(p_lane,p_required);
     END IF;
-    -- The ordinary insert avoids speculative tuple writes for first-time events.
-    -- Roll back this entire insert before comparing an existing UUID.
+    -- Plain INSERT skips speculative writes; on conflict, roll back before comparing UUIDs.
     BEGIN
         IF single_frame THEN
             pack:=nextval('tammarpg.consumer_pack_id');
@@ -302,8 +299,7 @@ BEGIN
             ORDER BY a.id;
         END IF;
     EXCEPTION WHEN unique_violation THEN
-        -- Uniqueness is already enforced by the primary key. Only conflicts
-        -- need to distinguish a malformed input array from a legitimate retry.
+        -- Tell a malformed input array from a legitimate retry.
         IF (SELECT count(DISTINCT id) FROM unnest(p_ids) id)<>n THEN
             RAISE EXCEPTION 'duplicate ID in frame' USING ERRCODE='22023';
         END IF;

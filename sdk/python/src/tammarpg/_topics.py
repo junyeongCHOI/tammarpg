@@ -12,7 +12,7 @@ _CACHE_LIMIT = 65536
 
 
 def _retrieve(task: asyncio.Future[int]) -> None:
-    # Every waiter may have been cancelled. The failure was still handled.
+    # Mark the error retrieved even if every waiter was cancelled.
     if not task.cancelled():
         task.exception()
 
@@ -26,7 +26,7 @@ def _types(types: Sequence[str] | None) -> list[str] | None:
 
 
 def _limit_prefix(prefix: str) -> str:
-    # A limit's quota key is "topic:" and the prefix, at most 256 bytes.
+    # The SQL quota key is "topic:" plus the prefix, at most 256 bytes.
     path = topic_path(prefix, True)
     if len(path) > 62 and len(path.encode()) > 250:
         raise ValueError("expected a limited topic prefix of at most 250 UTF-8 bytes")
@@ -34,15 +34,16 @@ def _limit_prefix(prefix: str) -> str:
 
 
 class TopicQueue(QueueBase):
-    """Topic paths, subscriptions and prefix rules. Matching runs at creation time, never per event."""
+    """Topic paths, subscriptions and prefix rules, matched when a topic is created, never per event."""
 
     _topic_lanes: dict[str, int]
     _topic_loads: dict[str, asyncio.Task[int]]
 
     async def topic(self, path: str) -> int:
-        """The lane of a ':'-separated topic path, created on first use with every
-        matching subscription and inherited rule. Cached per Queue, since a topic's
-        lane never changes. Concurrent misses for one path share one query."""
+        """The lane of a ':'-separated topic path, created with matching subscriptions and rules on first use.
+
+        Cached per Queue; concurrent first uses of one path share one query.
+        """
         try:
             return self._topic_lanes[path]
         except KeyError:
@@ -89,10 +90,9 @@ class TopicQueue(QueueBase):
     ) -> int:
         """Subscribe one consumer name to every topic its patterns match, now and later.
 
-        In a glob '*' is one segment, '**' any number, and '*' inside a segment
-        matches within it. A pattern starting with '~' is a regex. Options are
-        those of create_consumer_group. Returns the number of existing topics
-        it subscribed. Replaying the same definition returns 0.
+        In a glob '*' is one segment, '**' any number, and '*' inside a segment matches
+        within it; a leading '~' makes a regex. Options match create_consumer_group.
+        Returns the number of existing topics subscribed, 0 on replay.
         """
         return await self._pool.fetchval(
             "SELECT tammarpg.create_subscription($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
@@ -109,8 +109,7 @@ class TopicQueue(QueueBase):
     ) -> None:
         """Claims per window across every topic and consumer at or below the prefix.
 
-        Nested limits all apply. A quantum of 1..65536 spreads a busy counter
-        over prepaid shards.
+        Nested limits all apply; a quantum of 1..65536 spreads a busy counter over prepaid shards.
         """
         if capacity is None:
             raise TypeError("use clear_topic_limit to remove a limit")
@@ -126,10 +125,7 @@ class TopicQueue(QueueBase):
         await self._pool.execute("SELECT tammarpg.clear_topic_limit($1)", _limit_prefix(prefix))
 
     async def pause_topic(self, prefix: str, group: str | None = None) -> None:
-        """Hold one consumer, or all of them, at or below the prefix, including later topics.
-
-        Publishing continues.
-        """
+        """Hold one consumer, or all, at or below the prefix, including later topics; publishing continues."""
         await self._pool.execute("SELECT tammarpg.pause_topic($1,$2)", topic_path(prefix, True), _name(group))
 
     async def resume_topic(self, prefix: str, group: str | None = None) -> None:

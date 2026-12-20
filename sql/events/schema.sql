@@ -1,18 +1,22 @@
--- Consumer groups use a separate delivery ledger.
+-- A group ID puts a hash slot of its name above a global sequence, so a name's groups
+-- are contiguous and discovery never walks another name's backlog.
+CREATE SEQUENCE tammarpg.consumer_group_id AS bigint MAXVALUE 17592186044415 CACHE 64;
+-- Inlined into each insert, so it has no SET clause and qualifies every name.
+CREATE FUNCTION tammarpg._group_slot(p_name text) RETURNS bigint
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+RETURN pg_catalog.int8shl(pg_catalog.int8and(pg_catalog.hashtext(p_name),524287),44);
 CREATE TABLE tammarpg.consumer_group (
-    group_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    group_id bigint PRIMARY KEY,
     lane_id bigint NOT NULL REFERENCES tammarpg.lane,
     group_name text COLLATE "C" NOT NULL,
     filters text[] COLLATE "C" NOT NULL,
     ack_timeout interval NOT NULL,
     max_retries integer NOT NULL CHECK (max_retries BETWEEN 0 AND 100),
-    -- Hold reasons behind paused, placed in the alignment gap before the next
-    -- interval so they add no bytes to a row. They stay separate so that
-    -- resuming one hold never lifts another.
+    -- Separate holds behind paused, so resuming one never lifts the other.
+    -- Placed in the alignment gap before an interval, they add no row bytes.
     user_paused boolean NOT NULL DEFAULT false,
     topic_paused boolean NOT NULL DEFAULT false,
-    -- Named as required by a publisher before it registered. It keeps its
-    -- deliveries, and their payloads, until registration adopts it.
+    -- Named as required by a publisher before registering; keeps its deliveries until adopted.
     provisional boolean NOT NULL DEFAULT false,
     retry_delay interval NOT NULL,
     retry_max interval NOT NULL,
@@ -25,6 +29,7 @@ CREATE TABLE tammarpg.consumer_group (
     CHECK (paused=(user_paused OR topic_paused OR provisional))
 );
 CREATE INDEX active_subscriptions ON tammarpg.consumer_group(group_name,group_id) WHERE NOT paused;
+-- Worth its update cost: on lanes with many narrow groups it beats reading every group.
 CREATE INDEX consumer_group_filters ON tammarpg.consumer_group USING gin(filters);
 -- An uncapped claim locks policy without writing a counter.
 CREATE TABLE tammarpg.consumer_budget (
@@ -103,7 +108,6 @@ BEGIN
 END
 $$;
 
--- Shared by lane groups and topic subscriptions, which copy the same policy.
 CREATE FUNCTION tammarpg._check_consumer(p_name text,p_ack_timeout interval,p_max_retries integer,
     p_retry_delay interval,p_retry_max interval,p_required boolean) RETURNS void
 LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
@@ -138,7 +142,6 @@ BEGIN
     IF NOT FOUND THEN RAISE EXCEPTION 'unknown lane' USING ERRCODE='23503'; END IF;
     SELECT * INTO g FROM tammarpg.consumer_group WHERE lane_id=p_lane AND group_name=p_name;
     IF FOUND AND g.provisional THEN
-        -- Registration adopts the backlog that publishers reserved for this name.
         UPDATE tammarpg.consumer_group SET filters=patterns,ack_timeout=p_ack_timeout,max_retries=p_max_retries,
             retry_delay=p_retry_delay,retry_max=p_retry_max,required=p_required,capacity=p_capacity,
             window_seconds=secs,provisional=false,paused=user_paused OR topic_paused
@@ -151,9 +154,9 @@ BEGIN
         END IF;
         RETURN g.group_id;
     END IF;
-    INSERT INTO tammarpg.consumer_group(lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
+    INSERT INTO tammarpg.consumer_group(group_id,lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
         retry_max,required,capacity,window_seconds,topic_paused,paused)
-    SELECT p_lane,p_name,patterns,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,
+    SELECT tammarpg._group_slot(p_name)|nextval('tammarpg.consumer_group_id'),p_lane,p_name,patterns,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,
         p_capacity,secs,h,h FROM (SELECT tammarpg._topic_held(p_lane,p_name) AS h) x
     RETURNING group_id INTO id;
     INSERT INTO tammarpg.consumer_budget(group_id) VALUES(id);
@@ -214,10 +217,8 @@ REVOKE ALL ON FUNCTION tammarpg._consumer_filters(text[]),
     tammarpg.set_consumer_filters(bigint,text,text[]),tammarpg.set_consumer_rate(bigint,text,bigint,interval),
     tammarpg.pause_consumer_group(bigint,text),tammarpg.resume_consumer_group(bigint,text) FROM PUBLIC;
 
--- Topics name lanes with a ':'-separated path of any depth. Subscriptions and
--- prefix rules are matched once, when a topic or a subscription is created,
--- and stored as ordinary consumer groups and lane quota keys. Publishing and
--- claiming never evaluate a pattern.
+-- Topics are ':'-separated lane paths. Patterns are matched only when a topic or
+-- subscription is created; publishing and claiming never evaluate one.
 CREATE SEQUENCE tammarpg.topic_lane AS bigint
     MINVALUE 4503599627370496 MAXVALUE 9007199254740991 START 4503599627370496;
 CREATE TABLE tammarpg.topic (
@@ -273,9 +274,8 @@ LANGUAGE sql STABLE SET search_path=pg_catalog,pg_temp AS $$
         WHERE t.lane_id=p_lane AND (r.paused @> ARRAY['*'] OR r.paused @> ARRAY[p_name]))
 $$;
 
--- Steady state is a single unique-index probe per name. Missing names get a
--- provisional group, or a full one if a subscription of that name exists.
--- Validation runs only here, since every existing name was validated before.
+-- Missing names get a provisional group, or a full one if a subscription has that name.
+-- Only missing names are validated; existing ones already were.
 CREATE FUNCTION tammarpg._provision_consumers(p_lane bigint,p_names text[]) RETURNS void
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE missing text[];
@@ -294,9 +294,9 @@ BEGIN
     -- A template supplies the delivery policy, but not its filters: this lane
     -- was outside its patterns, so only explicitly required events arrive.
     WITH ins AS (
-        INSERT INTO tammarpg.consumer_group(lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
+        INSERT INTO tammarpg.consumer_group(group_id,lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
             retry_max,required,capacity,window_seconds,provisional,topic_paused,paused)
-        SELECT p_lane,n,ARRAY[]::text[],coalesce(s.ack_timeout,'15 minutes'),coalesce(s.max_retries,0),
+        SELECT tammarpg._group_slot(n)|nextval('tammarpg.consumer_group_id'),p_lane,n,ARRAY[]::text[],coalesce(s.ack_timeout,'15 minutes'),coalesce(s.max_retries,0),
             coalesce(s.retry_delay,'1 second'),coalesce(s.retry_max,'5 minutes'),coalesce(s.required,true),
             s.capacity,coalesce(s.window_seconds,1),s.group_name IS NULL,h,h OR s.group_name IS NULL
         FROM unnest(missing) n LEFT JOIN tammarpg.subscription s ON s.group_name=n
@@ -306,7 +306,7 @@ BEGIN
     ) INSERT INTO tammarpg.consumer_budget(group_id) SELECT group_id FROM ins;
 END
 $$;
-REVOKE ALL ON FUNCTION tammarpg._topic_prefixes(text),tammarpg._topic_held(bigint,text),
+REVOKE ALL ON FUNCTION tammarpg._group_slot(text),tammarpg._topic_prefixes(text),tammarpg._topic_held(bigint,text),
     tammarpg._provision_consumers(bigint,text[]) FROM PUBLIC;
 
 -- A partial claim or ACK expands only the affected subscription.

@@ -6,9 +6,7 @@ import (
 	"testing"
 )
 
-// benchQueue answers every write through a fake pipeline, so a benchmark
-// measures only the client's work: validation, batching, encoding and
-// statement selection.
+// benchQueue answers writes with a fake pipeline so benchmarks measure only client work.
 func benchQueue(b *testing.B, options Options) *Queue {
 	q, err := NewWithOptions(nil, options)
 	if err != nil {
@@ -48,8 +46,7 @@ func benchEvents(n int) []Event {
 	return events
 }
 
-// Payloads above the 512-byte threshold that zstd shrinks take the encoded
-// statements, and same-type batches in Pack mode take the frame statements.
+// Compressible payloads over the threshold take the encoded and frame statements.
 func compressibleEvents(n int) []Event {
 	events := make([]Event, n)
 	for i := range events {

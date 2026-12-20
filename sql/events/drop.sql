@@ -1,10 +1,7 @@
--- Dropping marks queued work 'discarded'. Maintenance already deletes settled
--- rows and releases payloads, so no second cleanup path exists. Each call
--- changes at most p_limit rows (a pack row stands for up to 1000 events) and
--- returns the number of events it dropped. Call again until it returns 0.
+-- Dropping marks queued work 'discarded' for maintenance to delete. Each call changes at most
+-- p_limit rows (a pack holds up to 1000 events) and returns events dropped; repeat until 0.
 
--- Packs, then split items. SKIP LOCKED leaves rows a worker holds right now.
--- p_types holds LIKE patterns from _drop_types.
+-- SKIP LOCKED leaves rows a worker holds. p_types holds LIKE patterns from _drop_types.
 CREATE FUNCTION tammarpg._drop_group_events(p_group bigint,p_types text[],p_limit integer)
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE dropped integer; rows integer; items integer;
@@ -46,10 +43,8 @@ BEGIN
 END
 $$;
 
--- Filters as LIKE patterns, or NULL for every type. They route exactly as
--- _consumer_route_keys would: 'a.b' is that type and 'a.b.*' any type that
--- starts with 'a.b.'. A pattern test costs a small fraction of a PL/pgSQL call
--- on every scanned row. '_' is the only LIKE metacharacter filters allow.
+-- Filters as LIKE patterns (NULL for all), matching _consumer_route_keys: 'a.b' is that
+-- type, 'a.b.*' any type under 'a.b.'. '_' is the only LIKE metacharacter filters allow.
 CREATE FUNCTION tammarpg._drop_types(p_types text[]) RETURNS text[]
 LANGUAGE sql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
     SELECT CASE WHEN p_types IS NULL OR '*'=ANY(f) THEN NULL
@@ -106,11 +101,8 @@ BEGIN
 END
 $$;
 
--- Removes one lane's group and everything still queued for it, in bounded
--- calls. Returns true once the group is gone. The first call stops new routing
--- by filter. A call that finds less than a full batch fences the lane, so
--- neither a publisher naming the group nor a claim can race the delete, waits
--- for rows a worker holds, and discards what is left.
+-- Bounded calls; returns true once the group is gone. The first call stops filter routing.
+-- A call finding less than a full batch locks the lane, waits for held rows and discards the rest.
 CREATE FUNCTION tammarpg.drop_consumer_group(p_lane bigint,p_name text,p_limit integer DEFAULT 5000)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE g tammarpg.consumer_group%ROWTYPE; n integer;
@@ -123,9 +115,7 @@ BEGIN
         WHERE group_id=g.group_id;
         RETURN false;
     END IF;
-    -- Count without locking. A full batch is dropped and the call returns.
-    -- Fewer rows are finished here even while publishers still name the group,
-    -- and the lane is locked before any row, so two calls cannot deadlock.
+    -- Count without locking; the lane is locked before any row, so two calls cannot deadlock.
     SELECT count(*) INTO n FROM (
         (SELECT 1 FROM tammarpg.consumer_pack c WHERE c.scheduled=ANY('{f,t}'::boolean[])
             AND c.group_id=g.group_id AND c.state='ready' LIMIT p_limit)

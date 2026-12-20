@@ -3,7 +3,7 @@
 Run background jobs with `pgx` on Go 1.25+ and PostgreSQL 15+. The Go client shares consumer groups with the [other tammarpg SDKs](../../README.md). Install the [database schema](../../sql/install.sql) as the database owner, then add the Go module.
 
 ```sh
-go get github.com/junyeongCHOI/tammarpg/sdk/go@v1.5.0
+go get github.com/junyeongCHOI/tammarpg/sdk/go@v1.5.1
 ```
 
 `Open` accepts a PostgreSQL connection string. An empty string uses the standard `PG*` environment variables. Run the setup calls in the example with the schema owner's credentials.

@@ -1,8 +1,6 @@
--- Optional 1-message paths. The same tables, indexes, quotas, receipts and
--- storage policies as the regular APIs. No producer or consumer arrays.
+-- Optional single-message paths over the same tables, quotas and receipts as the batch APIs.
 
--- Use a fixed shape on the hot UTC-hour path. The batched functions retain
--- responsibility for sparse hours, non-TTL jobs and conflict validation.
+-- Hot prepared-hour path only; batch functions handle sparse hours, non-TTL jobs and conflicts.
 CREATE FUNCTION tammarpg.solo_put(
     p_lane bigint,p_id uuid,p_payload text,p_ttl interval
 ) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan AS $$
@@ -63,8 +61,7 @@ BEGIN
 END
 $$;
 
--- Only callable from the restricted API functions below. The caller owns
--- the candidate lock. NULL means denied. This does not cache job receipts.
+-- The caller holds the candidate lock. Returns the admission time, or NULL if denied.
 CREATE FUNCTION tammarpg._solo_admit(p_lane bigint,p_due timestamptz,p_expiry timestamptz)
 RETURNS timestamptz LANGUAGE plpgsql AS $$
 DECLARE
@@ -175,8 +172,7 @@ BEGIN
 END
 $$;
 
--- Exactly one buffered UUID per call, including when the producer used a
--- multi-item block. Other modes use the original worker functions.
+-- One buffered UUID per call, even from multi-item blocks; other modes use the regular functions.
 CREATE FUNCTION tammarpg.solo_scheduled(
     p_lane bigint,p_previous uuid,p_first integer,p_receipt uuid,p_timeout interval
 ) RETURNS TABLE(acknowledged boolean,block_id uuid,first_offset integer,receipt uuid,item_count integer,
@@ -230,8 +226,7 @@ BEGIN
 END
 $$;
 
--- A lane may still own unspent permits when the global quota shows full.
--- Never sleep through a due job solely because of that global counter.
+-- A lane may hold unspent permits while the global quota is full; never sleep on that alone.
 CREATE FUNCTION tammarpg.solo_wait_ms(p_lane bigint,p_cap_ms integer DEFAULT 200)
 RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE
@@ -269,8 +264,7 @@ CREATE INDEX scale_block_ready ON tammarpg.once_block
     (lane_id,buffered,tammarpg.shard_for(block_id),coalesce(expires_at,'infinity'::timestamptz),created_at,block_id)
     WHERE scheduled_at IS NULL AND next_offset<item_count AND NOT hibernated;
 
--- A physical address is an optional short-lived accelerator, never an identity.
--- Always compare both UUIDs. A moved/archived tuple falls back to its PK.
+-- p_hint is only an accelerator: both UUIDs are always compared, falling back to the PK.
 CREATE FUNCTION tammarpg.scale_turn(
     p_lane bigint,p_shard integer,p_previous uuid,p_receipt uuid,p_timeout interval,p_hint tid DEFAULT NULL
 ) RETURNS TABLE(acknowledged boolean,event_id uuid,receipt uuid,payload text,
@@ -331,8 +325,8 @@ BEGIN
 END
 $$;
 
--- One block range per call. A previous receipt may belong to another shard
--- of this lane so a worker can rotate shards without an extra ACK round trip.
+-- One block range per call. The previous receipt may be from another shard of this
+-- lane, so workers rotate shards without an extra ACK round trip.
 CREATE FUNCTION tammarpg.scale_block_turn(
     p_lane bigint,p_shard integer,p_previous uuid,p_first integer,p_receipt uuid,
     p_limit integer,p_timeout interval,p_buffered boolean,p_scheduled boolean
@@ -354,8 +348,7 @@ BEGIN
     END IF;
     acknowledged := false;
     IF p_previous IS NOT NULL THEN
-        -- Keep both per-item APIs valid. Only count bits that were not
-        -- already ACKed. Explicit failure prevents a whole-range success.
+        -- Count only bits not already ACKed; any explicit failure prevents whole-range success.
         SELECT i.ctid AS pos,i.item_count AS len,i.item_count-bit_count(i.acked) AS added
         INTO done FROM ONLY tammarpg.block_issue i JOIN tammarpg.once_block j ON j.block_id=i.block_id
         WHERE i.block_id=p_previous AND i.first_offset=p_first AND i.receipt=p_receipt

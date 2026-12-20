@@ -361,7 +361,6 @@ BEGIN
               AND (whole_packs OR e.pack_id IS NULL OR NOT EXISTS(SELECT FROM tammarpg.consumer_pack c WHERE c.pack_id=e.pack_id))
             RETURNING e.pack_id,e.frame_index
         ), delta AS MATERIALIZED (
-            -- Update each frame once per cleanup slice.
             SELECT pack_id,count(*)::integer AS n,bit_or(1::bigint << frame_index::integer) AS mask
             FROM closed WHERE frame_index IS NOT NULL GROUP BY pack_id
         ), partial AS (
@@ -379,7 +378,7 @@ BEGIN
     RETURN n;
 END
 $$;
--- On-demand cleanup preserves the configured deduplication window.
+-- Never purges history, so the deduplication window stays intact.
 CREATE FUNCTION tammarpg.maintain_consumer_events(p_limit integer DEFAULT 5000)
 RETURNS integer LANGUAGE sql SET search_path=pg_catalog,pg_temp AS $$
     SELECT tammarpg._maintain_consumer_events(p_limit,0)

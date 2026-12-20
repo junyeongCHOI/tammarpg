@@ -32,10 +32,8 @@ func NewUUID() UUID {
 	return id
 }
 
-// NewUUIDv7 makes a time-ordered version-7 UUID: 48 bits of Unix milliseconds,
-// then 74 random bits. Use it for event and job IDs. New keys land near the end
-// of PostgreSQL's B-tree indexes instead of on a random page, so each write logs
-// far fewer full-page images to WAL than with NewUUID.
+// NewUUIDv7 makes a time-ordered version-7 UUID. Prefer it for event IDs:
+// ordered keys append to B-tree indexes and write less WAL than NewUUID.
 func NewUUIDv7() UUID {
 	id := NewUUID()
 	ms := uint64(time.Now().UnixMilli())
@@ -106,9 +104,8 @@ type Event struct {
 	Type        string
 	Payload     []byte
 	ScheduledAt *time.Time
-	// Required consumers each receive the event whatever their filters. Every
-	// event in one PublishEvents call must name the same set. Publishing reads
-	// it; delivered events leave it empty.
+	// Required consumers receive the event regardless of filters. All events in
+	// one PublishEvents call must share the set. Delivered events leave it empty.
 	Required RequiredConsumers
 }
 
@@ -139,7 +136,7 @@ type Options struct {
 	SingleConcurrency                  int
 	PipelineDepth, PipelineConnections int
 	PipelineTimeout                    time.Duration
-	// Open calls OnIdleError when an idle connection fails a health check.
+	// OnIdleError reports failed idle health checks on pools made by Open.
 	OnIdleError func(error)
 }
 

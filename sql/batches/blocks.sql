@@ -126,8 +126,7 @@ CREATE TABLE tammarpg.block_error (
     FOREIGN KEY (block_id, first_offset) REFERENCES tammarpg.block_issue
 );
 
--- Preserve original array subscripts. The unused NULL slots carry no payload,
--- while each unacknowledged body still matches its issue bitmap and receipt.
+-- NULLs acked slots, keeping subscripts aligned with issue bitmaps and receipts.
 CREATE FUNCTION tammarpg._block_keep_unacked(p_block uuid,p_bodies bytea[])
 RETURNS bytea[] LANGUAGE sql STABLE SET search_path=pg_catalog,pg_temp AS $$
     WITH done AS MATERIALIZED (
@@ -396,8 +395,8 @@ BEGIN
 END
 $$;
 
--- Expand only unresolved offsets for operator queries. An elapsed timer never
--- changes the dispatch cursor. Failure, expiry and timeout are disjoint.
+-- Unresolved offsets only. An elapsed timer never moves the dispatch cursor;
+-- failure, expiry and timeout are disjoint.
 CREATE VIEW tammarpg.block_dlq AS
 SELECT contents.lane_id, contents.block_id, contents.item_offset, reason, dead_at, error_text,
        CASE WHEN contents.buffered THEN substring(contents.body FROM 17) ELSE contents.body END AS payload,

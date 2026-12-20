@@ -1,6 +1,5 @@
--- Shared fixed-window quotas with a bounded, transactional balance per shard.
--- The administrative API is owner-only. Claims run in short READ COMMITTED
--- transactions, after locking one candidate. No issuing work outside SQL.
+-- Per-shard balances drawn from shared fixed-window quotas; the admin API is owner-only.
+-- Claims run in short READ COMMITTED transactions after locking one candidate.
 
 CREATE TABLE tammarpg.scale_credit (
     lane_id bigint NOT NULL REFERENCES tammarpg.lane ON DELETE CASCADE,
@@ -15,8 +14,7 @@ CREATE TABLE tammarpg.scale_credit (
     CHECK (remaining=0 OR (valid_from IS NOT NULL AND valid_until IS NOT NULL AND valid_from<valid_until))
 ) WITH (fillfactor=65);
 
--- Serialize with lane policy changes. Discard obsolete credits, never refund
--- an old charge into a potentially different window. Reapplying is a no-op.
+-- Discards obsolete credits rather than refunding into a possibly different window.
 CREATE FUNCTION tammarpg.configure_scale(p_lane bigint,p_quantum integer)
 RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE keys text[];
@@ -24,8 +22,7 @@ BEGIN
     IF p_lane IS NULL OR p_quantum IS NULL OR p_quantum NOT BETWEEN 1 AND 65536 THEN
         RAISE EXCEPTION 'lane and quantum 1..65536 required' USING ERRCODE='22023';
     END IF;
-    -- Serialize first provisioning with group policy changes. A newly
-    -- created cache cannot be missed by an in-progress pause or rate edit.
+    -- Serialize with group policy changes so a pause or rate edit cannot miss new credits.
     PERFORM pg_advisory_xact_lock(1634828657,7);
     SELECT l.quota_keys INTO STRICT keys FROM tammarpg.lane l WHERE l.lane_id=p_lane FOR NO KEY UPDATE;
     INSERT INTO tammarpg.scale_credit AS c(lane_id,shard,quantum,quota_keys)
@@ -49,8 +46,7 @@ CREATE TRIGGER reset_scale_after_policy_change AFTER UPDATE OF quota_keys ON tam
 FOR EACH ROW WHEN (OLD.quota_keys IS DISTINCT FROM NEW.quota_keys)
 EXECUTE FUNCTION tammarpg._reset_scale();
 
--- Optional group-wide prepaid balance for high fan-out, single-key lanes.
--- It costs 16 rows per enabled group regardless of group cardinality.
+-- Optional group-wide prepaid balance for high fan-out, single-key lanes: 16 rows per group.
 CREATE TABLE tammarpg.group_credit (
     group_key text COLLATE "C" REFERENCES tammarpg.quota(quota_key) ON DELETE CASCADE,
     shard smallint NOT NULL CHECK (shard BETWEEN 0 AND 15),
@@ -62,9 +58,8 @@ CREATE TABLE tammarpg.group_credit (
 ) WITH (fillfactor=60);
 REVOKE ALL ON tammarpg.group_credit FROM PUBLIC;
 
--- The global ledger is also used by lease workers. Only the refill needs
--- locks on global rows. Charge in the intersection of all aligned windows.
--- A single claim spends at most p_wanted credits and reports its clock sample.
+-- Only refills lock the global quota rows, which lease workers share.
+-- Charges within the intersection of all aligned windows; grants at most p_wanted.
 CREATE FUNCTION tammarpg._scale_take(
     p_lane bigint,p_shard integer,p_wanted integer,p_due timestamptz,p_expiry timestamptz
 ) RETURNS TABLE(granted integer,admitted_at timestamptz)
@@ -111,10 +106,8 @@ BEGIN
         SELECT l.quota_keys INTO STRICT keys FROM tammarpg.lane l WHERE l.lane_id=p_lane FOR KEY SHARE OF l;
     END IF;
 
-    -- Large fan-out groups usually have a single direct counter and no
-    -- preallocation. Lock, read and debit its current tuple without sorting
-    -- a one-key array or making a second ledger lookup. Preserve the same
-    -- post-lock TTL, pause, clock rollback and window-change checks.
+    -- Single-key fast path: no sort or second lookup, but the same post-lock
+    -- TTL, pause, clock rollback and window-change checks.
     IF NOT configured AND cardinality(keys)=1 AND array_ndims(keys)=1 THEN
         single_key:=keys[array_lower(keys,1)];
         SELECT g.ctid AS pos,g.remaining,g.quantum,g.valid_from,g.valid_until
@@ -147,8 +140,7 @@ BEGIN
         window_at:=date_bin(make_interval(secs=>policy.window_seconds),admitted_at,'epoch'::timestamptz);
         IF policy.window_start>window_at THEN RETURN NEXT; RETURN; END IF;
         spent:=CASE WHEN policy.window_start=window_at THEN policy.used ELSE 0 END;
-        -- A previous single may have left a partial block. Top it up under
-        -- the ledger lock if possible. Never carry permits over a boundary.
+        -- Top up a partial block left by a previous claim; never carry permits across windows.
         IF shared AND credit.valid_from=window_at AND admitted_at<credit.valid_until THEN
             carry:=credit.remaining;
         END IF;
@@ -167,8 +159,7 @@ BEGIN
                 IF NOT FOUND THEN RAISE serialization_failure; END IF;
             END IF;
         ELSIF shared THEN
-            -- A different slot may still hold unspent permits for this same group.
-            -- Never wait for another slot after locking the global ledger.
+            -- Borrow from another slot of this group, never waiting while holding the ledger lock.
             SELECT g.ctid AS pos,g.remaining,g.valid_from,g.valid_until INTO donor
             FROM ONLY tammarpg.group_credit g WHERE g.group_key=single_key AND g.remaining>0
               AND g.valid_from=window_at AND admitted_at<g.valid_until
@@ -190,8 +181,7 @@ BEGIN
         admitted_at := clock_timestamp();
         IF p_due>admitted_at OR p_expiry<=admitted_at THEN RETURN NEXT; RETURN; END IF;
         IF cardinality(keys)=0 THEN granted:=p_wanted; RETURN NEXT; RETURN; END IF;
-        -- Reduce speculative reservations as the tightest quota runs out.
-        -- A requested block can still consume all remaining permits directly.
+        -- Shrink speculative reservations as the tightest quota runs out, never below p_wanted.
         IF configured AND c.quantum>p_wanted THEN
             SELECT greatest(p_wanted,least(c.quantum,min(
                 CASE WHEN q.window_start+make_interval(secs=>q.window_seconds)>admitted_at
@@ -218,12 +208,10 @@ BEGIN
         UPDATE ONLY tammarpg.scale_credit s SET remaining=0,valid_from=NULL,valid_until=NULL WHERE s.ctid=c.pos;
     END IF;
 
-    -- A pause cleared every local balance for this lane. There is
-    -- nothing to borrow until resume invalidates the negative cache.
+    -- Paused: balances were cleared and stay empty until resume.
     IF next_check='infinity' OR c.retry_at='infinity' THEN RETURN NEXT; RETURN; END IF;
-    -- Shared capacity is exhausted. Spend a balance already paid by this
-    -- same lane without blocking the owner or acquiring a second quota lock.
-    -- SKIP LOCKED also avoids inversion with a concurrent refill or reset.
+    -- Quota exhausted: spend this lane's prepaid balance from another shard.
+    -- SKIP LOCKED avoids blocking and lock inversion with a concurrent refill or reset.
     SELECT s.ctid AS pos,s.remaining,s.valid_from,s.valid_until INTO donor
     FROM ONLY tammarpg.scale_credit s
     WHERE s.lane_id=p_lane AND s.shard<>p_shard AND s.quota_keys=keys

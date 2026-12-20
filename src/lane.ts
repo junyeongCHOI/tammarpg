@@ -8,8 +8,7 @@ export interface LanePage {
   readonly limit: number;
 }
 
-// pg binds both primitive types as their exact decimal text. Leave binary
-// payloads and UUID arrays alone, and avoid allocating a Buffer per ID.
+// pg sends number and bigint as exact decimal text, so no per-ID Buffer is needed.
 export function laneParam(id: LaneId): LaneId {
   if (typeof id === 'bigint'
     ? id < -9223372036854775808n || id > 9223372036854775807n
@@ -19,8 +18,7 @@ export function laneParam(id: LaneId): LaneId {
   return id;
 }
 
-// Queries cast BIGINT to text so a global pg int8 parser cannot round it.
-// Preserve the previous number result for every exactly safe lane ID.
+// BIGINT is read as text so a global pg int8 parser can't round it; safe IDs stay numbers.
 export function readLane(text: string): LaneId {
   const n = Number(text);
   return Number.isSafeInteger(n) ? n : BigInt(text);

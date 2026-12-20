@@ -89,8 +89,8 @@ var encoders = map[zstd.EncoderLevel]func() *zstd.Encoder{
 	zstd.SpeedBestCompression:   newEncoder(zstd.SpeedBestCompression, true),
 }
 
-// Shared frames can save space even when payload bytes have few repeated
-// sequences. Retain the existing encoding for individually compressed values.
+// Frames entropy-code all literals, which saves space even with few repeated
+// sequences. Individually compressed values keep their encoding.
 var frameEncoders = map[zstd.EncoderLevel]func() *zstd.Encoder{
 	zstd.SpeedFastest: newEncoder(zstd.SpeedFastest, true),
 	zstd.SpeedDefault: newEncoder(zstd.SpeedDefault, true),

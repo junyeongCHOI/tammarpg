@@ -67,9 +67,7 @@ DECLARE cfg record; spec record; old record; tag text; new_id bigint; cleanup te
 BEGIN
     SELECT * INTO STRICT cfg FROM pg_temp.tammarpg_registration;
     tag := '/* tammarpg-cron '||cfg.prefix||' */ ';
-    -- Run records carry the registration tag even after a job is unscheduled
-    -- and re-created under a new job ID. The per-second groups job alone writes
-    -- 86,400 records a day: keep successes for an hour, other outcomes a week.
+    -- Match the tag, not jobid (new on re-creation). The groups job logs 86,400 runs a day.
     cleanup := format($cleanup$DELETE FROM cron.job_run_details r
 WHERE r.username=current_user AND r.database IN (%L,'postgres')
 AND starts_with(r.command,%L) AND r.end_time < now()-CASE WHEN r.status='succeeded'

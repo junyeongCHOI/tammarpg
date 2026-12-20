@@ -21,7 +21,7 @@ tammarpg는 Node.js, Bun, Go, Python, Rust에서 쓰는 PostgreSQL 작업 큐입
 PostgreSQL 15 이상과 Node.js가 필요합니다. Node.js는 22.x에서 22.15 이상, 그 외에는 23.8 이상을 지원합니다. Node.js 프로젝트에서 쓰기용 DB에 맞게 `PGHOST`, `PGPORT`, `PGUSER`를 설정하고 DB 소유자 계정으로 한 번만 실행하세요. 레인(lane)은 번호로 구분하는 큐입니다. 아래 명령은 42번 큐를 만듭니다.
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.5.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.5.1
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql

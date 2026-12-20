@@ -4,7 +4,7 @@ use crate::text::{check_reason, check_shard, pairs};
 use crate::wire::{Interval, array_ranges, check_batch_size};
 use crate::*;
 
-/// A claimed range. Bodies are decoded on demand from one backing buffer.
+/// A claimed range whose bodies decode on demand from one backing buffer.
 #[derive(Debug)]
 pub struct Block {
     pub id: Uuid,

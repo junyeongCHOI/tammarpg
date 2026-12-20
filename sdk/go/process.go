@@ -13,7 +13,7 @@ import (
 
 type ProcessOptions struct {
 	ClaimOptions
-	// Limit defaults to 64; Concurrency defaults to one handler at a time.
+	// Limit defaults to 64 and Concurrency to 1.
 	Limit       int
 	Concurrency int
 }
@@ -139,9 +139,7 @@ type WorkerOptions struct {
 
 type LaneHandler func(context.Context, int64, DeliveredEvent) error
 
-// turnWeight reads a lane's weight from a discovery page. Weights stay nil
-// while every ready lane has the default weight 1. Burst (at most 1024) times
-// an int16 weight cannot overflow an int.
+// Weights is nil when every lane has weight 1. Burst*weight fits in an int.
 func turnWeight(weights []int16, index int) int {
 	if index < len(weights) {
 		return max(int(weights[index]), 1)
@@ -203,8 +201,7 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 	}()
 	active := context.WithoutCancel(ctx)
 
-	// Slots share one discovery page. Once a page is assigned, even a slow
-	// active lane cannot delay discovery by a slot that has finished its work.
+	// Slots share one discovery page, so a slow lane never delays a finished slot.
 	var discovery sync.Mutex
 	var lanes []int64
 	var weights []int16
@@ -230,8 +227,7 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 			if turns == 0 {
 				idleUntil = time.Now().Add(options.IdleWait)
 			} else if after == 0 {
-				// Claims use SKIP LOCKED. A short complete scan can keep
-				// the worker pool busy even when only one lane has work.
+				// Claims use SKIP LOCKED, so one ready lane can keep every worker busy.
 				turns = max(turns, options.MaxWorkers)
 			}
 			after = 0

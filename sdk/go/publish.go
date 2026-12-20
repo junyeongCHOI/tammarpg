@@ -54,7 +54,6 @@ func (q *Queue) publishOne(ctx context.Context, lane int64, event Event, ttl tim
 		defer q.singles.release(gate)
 	}
 	body, changed := q.codec.encode(event.Payload)
-	// Without required consumers the statement and its arguments are unchanged.
 	required := event.Required.set
 	var added bool
 	if !changed {
@@ -256,7 +255,7 @@ func (c *PayloadCodec) packFrames(events []Event) [][]byte {
 	for start := 0; start < len(events); {
 		end := min(start+frameMembers, len(events))
 		if len(events)-end == 1 {
-			end-- // The final two frames contain 63 and 2 members.
+			end-- // Avoid a one-member final frame.
 		}
 		frame, spare := c.encodeFrame(events[start:end], scratch)
 		if frame == nil {

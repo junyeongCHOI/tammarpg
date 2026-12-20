@@ -21,8 +21,8 @@ type LanePage struct {
 	Lanes []int64
 	// Next is a consumer group ID. A page with Next set can be empty.
 	Next *int64
-	// Weights has one weight, 1..1000, per lane in Lanes. It is nil while every
-	// lane has the default weight 1, and always nil before tammarpg 1.5.
+	// Weights has one weight, 1..1000, per lane in Lanes. It is nil when every
+	// lane has weight 1 or the database predates weights.
 	Weights []int16
 }
 
@@ -34,7 +34,7 @@ func (q *Queue) ReadyEventLanes(ctx context.Context, group string, scheduled boo
 		if code := sqlState(err); code != "42883" && code != "42501" {
 			return page, err
 		}
-		// An older database has no weights. Every lane then takes equal turns.
+		// Older databases lack weights, so every lane takes equal turns.
 		q.legacyTurns.Store(true)
 		page = LanePage{}
 	}

@@ -5,7 +5,7 @@ import { laneParam, readLane, type LaneId, type LanePage } from './lane.js';
 
 type QueryRows = <T extends unknown[]>(name: string, text: string, values: unknown[]) => Promise<T[]>;
 
-/** Group operations use the queue's regular connection pool. */
+/** Runs on the queue's regular pool. */
 export class GroupAdmin {
   constructor(private readonly rows: QueryRows) {}
 

@@ -9,26 +9,20 @@ use crate::*;
 
 const MAX_REQUIRED: usize = 64;
 
-/// Up to 64 consumer names that must each receive an event, whatever their
-/// filters, including a name that has not registered on the lane yet. Its copy
-/// waits, payload included, until `create_consumer_group` adopts it.
-///
-/// Build a set once and reuse it: the names are validated, deduplicated and
-/// sorted, and the `text[]` parameter is encoded only here. Clones share it.
-/// An empty set means no required consumers.
+/// Up to 64 consumer names that must each receive an event, whatever their filters.
+/// An unregistered name's copy waits until `create_consumer_group` adopts it.
+/// Names are validated and encoded once, so reuse a set; an empty set names none.
 #[derive(Clone)]
 pub struct RequiredConsumers(Arc<Set>);
 
 struct Set {
     names: Box<[String]>,
-    // Precomputed so that the batch key hashes one word per event.
+    // Precomputed so a batch key hashes one word.
     hash: u64,
-    // Binary text[] with element type text, sent as is. Empty for no names.
+    // Encoded binary text[]; empty when there are no names.
     param: Box<[u8]>,
 }
 
-/// The required set in an automatic batch key. Without a set it hashes
-/// nothing, so a plain key hashes exactly as it did before 1.5.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct RequiredKey(pub(crate) Option<RequiredConsumers>);
 
@@ -47,8 +41,7 @@ impl RequiredConsumers {
         I::Item: AsRef<str>,
     {
         let names = names.into_iter();
-        // A small array or slice, the common case, allocates its list once.
-        // Larger lists grow instead, which measured faster than one big block.
+        // Small inputs allocate once; larger ones grow, which measured faster.
         let mut sorted = Vec::with_capacity(names.size_hint().0.min(16));
         for name in names {
             if sorted.len() == MAX_REQUIRED {
@@ -60,7 +53,7 @@ impl RequiredConsumers {
             check_name(name, 128)?;
             sorted.push(name.to_owned());
         }
-        // PostgreSQL compares these names under the C collation: byte order.
+        // Byte order, matching PostgreSQL's C collation.
         sorted.sort_unstable();
         sorted.dedup();
         let mut hasher = std::hash::DefaultHasher::new();
@@ -89,8 +82,7 @@ impl RequiredConsumers {
 // PostgreSQL's own encoding of '{}': no dimensions.
 const EMPTY_TEXT_ARRAY: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 25];
 
-/// Binary text[] with element type text. Names are at most 128 bytes and 64
-/// in number, so every length fits an i32.
+/// Binary text[]. At most 64 names of 128 bytes, so each length fits an i32.
 fn text_array(names: &[String]) -> Box<[u8]> {
     if names.is_empty() {
         return Box::default();
@@ -107,7 +99,6 @@ fn text_array(names: &[String]) -> Box<[u8]> {
         param.put_slice(name.as_bytes());
     }
     debug_assert_eq!(param.len(), size);
-    // Exact capacity, so this does not reallocate.
     param.into_boxed_slice()
 }
 
@@ -155,12 +146,10 @@ impl ToSql for RequiredConsumers {
     to_sql_checked!();
 }
 
-/// The set an event routes, or None when it names no consumers.
 pub(crate) fn required<'a>(event: &Event<'a>) -> Option<&'a RequiredConsumers> {
     event.required.filter(|set| !set.is_empty())
 }
 
-/// One statement routes one set. Identical sets usually share a reference.
 pub(crate) fn same_required(a: Option<&RequiredConsumers>, b: Option<&RequiredConsumers>) -> bool {
     match (a, b) {
         (None, None) => true,

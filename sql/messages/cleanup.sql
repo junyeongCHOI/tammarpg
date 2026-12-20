@@ -19,8 +19,8 @@ BEGIN
 END
 $$;
 
--- Compact only terminal IDs whose bodies have retired. Delete and append history atomically.
--- Treat p_after as a scan hint and recheck locks and eligibility each time.
+-- Moves terminal IDs with retired bodies to history atomically.
+-- p_after is only a scan hint; locks and eligibility are rechecked.
 CREATE FUNCTION tammarpg._compact_s1_chunk(
     p_limit integer, p_after tid, OUT moved integer, OUT next_pos tid
 )
@@ -104,8 +104,7 @@ RETURNS integer LANGUAGE sql SET search_path=pg_catalog,pg_temp AS $$
     SELECT c.moved FROM tammarpg._compact_s1_chunk(p_limit,NULL) c
 $$;
 
--- A future-skewed key stays under the active primary key. That key still
--- validates retries and late ACKs without influencing the ordered replay fence.
+-- Future-skewed keys stay in s1_job to validate retries and late ACKs, outside the replay fence.
 CREATE FUNCTION tammarpg.prune_s1_unordered_history(p_hours integer,p_limit integer)
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' AS $$
 DECLARE n integer;
@@ -132,7 +131,6 @@ END
 $$;
 REVOKE ALL ON FUNCTION tammarpg.prune_s1_unordered_history(integer,integer) FROM PUBLIC;
 
--- Repeat full cleanup chunks within budget. Stop on an unsuccessful DROP.
 CREATE PROCEDURE tammarpg.maintain_s1_bodies(p_keep integer,p_keep_all boolean)
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -175,8 +173,8 @@ END
 $$;
 REVOKE ALL ON PROCEDURE tammarpg.maintain_s1_bodies(integer,boolean) FROM PUBLIC;
 
--- One observation per automatic run. The foreground never reads or writes
--- this table. Only an unfinished run can seed the next chunk size.
+-- Stats of the last automatic run; the foreground never touches this table.
+-- Only an unfinished run seeds the next chunk size.
 CREATE TABLE tammarpg.s1_compaction (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     finished_at timestamptz NOT NULL,
@@ -187,8 +185,7 @@ CREATE TABLE tammarpg.s1_compaction (
 );
 REVOKE ALL ON tammarpg.s1_compaction FROM PUBLIC;
 
--- Standalone CALL. Each chunk commits before another is selected. A positive
--- p_batches preserves the 5000-row fixed limit for explicit operator caps.
+-- Standalone CALL; commits per chunk. p_batches>0 uses fixed 5000-row chunks.
 CREATE PROCEDURE tammarpg.maintain_s1_recent(
     p_history_hours integer DEFAULT 24, p_batches integer DEFAULT 0,
     p_keep_hours integer DEFAULT NULL
@@ -261,25 +258,21 @@ BEGIN
             more_unordered:=unordered_count>=chunk;
             pruned_total:=pruned_total+unordered_count;
         END IF;
-        -- A short hinted scan never proves the earlier pages are empty.
-        -- Revisit the prefix once without a cursor, including any skipped
-        -- locks or physical positions reused by other transactions.
+        -- A short hinted scan does not prove earlier pages empty: rescan once without
+        -- a cursor to catch skipped locks and reused TIDs.
         EXIT WHEN transferred<chunk AND NOT more_cold AND NOT more_unordered AND after_pos IS NULL;
         after_pos:=CASE WHEN transferred=chunk AND p_batches=0 THEN next_pos END;
         IF p_batches>0 THEN
             EXIT WHEN rounds>=p_batches;
         ELSE
-            -- 1,000..10,000 rows, with hysteresis to avoid oscillation.
-            -- Include WAL flush and cold-body cost, not only DELETE time.
+            -- Hysteresis avoids oscillation; timing includes WAL flush and cold-body cost.
             cost_ms:=extract(epoch FROM clock_timestamp()-tick)*1000;
             IF cost_ms<45 THEN
                 chunk:=least(10000,chunk*2);
             ELSIF cost_ms>120 THEN
                 chunk:=greatest(1000,chunk/2);
             END IF;
-            -- Soft limit checked between commits. Leave headroom for other
-            -- work in the one-minute schedule. No count(*) or queue scans
-            -- just to estimate demand. A busy or locked tail is retried.
+            -- Soft limit between commits leaves headroom in the one-minute schedule.
             IF clock_timestamp()>=started+interval '40 seconds' OR rounds>=10000 THEN
                 hit:=true;
                 EXIT;
@@ -287,8 +280,7 @@ BEGIN
             PERFORM pg_sleep(least(0.01,greatest(0.001,cost_ms/10000.0))::double precision);
         END IF;
     END LOOP;
-    -- The floor is monotonic. Retire only consecutive oldest hours, with a
-    -- separate transaction for each drop so each exclusive lock stays short.
+    -- The floor is monotonic: retire oldest hours in order, one short transaction per drop.
     LOOP
         BEGIN
             SELECT r.dropped INTO retired FROM tammarpg.retire_s1_history_hour(p_history_hours) r;

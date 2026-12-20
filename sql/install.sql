@@ -1,4 +1,4 @@
--- Run once on the writer. The schema and all grants commit together.
+-- Run once on the writer.
 \set ON_ERROR_STOP on
 \if :{?compact}
 \else

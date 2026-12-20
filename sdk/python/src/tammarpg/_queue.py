@@ -28,9 +28,9 @@ _EVENT_TYPE = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 _ONE_SECOND = timedelta(seconds=1)
 _MISSING_ROUTINE = ("42883", "42501")
 _BIND_LIMIT = (1 << 30) - 1
-_BIND_HEADERS = 1024  # Space for the Bind header, scalar arguments and array headers.
-_BIND_PER_EVENT = 20 + 4 + 4 + 12 + 36  # UUID, type, payload, timestamp, and digest with lengths.
-_BIND_PER_NAME = 4 + 128  # A required consumer name of at most 128 UTF-8 bytes with its length.
+_BIND_HEADERS = 1024  # Bind header, scalar arguments and array headers.
+_BIND_PER_EVENT = 20 + 4 + 4 + 12 + 36  # UUID, type, payload, timestamp and digest, with lengths.
+_BIND_PER_NAME = 4 + 128  # One name of up to 128 UTF-8 bytes, with its length.
 
 
 def _limit(count: int) -> int:
@@ -40,12 +40,11 @@ def _limit(count: int) -> int:
 
 
 def _batch_required(batch: tuple[Event, ...]) -> Required | None:
-    """One statement routes one set of required consumers."""
     if not batch:
         return None
     names = [event.required for event in batch]
     first = names[0]
-    # Plain batches, and ones that reuse one list, pass with identity checks in C.
+    # Plain batches and ones sharing one list pass via identity checks in C.
     if names.count(first) == len(names):
         return None if first is None else required_consumers(first)
     required = required_consumers(first)
@@ -330,10 +329,9 @@ class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
         return GroupMaintenance(*row) if row is not None else None
 
     async def maintain_consumer_events(self, limit: int = 5000) -> int:
-        """Run one bounded database-wide maintenance step.
+        """Run one bounded database-wide maintenance step and return the rows changed.
 
-        Returns the rows changed, or 0 when nothing is due or another session
-        is already running maintenance.
+        Returns 0 when nothing is due or another session is running maintenance.
         """
         try:
             changed, frame_id, removed, data = await self._pool.fetchrow(
@@ -371,7 +369,6 @@ class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
     ) -> bool:
         body = event.payload
         wire = self._codec.encode(body)
-        # Without required consumers the statement is unchanged.
         if wire is body:
             if required is None:
                 return await self._write(
@@ -645,7 +642,7 @@ class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
                     "SELECT lanes,next_group,weights FROM tammarpg.ready_event_turns($1,$2,$3,$4)", *args,
                 )
             except asyncpg.PostgresError as error:
-                # An older database has no weights. Every lane then takes equal turns.
+                # Older databases lack weights, so every lane takes equal turns.
                 if error.sqlstate not in _MISSING_ROUTINE:
                     raise
                 self._legacy_turns = True

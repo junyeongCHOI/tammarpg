@@ -1,4 +1,4 @@
-// A single lane has 16 shards. An event pool can span many lanes.
+// Shards per lane. Event pools may span many lanes.
 const SHARDS = 16;
 
 function bounds(min: number, max: number) {
@@ -15,7 +15,7 @@ export function workersForCapacity(capacity: number, workersPerUnit = 1, min = 1
   return Math.min(max, Math.max(min, Math.floor(capacity * workersPerUnit)));
 }
 
-/** Static ownership for independently launched workers. Keep the same width across processes. */
+/** Static shard ownership; use the same `workers` count in every process. */
 export function workerShards(workerId: number, workers: number): number[] {
   bounds(workers, SHARDS);
   if (!Number.isInteger(workerId) || workerId < 0 || workerId >= workers) {
@@ -39,7 +39,7 @@ export interface WorkerOptions {
 export interface WorkerLoad {
   /** Latest writer capacity or configured CPU budget for this pool. */
   capacity?: number;
-  /** Currently eligible backlog. Exclude future reservations. */
+  /** Currently eligible backlog, excluding future reservations. */
   backlog?: number;
 }
 
@@ -89,7 +89,7 @@ export class AdaptiveWorkers {
     return this.#width = next;
   }
 
-  /** Evaluates complete observation windows. Decreases apply to new polls only. */
+  /** Call once per complete window; decreases apply to new polls only. */
   update(sample: WorkerSample): number {
     const {elapsedMs, completed, hitRatio, meanLatencyMs, capacity, backlog} = sample;
     if (!Number.isFinite(elapsedMs) || elapsedMs <= 0 || !Number.isSafeInteger(completed) || completed < 0 ||
@@ -166,9 +166,8 @@ export interface WorkerPoolOptions extends WorkerOptions {
 }
 
 /**
- * Poll one shard per callback and return the number completed (zero for empty).
- * Never replays failed callbacks. Abort or error stops new admissions first.
- * All in-flight callbacks and measurements settle before this promise settles.
+ * `handle` polls one shard and returns the number completed (0 if empty). Failed callbacks
+ * are not replayed; abort or error stops admissions, then waits for in-flight work.
  */
 export async function runWorkers(
   handle: (shard: number) => Promise<number>, options: WorkerPoolOptions = {}

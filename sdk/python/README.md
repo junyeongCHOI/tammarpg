@@ -4,7 +4,7 @@ Run background jobs with `asyncio` and `asyncpg` on Python 3.11+ and PostgreSQL 
 The Python client shares consumer groups with the [other tammarpg SDKs](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md).
 
 ```sh
-python -m pip install "git+https://github.com/junyeongCHOI/tammarpg.git@v1.5.0#subdirectory=sdk/python"
+python -m pip install "git+https://github.com/junyeongCHOI/tammarpg.git@v1.5.1#subdirectory=sdk/python"
 ```
 
 From a local checkout, install the client and initialize a fresh database as its owner.

@@ -18,8 +18,7 @@ CREATE TABLE tammarpg.ttl_hour (
     CHECK (starts_at = date_trunc('hour', starts_at, 'UTC'))
 );
 
--- No DDL on a producer or worker connection. Preserve arbitrary TTLs and
--- uninterrupted publication during a scheduler outage using inline storage.
+-- Producers never run DDL: TTLs outside prepared hours fall back to inline storage.
 CREATE FUNCTION tammarpg._uses_hour(p_expires timestamptz) RETURNS boolean
 LANGUAGE sql STABLE SET search_path = pg_catalog,pg_temp AS $$
     SELECT CASE WHEN p_expires IS NULL THEN false ELSE EXISTS (
@@ -27,8 +26,7 @@ LANGUAGE sql STABLE SET search_path = pg_catalog,pg_temp AS $$
     ) END
 $$;
 
--- Prepare an empty table and attach it under a weaker parent lock than
--- CREATE TABLE ... PARTITION OF. This is a trusted administrative operation.
+-- ATTACH an empty table: a weaker parent lock than CREATE TABLE ... PARTITION OF.
 CREATE FUNCTION tammarpg.prepare_ttl_hours(
     p_start timestamptz DEFAULT clock_timestamp(), p_hours integer DEFAULT 6
 ) RETURNS integer LANGUAGE plpgsql SET search_path = pg_catalog,pg_temp SET TimeZone = 'UTC' AS $$
@@ -62,9 +60,8 @@ REVOKE ALL ON TABLE tammarpg.ttl_payload,tammarpg.ttl_hour FROM PUBLIC;
 REVOKE ALL ON FUNCTION tammarpg._uses_hour(timestamptz), tammarpg.prepare_ttl_hours(timestamptz,integer) FROM PUBLIC;
 SELECT tammarpg.prepare_ttl_hours();
 
--- Dedicated at-most-once dispatch.
--- A producer supplies one stable UUID for each logical action across all lanes.
--- A worker starts work only after it has confirmed the receive transaction committed.
+-- At-most-once dispatch. Producers supply one stable UUID per logical action across lanes;
+-- workers start only after the receive transaction has committed.
 
 CREATE TABLE tammarpg.once_job (
     event_id uuid PRIMARY KEY,
@@ -94,8 +91,7 @@ CREATE INDEX once_inline_due ON tammarpg.once_job(expires_at)
 CREATE INDEX once_preserve ON tammarpg.once_job (expires_at)
     WHERE hourly AND receipt IS NOT NULL AND acked_at IS NULL;
 
--- Earliest expiry first, then creation time. Expired jobs stay available to
--- operators without adding an ever-growing expired prefix to the worker scan.
+-- Expired jobs stay available to operators without an ever-growing prefix in the worker scan.
 
 CREATE INDEX once_job_sleeping ON tammarpg.once_job(lane_id) WHERE hibernated;
 CREATE INDEX once_ready ON tammarpg.once_job
@@ -107,9 +103,8 @@ CREATE INDEX once_expiry ON tammarpg.once_job (expires_at, lane_id)
     WHERE receipt IS NULL AND expires_at IS NOT NULL;
 CREATE INDEX once_failure ON tammarpg.once_job (failed_at, lane_id) WHERE failed_at IS NOT NULL;
 
--- The durable row itself is the dead letter. There is no interval between
--- two queues, scheduled sweep, or opportunity for an expired receipt to retry.
--- Never expose the worker's ACK capability in the operator view.
+-- The durable row itself is the dead letter; an expired receipt never retries.
+-- Never expose the worker's ACK capability (receipt) in this view.
 CREATE VIEW tammarpg.once_dlq AS
     SELECT j.lane_id, j.event_id, coalesce(j.payload,d.payload) AS payload, j.created_at, j.expires_at, j.issued_at,
            j.ack_due_at, j.error_text, j.ack_due_at AS dead_at, 'ack_timeout'::text AS reason
@@ -136,8 +131,7 @@ CREATE VIEW tammarpg.once_dlq AS
     WHERE j.hourly AND j.receipt IS NULL AND j.expires_at <= statement_timestamp()
       AND j.expires_at >= (SELECT min(h.starts_at) FROM tammarpg.ttl_hour h);
 
--- Resolve placement and ingress in one executor call, once per request,
--- independent of item count. The lock fences STOPPED/DRAINING.
+-- Called once per request; the lane lock fences STOPPED/DRAINING.
 CREATE FUNCTION tammarpg._publish_flags(p_lane bigint,p_expiry timestamptz)
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan AS $$
 DECLARE cold boolean; accepting boolean; timed boolean;
@@ -249,13 +243,8 @@ BEGIN
         RETURN;
     END IF;
 
-    -- Each item receives a separate receipt. Debit the common dimensions once
-    -- for the admitted subset. A concurrent single worker owns its own reserves.
-    -- Hold all candidates until commit. Their physical addresses remain
-    -- stable under these row locks, so neither the TTL check nor the UPDATE
-    -- needs to join the input IDs back to a growing receipt history.
-    -- Both arrays consume the same ordered, locked stream. Avoid sorting
-    -- two copies of the batch and carrying UUIDs through both aggregates.
+    -- Quota is debited once for the admitted subset. Row locks held until commit keep
+    -- ctids stable, so the TTL check and UPDATE need no join back to the input IDs.
     SELECT array_agg(c.pos), array_agg(c.expires_at)
     INTO positions, expirations
     FROM (
@@ -269,8 +258,7 @@ BEGIN
     SELECT l.quota_keys INTO STRICT quota_keys FROM tammarpg.lane AS l WHERE l.lane_id = p_lane FOR KEY SHARE OF l;
     PERFORM tammarpg.lock_quota_keys(quota_keys);
     t := clock_timestamp();
-    -- Recheck time after waiting for shared quota rows. TTLs are sorted
-    -- earliest first, NULLs last, so only an expired prefix can be skipped.
+    -- Recheck after waiting on quota rows; TTLs sort earliest first, so only a prefix can expire.
     IF expirations[1] <= t THEN
         SELECT array_agg(u.pos ORDER BY u.ord) INTO positions
         FROM unnest(positions, expirations) WITH ORDINALITY AS u(pos, expiry, ord)
@@ -296,8 +284,8 @@ BEGIN
 END
 $$;
 
--- Terminal outcomes are mutually exclusive. A late ACK resolves an unconfirmed
--- dispatch. Its receipt remains available for retries after a lost ACK response.
+-- Terminal outcomes are exclusive. A late ACK still resolves an unconfirmed dispatch,
+-- and repeating it after a lost response still succeeds.
 CREATE FUNCTION tammarpg.ack_once(p_event_id uuid, p_receipt uuid)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
@@ -330,8 +318,6 @@ REVOKE ALL ON FUNCTION tammarpg.enqueue_once(bigint,uuid,text,interval),
     tammarpg.consume_once(bigint,interval,integer), tammarpg.ack_once(uuid,uuid),
     tammarpg.fail_once(uuid,uuid,text) FROM PUBLIC;
 
--- Each event retains its own identity, receipt and deadline.
-
 CREATE FUNCTION tammarpg.enqueue_once_mask(
     p_lane bigint, p_event_ids uuid[], p_payloads text[], p_ttl interval DEFAULT NULL
 ) RETURNS boolean[] LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
@@ -363,9 +349,8 @@ BEGIN
     SELECT coalesce(array_agg(event_id),'{}') INTO added FROM fresh;
     inserted:=cardinality(added);
 
-    -- A second command sees a concurrent winner in READ COMMITTED. Check both
-    -- previous events and repeated IDs in this request, even after ACK cleared
-    -- the payload. A mismatched pair rolls back the entire insert.
+    -- A second command sees a concurrent winner in READ COMMITTED. Check prior and
+    -- repeated IDs by hash (ACK clears payloads); any mismatch rolls back the insert.
     IF inserted < cardinality(p_event_ids) AND EXISTS (
         SELECT FROM unnest(p_event_ids, p_payloads) AS i(id, body)
         LEFT JOIN LATERAL (
@@ -428,9 +413,8 @@ BEGIN
         RAISE EXCEPTION 'multiple receipts for one event ID' USING ERRCODE = '22023';
     END IF;
 
-    -- Drive one primary-key lookup per distinct input ID in a common lock
-    -- order. A table-first join can rescan an entire lane for each input
-    -- if the planner still sees the statistics of a recently emptied queue.
+    -- One PK lookup per distinct ID, in a common lock order. A table-first join can rescan
+    -- a whole lane per input when stats still describe a recently emptied queue.
     SELECT count(*), array_agg(accepted.ctid) FILTER (WHERE accepted.acked_at IS NULL)
     INTO matched, pending
     FROM (
@@ -446,8 +430,7 @@ BEGIN
         FOR NO KEY UPDATE OF j
     ) AS accepted;
 
-    -- Physical tuple IDs are safe only while these rows remain locked in
-    -- this transaction. Retry hits count as successes without issuing writes.
+    -- ctids are valid only while these rows stay locked. Retries count as success without writes.
     IF pending IS NOT NULL THEN
         UPDATE ONLY tammarpg.once_job AS j SET acked_at = clock_timestamp(), payload = NULL
         WHERE j.ctid = ANY(pending);
@@ -463,8 +446,7 @@ $$;
 REVOKE ALL ON FUNCTION tammarpg.enqueue_once_batch(bigint, uuid[], text[], interval),
     tammarpg.ack_once_batch(uuid[], uuid[]) FROM PUBLIC;
 
--- Each transaction acknowledges at most one event
--- and issues at most one new receipt. Use a short READ COMMITTED transaction.
+-- Use a short READ COMMITTED transaction.
 
 CREATE FUNCTION tammarpg.ack_and_consume_once(
     p_lane bigint,
@@ -487,8 +469,7 @@ BEGIN
 
     acknowledged := false;
     IF p_done_id IS NOT NULL THEN
-        -- Only the transition to success authorizes a new receive. The normal
-        -- ack_once also returns true on retries and cannot signal this transition.
+        -- Only a real transition to acked allows a receive; ack_once is also true on retries.
         UPDATE tammarpg.once_job AS j SET acked_at = clock_timestamp(), payload = NULL
         WHERE j.event_id = p_done_id AND j.lane_id = p_lane AND j.receipt = p_receipt
           AND j.acked_at IS NULL AND j.failed_at IS NULL;

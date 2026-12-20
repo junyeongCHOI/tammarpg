@@ -7,9 +7,8 @@ from uuid import UUID
 
 from ._types import Event
 
-# Compatible calls share a transaction, never the outcome of another UUID.
-# Events naming required consumers append the canonical set, so different sets
-# never share a statement and plain keys stay unchanged.
+# Equal keys share a transaction, never another UUID's outcome. A sixth element
+# holds the canonical required set, so different sets never share a statement.
 Key = (tuple[str, int, timedelta | None, str | None, datetime | None]
        | tuple[str, int, timedelta | None, str | None, datetime | None, tuple[str, ...]])
 Submit = Callable[[Key, "Bucket"], Awaitable[bool | Sequence[bool]]]
@@ -104,7 +103,7 @@ class Batcher:
         bucket.charge += charge
         self._pending += 1
         self._bytes += charge
-        # An event-loop burst can fill up to eight compatible 64-event frames.
+        # A burst can fill up to eight 64-event frames.
         count = len(bucket.items)
         if bucket.size >= opt.max_bytes or count >= (512 if self._merge and event_type else opt.max_items):
             self._dispatch(key)

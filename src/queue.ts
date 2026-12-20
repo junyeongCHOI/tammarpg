@@ -47,7 +47,7 @@ function message([eventId, receipt, payload, expiresAt, ackDueAt]: MessageRow, c
   return { eventId, receipt, payload, expiresAt, ackDueAt };
 }
 
-/** One autocommit statement per SQL request. Auto batching combines compatible producer calls. */
+/** Each SQL request is its own autocommit; autoBatch merges compatible producer calls. */
 export class Queue {
   readonly #fastSingle: boolean;
   readonly #auto?: AutoBatcher;
@@ -146,7 +146,7 @@ export class Queue {
     }
   }
 
-  /** Flush producer buffers and wait for outstanding publications accepted so far. */
+  /** Waits for every publication accepted so far. */
   async flush(): Promise<void> {
     const pending = Array.from(this.#bufferedLanes, lane => lane.flush());
     if (this.#auto) pending.push(this.#auto.flush());
@@ -245,7 +245,7 @@ export class Queue {
     return byteaArray(codec ? values.map(value => codec.encode(value)) : values);
   }
 
-  /** Blocks stay lazy. A partial receiver decodes only bodies it touches. */
+  /** Lazy: decodes only the bodies a receiver touches. */
   private decoded<T extends Block>(block: T): T {
     const codec = this.#decoder;
     if (!codec) return block;
@@ -258,12 +258,12 @@ export class Queue {
     return block;
   }
 
-  /** Opt-in buffered mode. Each event still uses its original stable UUID. */
+  /** Each event keeps its own stable UUID. */
   buffered(lane: LaneId, options: BufferedOptions = {}): BufferedLane {
     return this.makeBuffered(lane, options);
   }
 
-  /** Shared publication time only. process() receives any due UUID group on this lane. */
+  /** All items share `at`; process() receives any due UUID group on this lane. */
   bufferedAt(lane: LaneId, at: Date, options: BufferedOptions = {}): BufferedLane {
     return this.makeBuffered(lane, options, timestamp(at));
   }
@@ -325,7 +325,7 @@ export class Queue {
     return rows[0][0];
   }
 
-  /** Group administration runs on the regular pool, outside the producer pipeline. */
+  /** Group admin runs on the regular pool, not the producer pipeline. */
   async createGroup(key: GroupKey, capacity: number | bigint | null = null, windowSeconds = 1): Promise<void> {
     return this.#groups.createGroup(key, capacity, windowSeconds);
   }
@@ -345,7 +345,7 @@ export class Queue {
     return this.#groups.setGroupState(key, state);
   }
 
-  /** Keep accepting publications and acknowledgments, suspend new claims. */
+  /** Suspends new claims; publications and ACKs continue. */
   async pauseGroup(key: GroupKey): Promise<void> {
     return this.#groups.pauseGroup(key);
   }
@@ -359,12 +359,12 @@ export class Queue {
     return this.#groups.setGroupHibernation(key, afterSeconds);
   }
 
-  /** Read the DB clock deadlines and observed phase, or null for an unknown group. */
+  /** Deadlines use the DB clock; null for an unknown group. */
   async groupHibernation(key: GroupKey): Promise<GroupHibernation | null> {
     return this.#groups.groupHibernation(key);
   }
 
-  /** Run one bounded SQL step across the database. No background task is started. */
+  /** One bounded database-wide SQL step; starts no background task. */
   async maintainGroups(limit = 1000): Promise<GroupMaintenance | null> {
     return this.#groups.maintainGroups(limit);
   }
@@ -377,7 +377,7 @@ export class Queue {
     return this.#groups.detachGroup(lane, key);
   }
 
-  /** Atomically replace all group memberships. Pass [] to clear them. */
+  /** Atomically replaces all group memberships; [] clears them. */
   async setLaneGroups(lane: LaneId, keys: readonly GroupKey[]): Promise<void> {
     return this.#groups.setLaneGroups(lane, keys);
   }
@@ -390,17 +390,17 @@ export class Queue {
     return this.#groups.laneGroups(lane);
   }
 
-  /** Numeric order. Supply the last ID as page.after to continue without OFFSET. */
+  /** Numeric order; pass the last ID as page.after for the next page. */
   async groupLanes(key: GroupKey, page?: LanePage): Promise<LaneId[]> {
     return this.#groups.groupLanes(key, page);
   }
 
-  /** Subscriptions are independent of the groups that control lane access and rate limits. */
+  /** Independent of the groups that control lane access and rate limits. */
   async createConsumerGroup(lane: LaneId, group: string, options: ConsumerGroupOptions = {}): Promise<bigint> {
     return this.#groups.createConsumerGroup(lane, group, options);
   }
 
-  /** Update the matching rules for subsequent publications only. */
+  /** Applies to later publications only. */
   async setConsumerFilters(lane: LaneId, group: string, filters: readonly string[]): Promise<void> {
     return this.#groups.setConsumerFilters(lane, group, filters);
   }
@@ -418,9 +418,9 @@ export class Queue {
     return this.#groups.resumeConsumerGroup(lane, group);
   }
 
-  /** Publish a shared event once, including all matching subscriptions, in a single commit. */
+  /** One commit delivers to every matching subscription. */
   publishEvent(lane: LaneId, event: EventToPublish, ttlMs?: number): Promise<boolean> {
-    // Return the batcher's promise directly. A burst needs just one promise per caller.
+    // Not async: return the batcher's promise to avoid an extra promise per call.
     try {
       const { eventId, type, payload, scheduledAt = null } = event;
       if (this.#encoder) this.#encoder.checkSize(payload);
@@ -505,7 +505,7 @@ export class Queue {
           'SELECT lanes::text[],next_group::text,weights FROM tammarpg.ready_event_turns($1,$2,$3,$4)', args);
         return {lanes: ids.map(readLane), next: next === null ? null : BigInt(next), weights};
       } catch (error) {
-        // An older database has no weights. Every lane then takes equal turns.
+        // Older schemas lack weights; lanes then take equal turns.
         const code = (error as {code?: string})?.code;
         if (code !== '42883' && code !== '42501') throw error;
         this.#legacyTurns = true;
@@ -516,10 +516,7 @@ export class Queue {
     return {lanes: ids.map(readLane), next: next === null ? null : BigInt(next)};
   }
 
-  /**
-   * The lane of a ':'-separated topic path, created on first use with every
-   * matching subscription and inherited rule. Cached per Queue.
-   */
+  /** Lane of a ':'-separated path, created on first use with matching subscriptions and rules. */
   topic(path: string): Promise<LaneId> {
     return this.#topics.topic(path);
   }
@@ -530,10 +527,9 @@ export class Queue {
   }
 
   /**
-   * Subscribe one consumer name to every topic its patterns match, now and
-   * later. In a glob '*' is one segment, '**' any number, and '*' inside a
-   * segment matches within it. A pattern starting with '~' is a regex.
-   * Returns the number of existing topics it subscribed.
+   * Subscribes to every topic the patterns match, now and later. Globs: '*' is one segment,
+   * '**' any number, '*' within a segment matches inside it; a leading '~' means regex.
+   * Returns the number of existing topics subscribed.
    */
   async createSubscription(group: string, patterns: readonly string[], options: ConsumerGroupOptions = {}): Promise<number> {
     return this.#topics.createSubscription(group, patterns, options);
@@ -554,7 +550,7 @@ export class Queue {
     return this.#topics.clearTopicLimit(prefix);
   }
 
-  /** Hold one consumer, or all of them, at or below the prefix, including later topics. Publishing continues. */
+  /** Holds one or all consumers at or below the prefix, including later topics. Publishing continues. */
   async pauseTopic(prefix: string, group?: string): Promise<void> {
     return this.#topics.pauseTopic(prefix, group);
   }
@@ -603,7 +599,7 @@ export class Queue {
           "frame_id,frame_index,frame_data,array_to_string(member_ids,',') " +
           "FROM tammarpg.consume_event_frames($1,$2,$3,$4,$5)", args, key);
       } catch (error) {
-        // During a rolling upgrade an older database can lack the compact function.
+        // Older schemas lack the compact function, e.g. mid rolling upgrade.
         const code = (error as {code?: string})?.code;
         if (code !== '42883' && code !== '42501') throw error;
         this.#legacyReader = true;
@@ -689,7 +685,7 @@ export class Queue {
     return rows.map(deadLetter);
   }
 
-  /** Operator action. Redrive only this group's unexpired dead letter. */
+  /** Redrives only this group's unexpired dead letter. */
   async redriveEvent(lane: LaneId, group: string, eventId: string): Promise<boolean> {
     return (await this.redriveEvents(lane, group, [eventId])) === 1;
   }
@@ -699,7 +695,7 @@ export class Queue {
       [laneParam(lane), consumerName(group), eventUuids(eventIds)]);
   }
 
-  /** Operator action. Permanently resolve this group's dead letter without another delivery. */
+  /** Permanently resolves this group's dead letter without redelivery. */
   async discardEvent(lane: LaneId, group: string, eventId: string): Promise<boolean> {
     return (await this.discardEvents(lane, group, [eventId])) === 1;
   }
@@ -710,9 +706,8 @@ export class Queue {
   }
 
   /**
-   * Optional bounded database-wide step for installations without pg_cron.
-   * Returns the rows changed, or 0 when nothing is due or another session is
-   * already running maintenance.
+   * One bounded database-wide step, for installs without pg_cron. Returns rows changed,
+   * or 0 if nothing is due or another session is already running maintenance.
    */
   async maintainConsumerEvents(limit = 5000): Promise<number> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 50000) {
@@ -734,7 +729,7 @@ export class Queue {
     return changed || saved;
   }
 
-  /** Publish one independent S1 event. Null means immediate. Both modes share the S1 UUID ledger. */
+  /** Null `at` means immediate; both modes share the S1 UUID ledger. */
   async putOne(lane: LaneId, id: string, body: Buffer, at: Date | null = null, ttlMs?: number): Promise<boolean> {
     if (!Buffer.isBuffer(body)) throw new TypeError('Expected a Buffer payload');
     if (this.#auto) return this.#auto.push('s1', lane, id, this.#encoder?.encode(body) ?? body, at, ttl(ttlMs));
@@ -836,8 +831,7 @@ export class Queue {
     return { acknowledged, message:next };
   }
 
-  /** Whole-range completion plus the next claim. Keep lane and mode stable.
-   * A previous ticket can be ACKed while switching to another shard. */
+  /** ACKs the whole previous range and claims the next. Keep lane and mode stable; the shard may change. */
   async turnBlockShard(lane: LaneId, shard: number, previous: Block | null, options: ShardOptions = {})
     : Promise<{acknowledged:boolean,group:ShardBlock|null}> {
     const {scheduled=false,buffered=true,limit=1,timeoutMs=DEFAULT_ACK_TIMEOUT_MS} = options;
@@ -916,7 +910,7 @@ export class Queue {
     });
   }
 
-  /** One commit. Count only new UUIDs. Shared time avoids sending a timestamp per item. */
+  /** One commit; counts only new UUIDs. A shared Date avoids per-item timestamps. */
   async sendAtBatch(lane: LaneId, ids: readonly string[], bodies: readonly Buffer[],
                     at: Date | readonly Date[], ttlMs?: number): Promise<number> {
     if (ids.length !== bodies.length || ids.length < 1 || ids.length > 1000) {
@@ -957,7 +951,7 @@ export class Queue {
     return row ? this.decoded(decodeScheduledBlock(buffered, ...row)) : null;
   }
 
-  /** Commit a successful range and claim the next in one round trip. Pass null to start.
+  /** Commits the previous range and claims the next in one round trip; pass null to start.
    * An invalid or already completed receipt cannot claim another range. */
   async turnScheduled(lane: LaneId, previous: ScheduledBlock | null, limit = this.#fastSingle ? 1 : 1000,
                       timeoutMs = DEFAULT_ACK_TIMEOUT_MS, buffered = true, shard?: number): Promise<ScheduledTurn> {

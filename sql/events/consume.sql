@@ -151,8 +151,7 @@ BEGIN
     IF n<=0 THEN RETURN; END IF;
     ack_due_at:=t+g.ack_timeout;
     IF packed THEN
-        -- A full ready frame pins all 64 members. Lock at most 15 frames
-        -- with the same deadlines, then fetch each body once after the claim.
+        -- Full ready frames pin all 64 members: lock up to 15, then fetch each body once.
         IF b.batchable AND n=64 AND p_limit>=128 AND g.capacity IS NULL
            AND cardinality(g.quota_keys)=0 THEN
             RETURN QUERY
@@ -193,8 +192,7 @@ BEGIN
             -- A ready pack pins all members in their original order.
             SELECT f.data INTO STRICT frame_data FROM tammarpg.shared_frame f
             WHERE f.frame_id=b.pack_id AND f.remaining=n;
-            -- Common metadata crosses the wire once. Receipts are the claim
-            -- prefix followed by a three-digit hexadecimal member number.
+            -- Common metadata crosses the wire once.
             event_type:=frame_kind;
             receipt:=tammarpg._item_ticket(prefix,1);
             attempt:=1;
@@ -255,7 +253,7 @@ $$;
 
 REVOKE ALL ON FUNCTION tammarpg.consume_event_frames(bigint,text,integer,boolean,text) FROM PUBLIC;
 
--- Preserve the row-per-event contract for existing SQL callers.
+-- Expands frames to one row per event.
 CREATE FUNCTION tammarpg.consume_events_wire(p_lane bigint,p_name text,p_limit integer DEFAULT 1,
     p_scheduled boolean DEFAULT false,p_worker text DEFAULT NULL)
 RETURNS TABLE(event_id uuid,event_type text,payload bytea,receipt uuid,attempt integer,
@@ -305,7 +303,6 @@ BEGIN
     SELECT (SELECT count(*) FROM locked WHERE item_count=64),64*((SELECT count(*) FROM changed)+
         (SELECT count(*) FROM locked WHERE state='acked')) INTO matched,n;
     IF matched=cardinality(p_prefixes) THEN RETURN n; END IF;
-    -- The count guard prevents a partial update when a frame was split.
     RETURN NULL;
 END
 $$;
@@ -412,9 +409,8 @@ REVOKE ALL ON FUNCTION tammarpg.consume_events(bigint,text,integer,boolean,text)
     tammarpg.ack_event_frames(bigint,text,uuid[]),
     tammarpg.ack_events(bigint,text,uuid[]) FROM PUBLIC;
 
--- Discover ready lanes without claiming work. Walk one key per nonempty
--- subscription in each ready index, regardless of the number of messages.
--- The claim remains authoritative for expiry, locks, budgets and pauses.
+-- Lists ready lanes without claiming: one index probe per subscription, whatever the backlog.
+-- The claim stays authoritative for expiry, locks, budgets and pauses.
 CREATE FUNCTION tammarpg.ready_event_lanes(p_name text,p_scheduled boolean DEFAULT false,
     p_after bigint DEFAULT 0,p_limit integer DEFAULT 128)
 RETURNS TABLE(lanes bigint[],next_group bigint)
@@ -437,7 +433,7 @@ BEGIN
              WHERE d.state='ready' AND d.scheduled=p_scheduled AND d.group_id>=active.group_id ORDER BY d.group_id LIMIT 1)
         ),p.step+1
         FROM page p
-        -- Seek past runs of paused or unrelated subscriptions before probing the ready indexes.
+        -- Skip-scan past paused or unrelated subscriptions.
         CROSS JOIN LATERAL (
             SELECT g.group_id FROM tammarpg.consumer_group g
             WHERE g.group_name=p_name AND NOT g.paused AND g.group_id>p.id
@@ -485,7 +481,7 @@ BEGIN
              WHERE d.state='ready' AND d.scheduled=p_scheduled AND d.group_id>=active.group_id ORDER BY d.group_id LIMIT 1)
         ),p.step+1
         FROM page p
-        -- Seek past runs of paused or unrelated subscriptions before probing the ready indexes.
+        -- Skip-scan past paused or unrelated subscriptions.
         CROSS JOIN LATERAL (
             SELECT g.group_id FROM tammarpg.consumer_group g
             WHERE g.group_name=p_name AND NOT g.paused AND g.group_id>p.id
@@ -495,8 +491,7 @@ BEGIN
     ), candidates AS MATERIALIZED (
         SELECT id FROM page WHERE step>0 AND id IS NOT NULL
     )
-    -- One sort feeds both arrays. Weights stay NULL while every ready lane
-    -- has the default, so the common page is the same size as ready_event_lanes.
+    -- Weights stay NULL while every ready lane has the default weight.
     SELECT coalesce(r.lanes,ARRAY[]::bigint[]),k.next_group,CASE WHEN r.weighted THEN r.weights END
     FROM (SELECT CASE WHEN count(*)=p_limit THEN max(id) END AS next_group FROM candidates) k
     CROSS JOIN (

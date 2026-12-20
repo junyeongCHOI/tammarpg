@@ -40,7 +40,7 @@ def detached_error(error: BaseException) -> BaseException:
         return result
 
     detached = clone(error)
-    # Cloning containment before connecting causes handles cyclic exception chains.
+    # Link copies only after cloning, so cyclic cause and context chains terminate.
     for original, result in pending:
         result.__traceback__ = None
         result.__cause__ = clone(original.__cause__) if original.__cause__ is not None else None
@@ -81,7 +81,7 @@ class QueueBase:
 
 
 def watch_idle(base: Any, notify: Callable[[Exception], None]) -> Any:
-    """The driver supplies a connection proxy for checked-out sessions."""
+    """The driver passes its proxy for checked-out sessions, so only idle connections notify."""
     if not callable(notify):
         raise TypeError("expected on_idle_error callback")
 

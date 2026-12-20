@@ -27,7 +27,7 @@ def _pairs(ids: Sequence[UUID], bodies: Sequence[Any], maximum: int = 1000) -> N
 
 @dataclass(frozen=True, slots=True)
 class Block:
-    """A claimed range. Offsets and indices start at zero. Decode bodies on demand."""
+    """A claimed range with zero-based offsets and indices; bodies decode on first access."""
 
     block_id: UUID
     first: int

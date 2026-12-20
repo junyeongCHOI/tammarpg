@@ -1,16 +1,16 @@
 import type { LaneId } from './lane.js';
 
-/** Case-sensitive key shared by lanes. No prefix is required. */
+/** Case-sensitive key shared by lanes; no prefix required. */
 export type GroupKey = string;
 export type GroupState = 'ACTIVE' | 'PAUSED' | 'DRAINING' | 'STOPPED' | 'CANCELLED';
-/** Maintenance operates on physical lanes independently of group access rules. */
+/** Physical lane phase, independent of group access state. */
 export type LanePhase = 'ACTIVE' | 'HIBERNATING' | 'HIBERNATED' | 'RESUMING';
 export type GroupPhase = GroupState | LanePhase;
 
 export interface GroupHibernation {
   readonly groupKey: GroupKey;
   readonly state: GroupState;
-  /** Seconds after pausing. Null disables hibernation for this group. */
+  /** Seconds after pausing; null disables hibernation. */
   readonly afterSeconds: number | null;
   readonly pausedAt: Date | null;
   readonly dueAt: Date | null;
@@ -25,7 +25,7 @@ export interface GroupHibernation {
 export interface GroupMaintenance {
   readonly laneId: LaneId;
   readonly phase: LanePhase;
-  /** Count of storage rows changed by this step. One block can hold many events. */
+  /** Storage rows changed by this step; one block can hold many events. */
   readonly changed: number;
 }
 
@@ -35,7 +35,7 @@ export interface GroupInfo {
   /** Null means unlimited. */
   readonly capacity: bigint | null;
   readonly windowSeconds: number;
-  /** SQL quota accounting includes permits reserved by workers. */
+  /** Includes permits reserved by workers. */
   readonly used: bigint;
   /** Earliest possible admission after a change of fixed-window width. */
   readonly holdUntil: Date | null;
