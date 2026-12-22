@@ -120,19 +120,29 @@ await sql.begin(async tx => {
 })
 
 const queue = new EventQueue(sql)
-for (const event of await queue.consumeEvents(42, 'billing', 10)) {
-  await sql.begin(async tx => {
-    await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
-    if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
-  })
+let timer: Timer | undefined
+async function run() {   // 发布提交后也要调用
+  clearTimeout(timer)
+  const waits: number[] = []
+  for (const scheduled of [false, true]) {
+    for (const event of await queue.consumeEvents(42, 'billing', 10, { scheduled })) {
+      await sql.begin(async tx => {
+        await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
+        if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
+      })
+    }
+    waits.push(await queue.eventWaitMs(42, 'billing', scheduled) ?? Infinity)
+  }
+  const wait = Math.min(...waits)
+  if (wait < Infinity) timer = setTimeout(run, Math.max(100, wait))
 }
-const wait = await queue.eventWaitMs(42, 'billing')   // null 表示下次发布前没有待处理事件
 ```
 
 - **连接** — 只要 `unsafe(text, values)` 返回行对象数组，就可以传入该连接。使用 `pg` 时请传入 `{ unsafe: (text, values) => client.query(text, values).then(r => r.rows) }`。
-- **无需轮询** — `eventWaitMs` 返回距离最近一次预约、重试或确认超时的毫秒数。发布提交后通知工作进程，其余时间只需按该时长设置一个定时器。它不考虑限速，因此读取为空后请至少等待 100 毫秒。
-- **通过迁移安装** — `sql/install-events.sql` 只包含事件所需的表和函数，不依赖 psql。请由所有者在一个事务中执行，创建通道和消费组后，用 `SELECT tammarpg.grant_events('app_role')` 授权。已安装的 1.5.1 只需执行 `sql/events/caller.sql`。
-- **维护** — 确认超时的事件会在下次读取时回收，因此仅含事件的安装不需要 pg_cron，也不需要每秒任务。定期（例如每天一次）调用 `maintain()`，即可删除已完成的事件以及完成超过 24 小时的 ID。失败事件不会被删除。
+- **无需轮询** — `eventWaitMs` 返回距离可以取到事件的毫秒数，已计入预约、重试、确认超时和限速。第三个参数不为 `true` 时只针对即时事件，因此预约事件要单独读取，也要单独查询等待时间。`null` 表示没有会自行到期的事件。重试次数已用完的事件即使确认超时也不计入，请用 `deadLetters` 查看。发布、重新投递（`redriveEvents`）、注册必需消费组、恢复或提高限速之后，请唤醒休眠的工作进程。`failEvent` 会提前重试时间，因此调用它的工作进程需要重新设置定时器。被其他未结束事务锁定的事件也算作可读取，因此读取为空后请至少等待 100 毫秒，持续为空时逐次延长间隔。
+- **事务中止** — 如果通道上没有消费组接收该事件类型，或同一 ID 已用于其他内容，发布会抛出异常并中止事务。`dropConsumerGroup` 可能与先确认再发布的事务发生死锁，请先停止该组的工作进程再调用。
+- **通过迁移安装** — `sql/install-events.sql` 只包含事件所需的表和函数，不依赖 psql。请由所有者在一个事务中执行，创建通道和消费组后，用 `SELECT tammarpg.grant_events('app_role')` 授权。该角色可以在所有通道上发布、消费、创建消费组、重新投递和丢弃事件。已安装的 1.5.1 只需执行 `sql/events/caller.sql`。
+- **维护** — 确认超时的事件会在没有待处理事件的读取或 `maintain()` 中回收，因此仅含事件的安装不需要 pg_cron，也不需要每秒任务。定期（例如每天一次）调用 `maintain()`，即可删除已完成的事件以及完成超过 24 小时的 ID。失败事件不会被删除。
 
 ## 运维
 

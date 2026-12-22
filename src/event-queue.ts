@@ -51,7 +51,10 @@ export class EventQueue {
       '$4::interval,$5::integer,$6::interval,$7::interval,$8::boolean,$9::bigint,$10::interval)::text', args));
   }
 
-  /** False if this ID was already published. Reusing an ID with other contents throws. */
+  /**
+   * False if this ID was already published. Throws, which aborts the caller's transaction, if the ID has
+   * other contents or no group on the lane accepts this type.
+   */
   async publishEvent(lane: LaneId, event: EventToPublish, ttlMs?: number): Promise<boolean> {
     const { eventId, type, payload, scheduledAt = null } = event;
     const body = codec.encode(payload);
@@ -74,9 +77,12 @@ export class EventQueue {
   }
 
   /**
-   * Milliseconds until consumeEvents with the same arguments has work: a scheduled event, a retry or
-   * an expired lease. Null means nothing until the next publish or resume. Ignores rate limits, so keep
-   * a minimum delay between empty reads.
+   * Milliseconds until consumeEvents can return an event of this mode: immediate ones by default, scheduled
+   * ones only with `scheduled` true. Counts schedules, retries, expired leases and rate limits, but not a
+   * lease with no retries left: deadLetters lists that once it ends. Null means none until someone
+   * publishes, redrives, registers a required group, resumes or raises a limit. failEvent brings a retry
+   * forward, so whoever records the failure must ask again. Events locked by another open transaction
+   * count as ready, so back off between empty reads.
    */
   async eventWaitMs(lane: LaneId, group: string, scheduled = false): Promise<number | null> {
     return this.scalar('SELECT tammarpg.event_wait_ms($1::bigint,$2::text,$3::boolean)',

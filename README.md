@@ -120,19 +120,29 @@ await sql.begin(async tx => {
 })
 
 const queue = new EventQueue(sql)
-for (const event of await queue.consumeEvents(42, 'billing', 10)) {
-  await sql.begin(async tx => {
-    await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
-    if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
-  })
+let timer: Timer | undefined
+async function run() {   // also call it after a publish commits
+  clearTimeout(timer)
+  const waits: number[] = []
+  for (const scheduled of [false, true]) {
+    for (const event of await queue.consumeEvents(42, 'billing', 10, { scheduled })) {
+      await sql.begin(async tx => {
+        await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
+        if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
+      })
+    }
+    waits.push(await queue.eventWaitMs(42, 'billing', scheduled) ?? Infinity)
+  }
+  const wait = Math.min(...waits)
+  if (wait < Infinity) timer = setTimeout(run, Math.max(100, wait))
 }
-const wait = await queue.eventWaitMs(42, 'billing')   // null: nothing until the next publish
 ```
 
 - **Connections** — Pass any handle whose `unsafe(text, values)` resolves to row objects. For `pg`, use `{ unsafe: (text, values) => client.query(text, values).then(r => r.rows) }`.
-- **No polling** — `eventWaitMs` returns the milliseconds until a scheduled event, a retry or an expired lease. Signal your workers after a publish commits, and otherwise set one timer for that delay. It ignores rate limits, so wait at least 100 ms between empty reads.
-- **Install from a migration** — `sql/install-events.sql` holds only the event tables and functions and needs no psql. Run it as the owner in one transaction, create lanes and groups, then run `SELECT tammarpg.grant_events('app_role')`. To add these functions to an existing 1.5.1 install, run `sql/events/caller.sql` instead.
-- **Maintenance** — An events-only install needs no pg_cron or per-second job, because reads recover expired leases. Call `maintain()` periodically, for example once a day, to delete finished events and IDs completed more than 24 hours ago. It never deletes dead letters.
+- **No polling** — `eventWaitMs` returns the milliseconds until a read can return an event, counting schedules, retries, expired leases and rate limits. It covers immediate events unless its third argument is `true`, so read and time scheduled events separately. `null` means nothing will come due by itself. A lease with no retries left does not count; check `deadLetters` for it. Wake sleeping workers after you publish, redrive, register a required group, resume or raise a limit. `failEvent` brings a retry forward, so the worker that calls it must reset its own timer. An event locked by another open transaction counts as ready, so wait at least 100 ms after an empty read and longer after each one that follows.
+- **Aborted transactions** — Publishing throws, which aborts your transaction, when no group on the lane accepts the event type or when the ID already has other contents. Stop a group's workers before `dropConsumerGroup`, because it can deadlock with a transaction that acknowledges and then publishes.
+- **Install from a migration** — `sql/install-events.sql` holds only the event tables and functions and needs no psql. Run it as the owner in one transaction, create lanes and groups, then run `SELECT tammarpg.grant_events('app_role')`. The role can then publish, consume, create groups, redrive and discard on every lane. To add these functions to an existing 1.5.1 install, run `sql/events/caller.sql` instead.
+- **Maintenance** — An events-only install needs no pg_cron or per-second job, because expired leases return to the queue on the next read that finds nothing ready, or in `maintain()`. Call `maintain()` periodically, for example once a day, to delete finished events and IDs completed more than 24 hours ago. It never deletes dead letters.
 
 ## Operations
 

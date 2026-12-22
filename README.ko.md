@@ -120,19 +120,29 @@ await sql.begin(async tx => {
 })
 
 const queue = new EventQueue(sql)
-for (const event of await queue.consumeEvents(42, 'billing', 10)) {
-  await sql.begin(async tx => {
-    await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
-    if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
-  })
+let timer: Timer | undefined
+async function run() {   // 발행을 커밋한 뒤에도 호출
+  clearTimeout(timer)
+  const waits: number[] = []
+  for (const scheduled of [false, true]) {
+    for (const event of await queue.consumeEvents(42, 'billing', 10, { scheduled })) {
+      await sql.begin(async tx => {
+        await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
+        if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
+      })
+    }
+    waits.push(await queue.eventWaitMs(42, 'billing', scheduled) ?? Infinity)
+  }
+  const wait = Math.min(...waits)
+  if (wait < Infinity) timer = setTimeout(run, Math.max(100, wait))
 }
-const wait = await queue.eventWaitMs(42, 'billing')   // null이면 다음 발행까지 할 일이 없음
 ```
 
 - **연결** — `unsafe(text, values)`가 행 객체의 배열을 돌려주는 연결이면 됩니다. `pg`에서는 `{ unsafe: (text, values) => client.query(text, values).then(r => r.rows) }`를 넘기세요.
-- **폴링 없이 처리하기** — `eventWaitMs`는 예약, 재시도, 완료 기한 만료 가운데 가장 빠른 시각까지 남은 시간을 밀리초로 돌려줍니다. 발행을 커밋한 뒤 워커에 신호를 보내고, 그 밖에는 이 시간에 맞춘 타이머 하나만 두세요. 속도 제한은 계산에 넣지 않으므로 빈 조회 사이에는 100ms 이상 쉬세요.
-- **마이그레이션으로 설치하기** — `sql/install-events.sql`에는 이벤트용 테이블과 함수만 있고 psql이 필요 없습니다. 소유자 계정으로 트랜잭션 하나에서 실행하고 레인과 그룹을 만든 뒤 `SELECT tammarpg.grant_events('app_role')`로 권한을 주세요. 이미 설치한 1.5.1에는 `sql/events/caller.sql`만 실행하면 됩니다.
-- **정리** — 완료 기한이 지난 이벤트는 다음 조회가 되돌리므로, 이벤트 전용 설치에는 pg_cron이나 매초 실행하는 작업이 필요 없습니다. 하루에 한 번처럼 주기적으로 `maintain()`을 호출하면 끝난 이벤트와 완료한 지 24시간이 지난 ID를 지웁니다. 실패 건은 지우지 않습니다.
+- **폴링 없이 처리하기** — `eventWaitMs`는 이벤트를 가져갈 수 있을 때까지 남은 시간을 밀리초로 돌려줍니다. 예약, 재시도, 완료 기한 만료, 속도 제한을 모두 반영합니다. 세 번째 인자가 `true`가 아니면 즉시 이벤트만 보므로 예약 이벤트는 따로 가져오고 시간도 따로 확인하세요. `null`이면 저절로 처리할 때가 오는 이벤트가 없습니다. 재시도를 다 쓴 이벤트는 완료 기한이 지나도 계산에 넣지 않으므로 `deadLetters`로 확인하세요. 발행, 재전송(`redriveEvents`), 필수 그룹 등록, 재개, 제한 상향을 한 뒤에는 쉬고 있는 워커를 깨우세요. `failEvent`는 재시도 시각을 앞당기므로 호출한 워커가 타이머를 다시 맞춰야 합니다. 열려 있는 다른 트랜잭션이 잠근 이벤트도 가져갈 수 있는 것으로 계산하므로, 빈 조회 뒤에는 100ms 이상 쉬고 계속 비어 있으면 간격을 늘리세요.
+- **트랜잭션 중단** — 레인에 이벤트 종류를 받는 그룹이 없거나 같은 ID를 다른 내용으로 이미 썼다면 발행이 예외를 내고 트랜잭션도 중단됩니다. `dropConsumerGroup`은 완료를 기록한 뒤 발행하는 트랜잭션과 교착 상태에 빠질 수 있으니 그룹의 워커를 멈추고 호출하세요.
+- **마이그레이션으로 설치하기** — `sql/install-events.sql`에는 이벤트용 테이블과 함수만 있고 psql이 필요 없습니다. 소유자 계정으로 트랜잭션 하나에서 실행하고 레인과 그룹을 만든 뒤 `SELECT tammarpg.grant_events('app_role')`로 권한을 주세요. 이 계정은 모든 레인에서 발행, 처리, 그룹 생성, 재전송, 폐기를 할 수 있습니다. 이미 설치한 1.5.1에는 `sql/events/caller.sql`만 실행하면 됩니다.
+- **정리** — 완료 기한이 지난 이벤트는 가져갈 것이 없는 조회나 `maintain()`이 되돌리므로, 이벤트 전용 설치에는 pg_cron이나 매초 실행하는 작업이 필요 없습니다. 하루에 한 번처럼 주기적으로 `maintain()`을 호출하면 끝난 이벤트와 완료한 지 24시간이 지난 ID를 지웁니다. 실패 건은 지우지 않습니다.
 
 ## 운영 설정
 

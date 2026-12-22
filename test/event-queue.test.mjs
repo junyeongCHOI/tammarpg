@@ -108,7 +108,7 @@ test('the events-only install is self-contained and partition-free', { skip }, a
 })
 
 test('publish and ACK commit or roll back with the caller', { skip }, async () => {
-  const id = await lane()
+  const id = await lane({ maxRetries: 1 })
   const kept = event('kept')
   await assert.rejects(sql.begin(async tx => {
     assert.equal(await new EventQueue(tx).publishEvent(id, event('lost')), true)
@@ -130,7 +130,7 @@ test('publish and ACK commit or roll back with the caller', { skip }, async () =
     assert.equal(await new EventQueue(tx).ackEvent(id, 'work', claimed.receipt), true)
     throw new Rollback()
   }), Rollback)
-  between(await queue.eventWaitMs(id, 'work'), 890_000, 900_000)
+  between(await queue.eventWaitMs(id, 'work'), 890_000, 901_000)
   assert.equal(await sql.begin(tx => new EventQueue(tx).ackEvent(id, 'work', claimed.receipt)), true)
   assert.equal(await queue.eventWaitMs(id, 'work'), null)
   assert.equal(await queue.failEvent(id, 'work', claimed.receipt, 'late'), false)
@@ -193,24 +193,25 @@ test('eventWaitMs follows schedules, retries, leases, expiry and pauses', { skip
   const [soon, ...none] = await claim(true)
   assert.deepEqual([soon.payload.toString(), none.length], ['soon', 0])
 
-  // Failure waits for the retry delay, then the second lease runs out and the retries are used up.
+  // A failure waits for the retry delay. The last attempt leaves nothing to wake for, even once its lease ends.
   assert.equal(await queue.failEvent(id, 'work', soon.receipt, 'boom'), true)
   between(await queue.eventWaitMs(id, 'work', true), 1, 300)
   const [retry] = await claim(true)
   assert.deepEqual([retry.eventId, retry.attempt], [soon.eventId, 2])
-  between(await queue.eventWaitMs(id, 'work', true), 1, 400)
-  assert.deepEqual(await claim(true), [])
-  between(await queue.eventWaitMs(id, 'work', true), 3_580_000, 3_601_000)
+  const hour = [3_580_000, 3_601_000]
+  between(await queue.eventWaitMs(id, 'work', true), ...hour)
+  await sleep(retry.ackDueAt - Date.now() + 5)
+  between(await queue.eventWaitMs(id, 'work', true), ...hour)
   assert.equal(await queue.ackEvent(id, 'work', retry.receipt), false)
   const [dead] = await queue.deadLetters(id, 'work')
   assert.deepEqual([dead.eventId, dead.reason, dead.payload.toString(), dead.attempt], [soon.eventId, 'ack_timeout', 'soon', 2])
   assert.equal(await queue.redriveEvents(id, 'work', [soon.eventId]), 1)
   assert.equal(await queue.eventWaitMs(id, 'work', true), 0)
 
-  // A crashed worker: its lease ends, and the read that finds it applies the retry delay.
+  // A crashed worker's event comes back after its lease and the retry delay, in the first read.
   await queue.publishEvent(id, event('crash'))
   assert.equal((await claim(false)).length, 1)
-  assert.deepEqual(await claim(false), [])
+  between(await queue.eventWaitMs(id, 'work'), 401, 700)
   assert.equal((await claim(false))[0].attempt, 2)
 
   const brief = await lane()
@@ -226,6 +227,24 @@ test('eventWaitMs follows schedules, retries, leases, expiry and pauses', { skip
   await queue.publishEvent(capped, event('capped', { scheduledAt: new Date(Date.now() + 40 * 86_400_000) }))
   assert.equal(await queue.eventWaitMs(capped, 'work', true), 2 ** 31 - 1)
   await assert.rejects(queue.eventWaitMs(capped, 'unknown'))
+})
+
+test('eventWaitMs waits for the next window of a spent rate limit', { skip }, async () => {
+  const windowSeconds = 1_000_000_000 // The current window ends in 2033.
+  const own = await lane({ capacity: 1, windowSeconds })
+  const shared = await lane()
+  await setup.unsafe("SELECT tammarpg.create_group('shared',1,make_interval(secs=>$1::integer))", [windowSeconds])
+  await setup.unsafe("SELECT tammarpg.attach_group($1::bigint,'shared')", [shared])
+  for (const id of [own, shared]) {
+    for (const body of ['first', 'second']) await queue.publishEvent(id, event(body))
+    assert.equal(await queue.eventWaitMs(id, 'work'), 0)
+    assert.equal((await queue.consumeEvents(id, 'work', 10)).length, 1)
+    assert.equal(await queue.eventWaitMs(id, 'work'), 2 ** 31 - 1)
+    assert.deepEqual(await queue.consumeEvents(id, 'work', 10), [])
+  }
+  await setup.unsafe("SELECT tammarpg.set_group_rate('shared',2,make_interval(secs=>$1::integer))", [windowSeconds])
+  assert.equal(await queue.eventWaitMs(shared, 'work'), 0)
+  assert.equal((await queue.consumeEvents(shared, 'work', 10)).length, 1)
 })
 
 test('maintenance removes finished events and old IDs but keeps dead letters', { skip }, async () => {

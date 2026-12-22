@@ -120,19 +120,29 @@ await sql.begin(async tx => {
 })
 
 const queue = new EventQueue(sql)
-for (const event of await queue.consumeEvents(42, 'billing', 10)) {
-  await sql.begin(async tx => {
-    await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
-    if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
-  })
+let timer: Timer | undefined
+async function run() {   // 発行のコミット後にも呼び出す
+  clearTimeout(timer)
+  const waits: number[] = []
+  for (const scheduled of [false, true]) {
+    for (const event of await queue.consumeEvents(42, 'billing', 10, { scheduled })) {
+      await sql.begin(async tx => {
+        await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
+        if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
+      })
+    }
+    waits.push(await queue.eventWaitMs(42, 'billing', scheduled) ?? Infinity)
+  }
+  const wait = Math.min(...waits)
+  if (wait < Infinity) timer = setTimeout(run, Math.max(100, wait))
 }
-const wait = await queue.eventWaitMs(42, 'billing')   // null なら次の発行まで処理対象なし
 ```
 
 - **接続** — `unsafe(text, values)` が行オブジェクトの配列を返す接続を渡せます。`pg` では `{ unsafe: (text, values) => client.query(text, values).then(r => r.rows) }` を渡してください。
-- **ポーリングなしの処理** — `eventWaitMs` は、予約、再試行、完了期限切れのうち最も早い時刻までの時間をミリ秒で返します。発行のコミット後にワーカーへ通知し、それ以外はこの時間に合わせたタイマーを 1 つだけ設定してください。流量制御は計算に含まれないため、空の取得の後は 100 ms 以上待ってください。
-- **マイグレーションでのインストール** — `sql/install-events.sql` にはイベント用のテーブルと関数だけが含まれ、psql は不要です。所有者として 1 つのトランザクションで実行し、レーンとグループを作成してから `SELECT tammarpg.grant_events('app_role')` で権限を付与してください。インストール済みの 1.5.1 には `sql/events/caller.sql` だけを実行します。
-- **メンテナンス** — 完了期限を過ぎたイベントは次の取得時に回収されるため、イベント専用のインストールでは pg_cron も毎秒の処理も不要です。1 日 1 回など定期的に `maintain()` を呼び出すと、完了したイベントと、完了から 24 時間を過ぎた ID を削除します。失敗したイベントは削除しません。
+- **ポーリングなしの処理** — `eventWaitMs` は、イベントを取得できるようになるまでの時間をミリ秒で返します。予約、再試行、完了期限切れ、流量制御をすべて反映します。第 3 引数が `true` でなければ即時イベントだけが対象なので、予約イベントは別に取得し、時間も別に確認してください。`null` は、時間の経過だけで処理対象になるイベントがないことを表します。再試行を使い切ったイベントは完了期限が過ぎても計算に含まれないため、`deadLetters` で確認してください。発行、再送（`redriveEvents`）、必須グループの登録、再開、制限の引き上げの後は、待機中のワーカーを起こしてください。`failEvent` は再試行の時刻を早めるため、呼び出したワーカーがタイマーを設定し直す必要があります。他の未完了のトランザクションがロックしたイベントも取得可能とみなすため、空の取得の後は 100 ms 以上待ち、空が続く間は間隔を延ばしてください。
+- **トランザクションの中断** — レーンにそのイベント種別を受け取るグループがない場合や、同じ ID を別の内容で使用済みの場合、発行は例外を出し、トランザクションも中断されます。`dropConsumerGroup` は、完了を記録してから発行するトランザクションとデッドロックになることがあるため、グループのワーカーを止めてから呼び出してください。
+- **マイグレーションでのインストール** — `sql/install-events.sql` にはイベント用のテーブルと関数だけが含まれ、psql は不要です。所有者として 1 つのトランザクションで実行し、レーンとグループを作成してから `SELECT tammarpg.grant_events('app_role')` で権限を付与してください。このロールは、すべてのレーンで発行、処理、グループの作成、再送、破棄ができます。インストール済みの 1.5.1 には `sql/events/caller.sql` だけを実行します。
+- **メンテナンス** — 完了期限を過ぎたイベントは、処理待ちがないときの取得か `maintain()` で回収されるため、イベント専用のインストールでは pg_cron も毎秒の処理も不要です。1 日 1 回など定期的に `maintain()` を呼び出すと、完了したイベントと、完了から 24 時間を過ぎた ID を削除します。失敗したイベントは削除しません。
 
 ## 運用
 
