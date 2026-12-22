@@ -123,6 +123,47 @@ test('ready lanes are looked up by key after many lanes appear', { skip }, async
   for (const [call, count] of Object.entries(pages)) assert.ok(count < 500, `${call}: ${count} pages`)
 })
 
+test('a claim returns its events in the order it takes them', { skip }, async () => {
+  const at = new Date(Date.now() - 1000)
+  const senders = [[192, (id, list) => publish(id, list, { at })], [64, (id, list) => publishFrame(id, list, at)]]
+  for (const [size, send] of senders) for (const limit of [10, 30, 100]) {
+    const id = await lane(), batches = Array.from({ length: 4 }, () => ids(size)), seen = []
+    for (const list of batches) await send(id, list)
+    for (;;) {
+      const items = await rows("SELECT * FROM tammarpg.consume_events_wire($1,'work',$2,true)", [id, limit])
+      if (!items.length) break
+      // A frame's data comes with the first of its rows.
+      items.forEach((item, i) => assert.equal(item.frame_data !== null, item.frame_id !== null && items.findIndex(other => other.frame_id === item.frame_id) === i))
+      seen.push(...items.map(item => item.event_id))
+      assert.equal(await ack(id, 'work', items), items.length)
+    }
+    assert.equal(seen.length, 4 * size)
+    for (const list of batches) assert.deepEqual(seen.filter(event => list.includes(event)), list)
+  }
+})
+
+test('later events wait for older packs, but not for locked ones', { skip }, async () => {
+  const at = new Date(Date.now() - 1000), other = await connect(database)
+  for (const limit of [1, 10, 100]) {
+    const id = await lane(), older = new Set(), list = ids(200)
+    const take = async (count, on) => (await rows("SELECT * FROM tammarpg.consume_events_wire($1,'work',$2,true)", [id, count], on)).map(item => item.event_id)
+    for (let i = 0; i < 3; i++) {
+      const frame = ids(64)
+      await publishFrame(id, frame, at)
+      for (const event of frame) older.add(event)
+    }
+    await publish(id, list, { types: list.map((_, i) => `t${i % 2}`), at: new Date(+at + 20) })
+    // Splits a pack, so separate events and whole packs share one time.
+    for (const event of [...await take(10), ...await take(limit)]) assert.ok(older.delete(event))
+    await other.query('BEGIN')
+    try {
+      while (older.size) for (const event of await take(64, other)) older.delete(event)
+      const later = await take(limit)
+      assert.ok(later.length && later.every(event => list.includes(event)), `limit ${limit}: ${later.length} events`)
+    } finally { await other.query('ROLLBACK') }
+  }
+})
+
 test('plans cached on nearly empty tables read as little of a backlog as new ones', { skip }, async () => {
   // Automatic statistics would replan the old session and hide the problem.
   const tables = ['lane', 'consumer_group', 'consumer_budget', 'consumer_delivery', 'consumer_pack', 'shared_event',

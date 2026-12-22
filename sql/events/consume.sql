@@ -361,15 +361,15 @@ BEGIN
         RETURN QUERY WITH issued AS (
             UPDATE tammarpg.consumer_delivery d SET state='inflight',receipt=tammarpg._uuid7(),
                 ack_due_at=consume_event_frames.ack_due_at,worker=p_worker,attempt=d.attempt+1,reason=NULL,failed_at=NULL
-            FROM unnest(positions[1:n]) x(loc) WHERE d.ctid=x.loc
-            RETURNING d.event_id,d.receipt,d.attempt,d.ack_due_at
+            FROM unnest(positions[1:n]) WITH ORDINALITY x(loc,i) WHERE d.ctid=x.loc
+            RETURNING x.i,d.event_id,d.receipt,d.attempt,d.ack_due_at
         )
         SELECT i.event_id,e.event_type,e.payload,i.receipt,i.attempt,e.scheduled_at,e.expires_at,i.ack_due_at,
                CASE WHEN e.frame_index IS NOT NULL THEN e.pack_id END,e.frame_index::integer,
-               CASE WHEN e.frame_index IS NOT NULL AND row_number() OVER (PARTITION BY e.pack_id)=1
+               CASE WHEN e.frame_index IS NOT NULL AND row_number() OVER (PARTITION BY e.pack_id ORDER BY i.i)=1
                    THEN (SELECT f.data FROM tammarpg.shared_frame f WHERE f.frame_id=e.pack_id) END,NULL::uuid[]
         FROM issued i CROSS JOIN LATERAL (SELECT * FROM tammarpg.shared_event q WHERE q.event_id=i.event_id
-            AND q.closed_at IS NULL OFFSET 0) e;
+            AND q.closed_at IS NULL OFFSET 0) e ORDER BY i.i;
         GET DIAGNOSTICS wanted=ROW_COUNT;
         IF wanted<>n THEN RAISE EXCEPTION 'incomplete delivery'; END IF;
     END IF;
