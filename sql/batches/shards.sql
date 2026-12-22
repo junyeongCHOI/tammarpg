@@ -129,7 +129,7 @@ CREATE FUNCTION tammarpg.solo_turn(
     p_lane bigint,p_previous uuid,p_receipt uuid,p_timeout interval
 ) RETURNS TABLE(acknowledged boolean,event_id uuid,receipt uuid,payload text,
                 expires_at timestamptz,ack_due_at timestamptz)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
 DECLARE
     pos tid;
     issued timestamptz;
@@ -177,7 +177,7 @@ CREATE FUNCTION tammarpg.solo_scheduled(
     p_lane bigint,p_previous uuid,p_first integer,p_receipt uuid,p_timeout interval
 ) RETURNS TABLE(acknowledged boolean,block_id uuid,first_offset integer,receipt uuid,item_count integer,
                 data bytea,expires_at timestamptz,ack_due_at timestamptz,scheduled_at timestamptz,shard integer)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
 DECLARE
     pos tid;
     issued timestamptz;
@@ -269,7 +269,7 @@ CREATE FUNCTION tammarpg.scale_turn(
     p_lane bigint,p_shard integer,p_previous uuid,p_receipt uuid,p_timeout interval,p_hint tid DEFAULT NULL
 ) RETURNS TABLE(acknowledged boolean,event_id uuid,receipt uuid,payload text,
                 expires_at timestamptz,ack_due_at timestamptz,hint tid)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
 DECLARE
     pos tid;
     created timestamptz;
@@ -332,7 +332,7 @@ CREATE FUNCTION tammarpg.scale_block_turn(
     p_limit integer,p_timeout interval,p_buffered boolean,p_scheduled boolean
 ) RETURNS TABLE(acknowledged boolean,block_id uuid,first_offset integer,receipt uuid,item_count integer,
                 data bytea,expires_at timestamptz,ack_due_at timestamptz,scheduled_at timestamptz,shard integer)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
 DECLARE
     b record;
     done record;

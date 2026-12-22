@@ -1,5 +1,5 @@
 -- Events and their deliveries commit in one READ COMMITTED transaction.
-CREATE FUNCTION tammarpg._consumer_route_keys(kind text)
+CREATE OR REPLACE FUNCTION tammarpg._consumer_route_keys(kind text)
 RETURNS text[] LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
 SET search_path=pg_catalog,pg_temp AS $$
 DECLARE keys text[]:=ARRAY['*',kind]; pos integer:=0; step integer;
@@ -15,7 +15,7 @@ END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._consumer_route_keys(text) FROM PUBLIC;
 
-CREATE FUNCTION tammarpg._raise_unrouted_consumer_batch()
+CREATE OR REPLACE FUNCTION tammarpg._raise_unrouted_consumer_batch()
 RETURNS bigint LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
     RAISE EXCEPTION 'no subscriber for one or more new events' USING ERRCODE='22023';
@@ -25,10 +25,10 @@ REVOKE ALL ON FUNCTION tammarpg._raise_unrouted_consumer_batch() FROM PUBLIC;
 
 -- p_required names consumers that must receive the event even before they
 -- register. Without it, the statement and plan are exactly the filter route.
-CREATE FUNCTION tammarpg.publish_event(p_lane bigint,p_id uuid,p_type text,p_payload bytea,
+CREATE OR REPLACE FUNCTION tammarpg.publish_event(p_lane bigint,p_id uuid,p_type text,p_payload bytea,
     p_at timestamptz DEFAULT NULL,p_ttl interval DEFAULT NULL,p_required text[] DEFAULT NULL)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp
-SET TimeZone='UTC' SET plan_cache_mode=force_generic_plan AS $$
+SET TimeZone='UTC' SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
 DECLARE
     created timestamptz:=statement_timestamp();
     due timestamptz:=coalesce(p_at,created);
@@ -91,21 +91,39 @@ END
 $$;
 
 -- Build per-item results from INSERT RETURNING, never a preflight query.
-CREATE FUNCTION tammarpg._publish_events_core(p_lane bigint,p_ids uuid[],p_types text[],
+CREATE OR REPLACE FUNCTION tammarpg._publish_events_core(p_lane bigint,p_ids uuid[],p_types text[],
     p_payloads bytea[],p_at timestamptz[],p_ttl interval,p_mask boolean,p_signatures bytea[],
     p_required text[],OUT inserted integer,OUT flags boolean[])
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp
-SET TimeZone='UTC' SET plan_cache_mode=force_generic_plan AS $$
+SET TimeZone='UTC' SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
 DECLARE
     created timestamptz:=statement_timestamp();
     n integer:=cardinality(p_ids);
     allowed boolean;
-    pack bigint;
+    packs bigint[];
+    routes integer;
     fresh uuid[];
     first_at timestamptz:=p_at[array_lower(p_at,1)];
     first_kind text:=p_types[array_lower(p_types,1)];
+    first_id uuid;
+    first_body bytea;
+    digest bytea;
 BEGIN
-    IF p_lane IS NULL OR n IS NULL OR n NOT BETWEEN 1 AND 1000 OR cardinality(p_types) IS DISTINCT FROM n
+    IF n=1 THEN
+        -- One event needs no array queries. Same checks, routes and errors as below.
+        first_id:=p_ids[array_lower(p_ids,1)];
+        first_body:=p_payloads[array_lower(p_payloads,1)];
+        digest:=p_signatures[array_lower(p_signatures,1)];
+        IF p_lane IS NULL OR cardinality(p_types) IS DISTINCT FROM 1 OR cardinality(p_payloads) IS DISTINCT FROM 1
+           OR (p_at IS NOT NULL AND cardinality(p_at)<>1) OR (p_signatures IS NOT NULL AND
+               (cardinality(p_signatures)<>1 OR array_ndims(p_signatures)<>1 OR octet_length(digest) IS DISTINCT FROM 32))
+           OR array_ndims(p_ids)<>1 OR array_ndims(p_types)<>1 OR array_ndims(p_payloads)<>1 OR array_ndims(p_at)<>1
+           OR NOT isfinite(p_ttl) OR extract(month FROM p_ttl)<>0 OR extract(year FROM p_ttl)<>0 OR p_ttl<=interval '0'
+           OR first_id IS NULL OR first_body IS NULL OR first_kind IS NULL OR octet_length(first_kind)>128
+           OR first_kind COLLATE "C" !~ '^[a-zA-Z0-9_-]+([.][a-zA-Z0-9_-]+)*$' OR NOT isfinite(first_at) THEN
+            RAISE EXCEPTION 'invalid event batch, duplicate ID or TTL' USING ERRCODE='22023';
+        END IF;
+    ELSIF p_lane IS NULL OR n IS NULL OR n NOT BETWEEN 1 AND 1000 OR cardinality(p_types) IS DISTINCT FROM n
        OR cardinality(p_payloads) IS DISTINCT FROM n OR (p_at IS NOT NULL AND cardinality(p_at)<>n)
        OR (p_signatures IS NOT NULL AND (cardinality(p_signatures)<>n OR array_ndims(p_signatures)<>1
            OR EXISTS(SELECT FROM unnest(p_signatures) s WHERE octet_length(s) IS DISTINCT FROM 32)))
@@ -127,28 +145,55 @@ BEGIN
         WHERE g.lane_id=p_lane AND g.group_name=ANY(p_required))<>cardinality(p_required)) THEN
         PERFORM tammarpg._provision_consumers(p_lane,p_required);
     END IF;
+    IF n=1 THEN
+        digest:=coalesce(digest,sha256(first_body));
+        INSERT INTO tammarpg.shared_event(event_id,lane_id,event_type,created_at,scheduled_at,expires_at,payload,signature)
+            VALUES (first_id,p_lane,first_kind,created,first_at,coalesce(first_at,created)+p_ttl,first_body,digest)
+            ON CONFLICT (event_id) DO NOTHING;
+        IF FOUND THEN
+            INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
+            SELECT first_id,g.group_id,first_at IS NOT NULL,coalesce(first_at,created),coalesce(first_at,created)+p_ttl
+            FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind))
+                OR g.group_name=ANY(p_required));
+            IF NOT FOUND THEN PERFORM tammarpg._raise_unrouted_consumer_batch(); END IF;
+            inserted:=1;
+        ELSIF EXISTS(SELECT FROM tammarpg.shared_event e WHERE e.event_id=first_id AND e.lane_id=p_lane
+            AND e.event_type=first_kind AND e.signature=digest AND e.scheduled_at IS NOT DISTINCT FROM first_at) THEN
+            inserted:=0;
+        ELSE
+            RAISE EXCEPTION 'conflicting event ID in batch' USING ERRCODE='22023';
+        END IF;
+        IF p_mask THEN flags:=ARRAY[inserted=1]; END IF;
+        RETURN;
+    END IF;
     IF n>=8 AND NOT EXISTS(SELECT FROM unnest(p_types) kind WHERE kind<>first_kind)
        AND (p_at IS NULL OR NOT EXISTS(SELECT FROM unnest(p_at) ts WHERE ts IS DISTINCT FROM first_at)) THEN
-        -- A homogeneous batch needs only one delivery row per group.
-        pack:=nextval('tammarpg.consumer_pack_id');
-        -- Check uniqueness before storing a body, so a replay never writes it to TOAST.
+        -- A homogeneous batch needs one delivery row per group for every 64 events, which a claim of 64
+        -- takes whole and a larger claim gathers. A replay conflicts before it writes a body to TOAST.
+        SELECT array_agg(nextval('tammarpg.consumer_pack_id')) INTO packs FROM generate_series(1,(n+63)/64);
         WITH ins AS (
             INSERT INTO tammarpg.shared_event(event_id,lane_id,event_type,pack_id,created_at,scheduled_at,expires_at,payload,signature)
-            SELECT id,p_lane,first_kind,pack,created,first_at,coalesce(first_at,created)+p_ttl,body,coalesce(sig,sha256(body))
-            FROM unnest(p_ids,p_payloads,p_signatures) a(id,body,sig) ORDER BY id
-            ON CONFLICT(event_id) DO NOTHING RETURNING event_id
-        ) SELECT array_agg(event_id ORDER BY event_id) INTO fresh FROM ins;
-        inserted:=coalesce(cardinality(fresh),0);
-        IF inserted>0 THEN
+            SELECT id,p_lane,first_kind,packs[(ord+63)/64],created,first_at,coalesce(first_at,created)+p_ttl,body,coalesce(sig,sha256(body))
+            FROM unnest(p_ids,p_payloads,p_signatures) WITH ORDINALITY a(id,body,sig,ord) ORDER BY id
+            ON CONFLICT(event_id) DO NOTHING RETURNING event_id,pack_id,octet_length(payload) AS size
+        ), parts AS MATERIALIZED (
+            SELECT i.pack_id,count(*)::integer AS items,sum(i.size) AS size,array_agg(i.event_id ORDER BY i.event_id) AS ids,
+                   64*(array_position(packs,i.pack_id)-1) AS skipped FROM ins i GROUP BY i.pack_id
+        ), members AS (
+            -- Keep the published order unless part of the 64 already existed.
             INSERT INTO tammarpg.shared_pack(pack_id,event_ids)
-            VALUES(pack,CASE WHEN inserted=n THEN p_ids ELSE fresh END);
-            INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id)
-            SELECT pack,g.group_id,inserted,first_at IS NOT NULL,coalesce(first_at,created),
-                   coalesce(first_at,created)+p_ttl,fresh[1] FROM tammarpg.consumer_group g
+            SELECT p.pack_id,CASE WHEN p.items=least(64,n-p.skipped)
+                THEN p_ids[array_lower(p_ids,1)+p.skipped:array_lower(p_ids,1)+p.skipped+63] ELSE p.ids END FROM parts p
+        ), routed AS (
+            INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id,batchable)
+            SELECT p.pack_id,g.group_id,p.items,first_at IS NOT NULL,coalesce(first_at,created),
+                   coalesce(first_at,created)+p_ttl,p.ids[1],p.items=64 AND p.size<=1048576
+            FROM tammarpg.consumer_group g CROSS JOIN parts p
             WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind))
-                OR g.group_name=ANY(p_required));
-            IF NOT FOUND THEN RAISE EXCEPTION 'no subscriber for event type %',first_kind USING ERRCODE='22023'; END IF;
-        END IF;
+                OR g.group_name=ANY(p_required)) ORDER BY p.pack_id RETURNING 1
+        ) SELECT count(*),array_agg(event_id) FILTER (WHERE p_mask),(SELECT count(*) FROM routed)
+        INTO inserted,fresh,routes FROM ins;
+        IF inserted>0 AND routes=0 THEN RAISE EXCEPTION 'no subscriber for event type %',first_kind USING ERRCODE='22023'; END IF;
     ELSE
         -- Acquire overlapping IDs in the same order and route each type once.
         WITH ins AS (
@@ -179,7 +224,7 @@ BEGIN
     END IF;
     IF inserted<n AND EXISTS(
         SELECT FROM unnest(p_ids,p_types,p_payloads,p_at,p_signatures) a(id,kind,body,at_time,sig)
-        LEFT JOIN tammarpg.shared_event e ON e.event_id=a.id
+        LEFT JOIN LATERAL (SELECT * FROM tammarpg.shared_event q WHERE q.event_id=a.id OFFSET 0) e ON true
         WHERE e.event_id IS NULL OR e.lane_id<>p_lane OR e.event_type<>a.kind
            OR e.scheduled_at IS DISTINCT FROM a.at_time OR e.signature<>coalesce(a.sig,sha256(a.body))
     ) THEN
@@ -195,7 +240,7 @@ BEGIN
     END IF;
 END
 $$;
-CREATE FUNCTION tammarpg._publish_events(p_lane bigint,p_ids uuid[],p_types text[],
+CREATE OR REPLACE FUNCTION tammarpg._publish_events(p_lane bigint,p_ids uuid[],p_types text[],
     p_payloads bytea[],p_at timestamptz[],p_ttl interval,p_mask boolean,p_required text[],
     OUT inserted integer,OUT flags boolean[])
 LANGUAGE sql SET search_path=pg_catalog,pg_temp AS $$
@@ -203,26 +248,29 @@ LANGUAGE sql SET search_path=pg_catalog,pg_temp AS $$
 $$;
 
 -- Trusted SDK writers hash the original bytes before encoding.
-CREATE FUNCTION tammarpg.publish_encoded_events(p_lane bigint,p_ids uuid[],p_types text[],
+CREATE OR REPLACE FUNCTION tammarpg.publish_encoded_events(p_lane bigint,p_ids uuid[],p_types text[],
     p_payloads bytea[],p_at timestamptz[],p_ttl interval,p_signatures bytea[],p_required text[] DEFAULT NULL)
-RETURNS boolean[] LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-    SELECT flags FROM tammarpg._publish_events_core(p_lane,p_ids,p_types,p_payloads,p_at,p_ttl,true,p_signatures,p_required)
+RETURNS boolean[] LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    -- PL/pgSQL keeps the plan between calls; before PostgreSQL 18 an SQL function plans each one.
+    RETURN (SELECT c.flags FROM tammarpg._publish_events_core(p_lane,p_ids,p_types,p_payloads,p_at,p_ttl,true,p_signatures,p_required) c);
+END
 $$;
 REVOKE ALL ON FUNCTION
     tammarpg._publish_events_core(bigint,uuid[],text[],bytea[],timestamptz[],interval,boolean,bytea[],text[]),
     tammarpg.publish_encoded_events(bigint,uuid[],text[],bytea[],timestamptz[],interval,bytea[],text[]) FROM PUBLIC;
-CREATE FUNCTION tammarpg.publish_events(p_lane bigint,p_ids uuid[],p_types text[],
+CREATE OR REPLACE FUNCTION tammarpg.publish_events(p_lane bigint,p_ids uuid[],p_types text[],
     p_payloads bytea[],p_at timestamptz[] DEFAULT NULL,p_ttl interval DEFAULT NULL,p_required text[] DEFAULT NULL)
 RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
     SELECT inserted FROM tammarpg._publish_events(p_lane,p_ids,p_types,p_payloads,p_at,p_ttl,false,p_required)
 $$;
-CREATE FUNCTION tammarpg.publish_events_mask(p_lane bigint,p_ids uuid[],p_types text[],
+CREATE OR REPLACE FUNCTION tammarpg.publish_events_mask(p_lane bigint,p_ids uuid[],p_types text[],
     p_payloads bytea[],p_at timestamptz[] DEFAULT NULL,p_ttl interval DEFAULT NULL,p_required text[] DEFAULT NULL)
 RETURNS boolean[] LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
     SELECT flags FROM tammarpg._publish_events(p_lane,p_ids,p_types,p_payloads,p_at,p_ttl,true,p_required)
 $$;
 -- Bound the envelope here. Only trusted SDKs can verify zstd content and member hashes.
-CREATE FUNCTION tammarpg._valid_event_frame(data bytea,items integer)
+CREATE OR REPLACE FUNCTION tammarpg._valid_event_frame(data bytea,items integer)
 RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
     SELECT CASE WHEN pg_catalog.octet_length(data) BETWEEN 31 AND 16777216 THEN
         pg_catalog.substr(data,1,10)=pg_catalog.decode('895450470d0a1a0a0101','hex')
@@ -235,11 +283,11 @@ RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
 $$;
 
 -- Keep single-frame writes free of array copies and multi-frame requests atomic.
-CREATE FUNCTION tammarpg._publish_frames(
+CREATE OR REPLACE FUNCTION tammarpg._publish_frames(
     p_lane bigint,p_ids uuid[],p_type text,p_signatures bytea[],p_frame bytea,p_frames bytea[],
     p_at timestamptz,p_ttl interval,p_required text[]
 ) RETURNS boolean[] LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp
-SET TimeZone='UTC' SET plan_cache_mode=force_generic_plan AS $$
+SET TimeZone='UTC' SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
 DECLARE
     created timestamptz:=statement_timestamp();
     due timestamptz:=coalesce(p_at,created);
@@ -305,7 +353,7 @@ BEGIN
         END IF;
         IF NOT EXISTS(
             SELECT FROM unnest(p_ids,p_signatures) a(id,sig)
-            LEFT JOIN tammarpg.shared_event e ON e.event_id=a.id
+            LEFT JOIN LATERAL (SELECT * FROM tammarpg.shared_event q WHERE q.event_id=a.id OFFSET 0) e ON true
             WHERE e.event_id IS NULL OR e.lane_id<>p_lane OR e.event_type<>p_type
                OR e.scheduled_at IS DISTINCT FROM p_at OR e.signature<>a.sig
         ) THEN RETURN array_fill(false,ARRAY[n]); END IF;
@@ -350,7 +398,7 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION tammarpg.publish_frame(
+CREATE OR REPLACE FUNCTION tammarpg.publish_frame(
     p_lane bigint,p_ids uuid[],p_type text,p_signatures bytea[],p_frame bytea,
     p_at timestamptz DEFAULT NULL,p_ttl interval DEFAULT NULL,p_required text[] DEFAULT NULL
 ) RETURNS boolean[] LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
@@ -359,7 +407,7 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION tammarpg.publish_frames(
+CREATE OR REPLACE FUNCTION tammarpg.publish_frames(
     p_lane bigint,p_ids uuid[],p_type text,p_signatures bytea[],p_frames bytea[],
     p_at timestamptz DEFAULT NULL,p_ttl interval DEFAULT NULL,p_required text[] DEFAULT NULL
 ) RETURNS boolean[] LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$

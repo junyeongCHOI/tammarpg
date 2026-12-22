@@ -4,17 +4,18 @@
 -- can still be retried runs out and its delay passes. A spent rate limit defers all of them to its next
 -- window. NULL means nothing until a publish, redrive, registration, resume or higher limit.
 -- Rows another transaction holds locked still count. Capped at the longest signed 32-bit timer.
-CREATE FUNCTION tammarpg.event_wait_ms(p_lane bigint,p_name text,p_scheduled boolean DEFAULT false)
+CREATE OR REPLACE FUNCTION tammarpg.event_wait_ms(p_lane bigint,p_name text,p_scheduled boolean DEFAULT false)
 RETURNS integer LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp
 SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
-DECLARE g record; r record; t timestamptz:=clock_timestamp(); due timestamptz; retry timestamptz;
+DECLARE g record; r record; t timestamptz:=clock_timestamp(); due timestamptz; retry timestamptz; resume_at timestamptz;
 BEGIN
     IF p_scheduled IS NULL THEN RAISE invalid_parameter_value; END IF;
-    SELECT c.*,l.quota_keys,c.paused OR EXISTS(SELECT FROM tammarpg.quota q WHERE q.quota_key=ANY(l.quota_keys)
-        AND q.group_state IN ('PAUSED','STOPPED','CANCELLED')) AS held INTO STRICT g
+    SELECT c.*,l.quota_keys INTO STRICT g
     FROM tammarpg.lane l JOIN tammarpg.consumer_group c ON c.lane_id=l.lane_id
     WHERE l.lane_id=p_lane AND c.group_name=p_name;
-    IF g.held THEN RETURN NULL; END IF;
+    IF g.paused THEN RETURN NULL; END IF;
+    IF cardinality(g.quota_keys)>0 THEN resume_at:=tammarpg._quota_resume(p_lane,g.quota_keys,t); END IF;
+    IF resume_at='infinity' THEN RETURN NULL; END IF;
     -- A ready event past its TTL is never claimed, so it must not wake anyone.
     due:=least(
         (SELECT d.visible_at FROM tammarpg.consumer_delivery d WHERE d.group_id=g.group_id AND d.state='ready'
@@ -44,31 +45,25 @@ BEGIN
             THEN g.window_seconds ELSE 0 END)) INTO STRICT due
         FROM tammarpg.consumer_budget b WHERE b.group_id=g.group_id;
     END IF;
-    -- Prepaid credits outlast the shared window's count, so any this lane can spend leave the claim to
-    -- decide. As in _scale_take, group credits serve only a single-key lane without its own credit rows.
-    IF cardinality(g.quota_keys)>0
-       AND NOT EXISTS(SELECT FROM tammarpg.scale_credit s WHERE s.lane_id=p_lane AND s.remaining>0 AND s.valid_until>t)
-       AND (cardinality(g.quota_keys)>1 OR EXISTS(SELECT FROM tammarpg.scale_credit s WHERE s.lane_id=p_lane)
-           OR NOT EXISTS(SELECT FROM tammarpg.group_credit s WHERE s.group_key=ANY(g.quota_keys)
-               AND s.remaining>0 AND s.valid_until>t)) THEN
-        SELECT greatest(due,max(q.group_hold_until) FILTER (WHERE q.capacity<9223372036854775807),
-            max(q.window_start+make_interval(secs=>CASE WHEN q.used>=q.capacity THEN q.window_seconds ELSE 0 END)))
-        INTO due FROM tammarpg.quota q WHERE q.quota_key=ANY(g.quota_keys);
-    END IF;
-    RETURN least(2147483647,greatest(0,ceil(extract(epoch FROM due-t)*1000)));
+    RETURN least(2147483647,greatest(0,ceil(extract(epoch FROM greatest(due,resume_at)-t)*1000)));
 END
 $$;
 
 -- One bounded step of everything an events-only install needs: timed-out leases, expiry, finished
 -- deliveries and event IDs closed for p_hours (0 keeps them). Repeat while it returns 1000 or more.
-CREATE FUNCTION tammarpg.maintain_events(p_hours integer DEFAULT 24,p_limit integer DEFAULT 5000)
-RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-    SELECT tammarpg._maintain_consumer_events(p_limit,p_hours)
+CREATE OR REPLACE FUNCTION tammarpg.maintain_events(p_hours integer DEFAULT 24,p_limit integer DEFAULT 5000)
+RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE n integer:=tammarpg._maintain_consumer_events(p_limit,p_hours);
+BEGIN
+    -- Without pg_cron the last slice checks for leftover packs, because an idle one may never come.
+    IF n BETWEEN 1 AND 999 THEN PERFORM tammarpg._sweep_orphan_consumer_packs(p_limit); END IF;
+    RETURN n;
+END
 $$;
 
 -- Run as the owner. Grants a trusted role the functions EventQueue calls, on every lane: publishing and
 -- consuming, but also creating groups, redriving, discarding and maintenance.
-CREATE FUNCTION tammarpg.grant_events(p_role regrole) RETURNS void
+CREATE OR REPLACE FUNCTION tammarpg.grant_events(p_role regrole) RETURNS void
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
     EXECUTE format('GRANT USAGE ON SCHEMA tammarpg TO %s',p_role);
