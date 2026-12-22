@@ -1,0 +1,135 @@
+import { hashInto } from '#sha256';
+import { uuidParam } from './arrays.js';
+import { PayloadCodec } from './codec.js';
+import { consumerArgs, consumerName, deadLetter, deliveredEvent, eventLimit, eventType, eventUuids, failureReason,
+  requiredConsumers, type ConsumeEventOptions, type ConsumerGroupOptions, type DeadLetter, type DeadLetterRow,
+  type DeliveredEvent, type DeliveryRow, type EventToPublish } from './events.js';
+import { EventFrames } from './frames.js';
+import { laneParam, type LaneId } from './lane.js';
+import { ttl } from './queue-params.js';
+
+export { uuidv7 } from './ids.js';
+export type { ConsumeEventOptions, ConsumerGroupOptions, DeadLetter, DeliveredEvent, EventToPublish } from './events.js';
+export type { LaneId } from './lane.js';
+
+/** A pool or an open transaction, such as Bun.sql or the handle passed to its begin() callback. */
+export interface SqlConnection {
+  /** Runs one parameterized statement and resolves to its rows as objects. */
+  unsafe(text: string, values: unknown[]): PromiseLike<unknown>;
+}
+
+const codec = new PayloadCodec();
+const frames = new EventFrames(codec, {});
+
+/**
+ * Consumer-group events on the caller's own connection. Inside a transaction, every call commits
+ * or rolls back with it. Holds no pool, timer or batch, so create one per transaction handle.
+ * Transactions must use READ COMMITTED.
+ */
+export class EventQueue {
+  constructor(private readonly sql: SqlConnection) {}
+
+  private async rows<T extends unknown[]>(text: string, values: unknown[]): Promise<T[]> {
+    return (await this.sql.unsafe(text, values) as object[]).map(row => Object.values(row) as T);
+  }
+
+  private async scalar<T>(text: string, values: unknown[]): Promise<T> {
+    return (await this.rows<[T]>(text, values))[0][0];
+  }
+
+  private resolve(name: string, lane: LaneId, group: string, ids: readonly string[]): Promise<number> {
+    eventUuids(ids);
+    return this.scalar(`SELECT tammarpg.${name}($1::bigint,$2::text,$3::uuid[])`,
+      [laneParam(lane), consumerName(group), ids]);
+  }
+
+  /** Takes an exclusive lane lock and rejects an existing group with another policy, so prefer setup scripts. */
+  async createConsumerGroup(lane: LaneId, group: string, options: ConsumerGroupOptions = {}): Promise<bigint> {
+    const args: unknown[] = consumerArgs(lane, group, options);
+    args[2] = options.filters ?? ['*']; // Validated above; only pg accepts the binary form.
+    return BigInt(await this.scalar<string>('SELECT tammarpg.create_consumer_group($1::bigint,$2::text,$3::text[],' +
+      '$4::interval,$5::integer,$6::interval,$7::interval,$8::boolean,$9::bigint,$10::interval)::text', args));
+  }
+
+  /** False if this ID was already published. Reusing an ID with other contents throws. */
+  async publishEvent(lane: LaneId, event: EventToPublish, ttlMs?: number): Promise<boolean> {
+    const { eventId, type, payload, scheduledAt = null } = event;
+    const body = codec.encode(payload);
+    const digest = Buffer.allocUnsafe(32);
+    hashInto(payload, digest, 0);
+    return this.scalar('SELECT (tammarpg.publish_encoded_events($1::bigint,ARRAY[$2::uuid],ARRAY[$3::text],' +
+      'ARRAY[$4::bytea],ARRAY[$5::timestamptz],$6::interval,ARRAY[$7::bytea],$8::text[]))[1]',
+      [laneParam(lane), uuidParam(eventId), eventType(type), body, scheduledAt === null ? null : scheduledAt.toISOString(),
+        ttl(ttlMs), digest, requiredConsumers(event.required)?.key.split('\n') ?? null]);
+  }
+
+  /** Run this outside the handler's transaction so that a rollback still counts the attempt. */
+  async consumeEvents(lane: LaneId, group: string, limit: number,
+                      { scheduled = false, worker }: ConsumeEventOptions = {}): Promise<DeliveredEvent[]> {
+    const rows = await this.rows<DeliveryRow>(
+      'SELECT * FROM tammarpg.consume_events_wire($1::bigint,$2::text,$3::integer,$4::boolean,$5::text)',
+      [laneParam(lane), consumerName(group), eventLimit(limit), scheduled, worker === undefined ? null : consumerName(worker)]);
+    frames.decode(rows, 8);
+    return rows.map(deliveredEvent);
+  }
+
+  /**
+   * Milliseconds until consumeEvents with the same arguments has work: a scheduled event, a retry or
+   * an expired lease. Null means nothing until the next publish or resume. Ignores rate limits, so keep
+   * a minimum delay between empty reads.
+   */
+  async eventWaitMs(lane: LaneId, group: string, scheduled = false): Promise<number | null> {
+    return this.scalar('SELECT tammarpg.event_wait_ms($1::bigint,$2::text,$3::boolean)',
+      [laneParam(lane), consumerName(group), scheduled]);
+  }
+
+  /** False means the lease ended and another attempt may run: roll back the handler's changes. */
+  async ackEvent(lane: LaneId, group: string, receipt: string): Promise<boolean> {
+    return (await this.ackEvents(lane, group, [receipt])) === 1;
+  }
+
+  async ackEvents(lane: LaneId, group: string, receipts: readonly string[]): Promise<number> {
+    return this.resolve('ack_events', lane, group, receipts);
+  }
+
+  async failEvent(lane: LaneId, group: string, receipt: string, error: string): Promise<boolean> {
+    return (await this.failEvents(lane, group, [receipt], error)) === 1;
+  }
+
+  /** Schedules a retry, or a dead letter once the group's maxRetries is used up. */
+  async failEvents(lane: LaneId, group: string, receipts: readonly string[], error: string): Promise<number> {
+    eventUuids(receipts);
+    return this.scalar('SELECT tammarpg.fail_events($1::bigint,$2::text,$3::uuid[],$4::text)',
+      [laneParam(lane), consumerName(group), receipts, failureReason(error)]);
+  }
+
+  async deadLetters(lane: LaneId, group: string, limit = 100): Promise<DeadLetter[]> {
+    const rows = await this.rows<DeadLetterRow>(
+      'SELECT * FROM tammarpg.consumer_dead_letters_wire($1::bigint,$2::text,$3::integer)',
+      [laneParam(lane), consumerName(group), eventLimit(limit)]);
+    frames.decode(rows, 9);
+    return rows.map(deadLetter);
+  }
+
+  async redriveEvents(lane: LaneId, group: string, eventIds: readonly string[]): Promise<number> {
+    return this.resolve('redrive_events', lane, group, eventIds);
+  }
+
+  async discardEvents(lane: LaneId, group: string, eventIds: readonly string[]): Promise<number> {
+    return this.resolve('discard_events', lane, group, eventIds);
+  }
+
+  /**
+   * Everything an events-only install needs instead of pg_cron: times out leases, expires events, and
+   * deletes finished deliveries, payloads and event IDs completed over historyHours ago (at least 24).
+   * Dead letters stay until redriven or discarded. Returns rows changed; run it on the pool.
+   */
+  async maintain(historyHours = 24): Promise<number> {
+    let total = 0;
+    for (;;) {
+      const changed = await this.scalar<number>('SELECT tammarpg.maintain_events($1::integer)', [historyHours]);
+      total += changed;
+      if (changed < 1000) return total;
+    }
+  }
+}

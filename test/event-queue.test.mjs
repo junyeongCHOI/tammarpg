@@ -1,0 +1,270 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import test, { after, before } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
+import pg from 'pg'
+import { render, target } from '../scripts/install-events.mjs'
+
+// Any database whose user may create databases and roles; the tests build and drop their own.
+const admin = process.env.TAMMARPG_EVENT_QUEUE_DATABASE
+const skip = !admin
+const bun = process.versions.bun
+const moduleUrl = name => new URL(bun ? `../src/${name}.ts` : `../dist/${name}.js`, import.meta.url).href
+const { EventQueue, uuidv7 } = await import(moduleUrl('event-queue'))
+const { Queue } = await import(moduleUrl('queue'))
+
+const suffix = randomBytes(6).toString('hex')
+const database = `tammarpg_events_${suffix}`
+const owner = `tammarpg_owner_${suffix}`
+const app = `tammarpg_App_${suffix}` // Upper case, so every statement must quote it.
+
+// Bun runs these tests on Bun.sql, Node.js on pg behind the same unsafe() and begin().
+function connect(role, max = 2) {
+  if (bun) return new Bun.SQL({ adapter: 'postgres', database, max, connection: { role } })
+  const pool = new pg.Pool({ database, max, options: `-c role=${role}` })
+  const handle = client => ({ unsafe: (text, values) => client.query(text, values).then(({ rows }) => rows) })
+  return { ...handle(pool), end: () => pool.end(), async begin(run) {
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      const result = await run(handle(client))
+      await client.query('COMMIT')
+      return result
+    } catch (error) {
+      await client.query('ROLLBACK')
+      throw error
+    } finally {
+      client.release()
+    }
+  } }
+}
+
+const first = async (sql, text, values = []) => Object.values((await sql.unsafe(text, values))[0])[0]
+const event = (payload, more) => ({ eventId: uuidv7(), type: 'test.event', payload: Buffer.from(payload), ...more })
+const between = (value, low, high) => assert.ok(value !== null && value >= low && value <= high, `${value} not in ${low}..${high}`)
+class Rollback extends Error {}
+
+let root, setup, sql, queue, lanes = 0
+async function lane(options) {
+  await setup.unsafe('INSERT INTO tammarpg.lane(lane_id) VALUES($1::bigint)', [++lanes])
+  await new EventQueue(setup).createConsumerGroup(lanes, 'work', options)
+  return lanes
+}
+
+before(async () => {
+  if (skip) return
+  root = new pg.Client({ database: admin })
+  await root.connect()
+  for (const role of [owner, app]) await root.query(`CREATE ROLE "${role}"`)
+  await root.query(`CREATE DATABASE "${database}" OWNER "${owner}"`)
+  setup = connect(owner, 1)
+  sql = connect(app)
+  queue = new EventQueue(sql)
+  await setup.begin(async tx => {
+    const settings = "SELECT current_setting('search_path')||current_setting('TimeZone')"
+    await tx.unsafe("SET LOCAL TIME ZONE 'Asia/Seoul'")
+    const caller = await first(tx, settings)
+    const install = tx.unsafe(readFileSync(target, 'utf8'))
+    await (bun ? install.simple() : install)
+    assert.equal(await first(tx, settings), caller)
+    await tx.unsafe('SELECT tammarpg.grant_events($1::text::regrole)', [`"${app}"`])
+  })
+})
+
+after(async () => {
+  if (skip) return
+  await sql?.end()
+  await setup?.end()
+  await root.query(`DROP DATABASE IF EXISTS "${database}"`)
+  for (const role of [owner, app]) await root.query(`DROP ROLE IF EXISTS "${role}"`)
+  await root.end()
+})
+
+test('the committed events-only install matches its sources', () => {
+  assert.equal(readFileSync(target, 'utf8'), render(), 'run npm run build:sql')
+})
+
+test('EventQueue never loads pg', () => {
+  const loaded = name => execFileSync(process.execPath, [bun ? '-e' : '--input-type=module', ...(bun ? [] : ['-e']),
+    `import { createRequire } from 'node:module'; await import(${JSON.stringify(moduleUrl(name))});
+     console.log(Object.keys(createRequire(${JSON.stringify(import.meta.url)}).cache).some(x => x.includes('/node_modules/pg/')))`],
+    { encoding: 'utf8' }).trim()
+  assert.equal(loaded('queue'), 'true')
+  assert.equal(loaded('event-queue'), 'false')
+})
+
+test('the events-only install is self-contained and partition-free', { skip }, async () => {
+  const missing = await setup.unsafe(`SELECT DISTINCT p.proname,r.name FROM pg_proc p
+    CROSS JOIN LATERAL (SELECT (regexp_matches(p.prosrc,'tammarpg\\.(\\w+)','g'))[1] AS name) r
+    WHERE p.pronamespace='tammarpg'::regnamespace
+      AND NOT EXISTS(SELECT FROM pg_class c WHERE c.relnamespace=p.pronamespace AND c.relname=r.name)
+      AND NOT EXISTS(SELECT FROM pg_proc f WHERE f.pronamespace=p.pronamespace AND f.proname=r.name)`, [])
+  // _settle_groups looks this one up before using it.
+  assert.deepEqual(missing.map(row => ({ ...row })), [{ proname: '_settle_groups', name: 'lane_reserve' }])
+  assert.equal(await first(setup, `SELECT count(*)::integer FROM pg_class
+    WHERE relnamespace='tammarpg'::regnamespace AND (relkind='p' OR relispartition)`), 0)
+})
+
+test('publish and ACK commit or roll back with the caller', { skip }, async () => {
+  const id = await lane()
+  const kept = event('kept')
+  await assert.rejects(sql.begin(async tx => {
+    assert.equal(await new EventQueue(tx).publishEvent(id, event('lost')), true)
+    throw new Rollback()
+  }), Rollback)
+  assert.equal(await queue.eventWaitMs(id, 'work'), null)
+  assert.deepEqual(await queue.consumeEvents(id, 'work', 10), [])
+
+  await sql.begin(tx => new EventQueue(tx).publishEvent(id, kept))
+  assert.equal(await queue.publishEvent(id, kept), false)
+  await assert.rejects(queue.publishEvent(id, { ...kept, payload: Buffer.from('other') }))
+  assert.equal(await queue.eventWaitMs(id, 'work'), 0)
+
+  const [claimed, ...rest] = await queue.consumeEvents(id, 'work', 10, { worker: 'w1' })
+  assert.equal(rest.length, 0)
+  assert.deepEqual([claimed.eventId, claimed.type, claimed.payload.toString(), claimed.attempt, claimed.scheduledAt],
+    [kept.eventId, 'test.event', 'kept', 1, null])
+  await assert.rejects(sql.begin(async tx => {
+    assert.equal(await new EventQueue(tx).ackEvent(id, 'work', claimed.receipt), true)
+    throw new Rollback()
+  }), Rollback)
+  between(await queue.eventWaitMs(id, 'work'), 890_000, 900_000)
+  assert.equal(await sql.begin(tx => new EventQueue(tx).ackEvent(id, 'work', claimed.receipt)), true)
+  assert.equal(await queue.eventWaitMs(id, 'work'), null)
+  assert.equal(await queue.failEvent(id, 'work', claimed.receipt, 'late'), false)
+
+  // A claim made inside a rolled-back transaction leaves the event untouched.
+  await queue.publishEvent(id, event('again'))
+  await assert.rejects(sql.begin(async tx => {
+    assert.equal((await new EventQueue(tx).consumeEvents(id, 'work', 1)).length, 1)
+    throw new Rollback()
+  }), Rollback)
+  const [again] = await queue.consumeEvents(id, 'work', 1)
+  assert.equal(again.attempt, 1)
+  assert.equal(await queue.ackEvents(id, 'work', [again.receipt]), 1)
+})
+
+test('payload bytes survive raw, compressed and escaped storage, and match Queue', { skip }, async () => {
+  const id = await lane()
+  const all = Buffer.from(Array.from({ length: 256 }, (_, i) => i))
+  const magic = Buffer.from('895450470d0a1a0a00ff', 'hex')
+  const bodies = [Buffer.alloc(0), all, magic, randomBytes(4096), Buffer.alloc(100_000, all), all.subarray(100, 130)]
+  const sent = bodies.map(payload => event(payload, { required: ['work', 'a,"b" \\ 한글'] }))
+  for (const item of sent) assert.equal(await queue.publishEvent(id, item), true)
+  const received = await queue.consumeEvents(id, 'work', 100)
+  assert.equal(received.length, sent.length)
+  for (const { eventId, payload } of received) {
+    assert.ok(Buffer.isBuffer(payload) && payload.equals(sent.find(x => x.eventId === eventId).payload))
+  }
+  assert.equal(await queue.ackEvents(id, 'work', received.map(x => x.receipt)), sent.length)
+
+  const other = new Queue({ database, options: `-c role=${owner}`, max: 1 })
+  try {
+    for (const item of sent) assert.equal(await other.publishEvent(id, item), false)
+    const bulk = Array.from({ length: 70 }, (_, i) => event(Buffer.alloc(300, i)))
+    assert.equal(await other.publishEvents(id, bulk), 70)
+    for (let left = 70; left > 0;) {
+      const part = await queue.consumeEvents(id, 'work', 30)
+      for (const { eventId, payload } of part) assert.ok(payload.equals(bulk.find(x => x.eventId === eventId).payload))
+      assert.equal(await queue.ackEvents(id, 'work', part.map(x => x.receipt)), part.length)
+      left -= part.length
+      assert.ok(part.length > 0)
+    }
+  } finally {
+    await other.close()
+  }
+})
+
+test('eventWaitMs follows schedules, retries, leases, expiry and pauses', { skip }, async () => {
+  const id = await lane({ filters: ['test.*'], ackTimeoutMs: 400, maxRetries: 1, retryDelayMs: 300 })
+  assert.equal(await queue.eventWaitMs(id, 'work', true), null)
+  await queue.publishEvent(id, event('later', { scheduledAt: new Date(Date.now() + 3_600_000) }))
+  between(await queue.eventWaitMs(id, 'work', true), 3_590_000, 3_601_000)
+  await queue.publishEvent(id, event('far', { scheduledAt: new Date(Date.now() + 40 * 86_400_000) }))
+  await queue.publishEvent(id, event('soon', { scheduledAt: new Date(Date.now() + 300) }))
+  assert.equal(await queue.eventWaitMs(id, 'work'), null)
+  assert.deepEqual(await queue.consumeEvents(id, 'work', 10, { scheduled: true }), [])
+  const claim = async scheduled => {
+    await sleep(await queue.eventWaitMs(id, 'work', scheduled) + 2)
+    return queue.consumeEvents(id, 'work', 10, { scheduled })
+  }
+  const [soon, ...none] = await claim(true)
+  assert.deepEqual([soon.payload.toString(), none.length], ['soon', 0])
+
+  // Failure waits for the retry delay, then the second lease runs out and the retries are used up.
+  assert.equal(await queue.failEvent(id, 'work', soon.receipt, 'boom'), true)
+  between(await queue.eventWaitMs(id, 'work', true), 1, 300)
+  const [retry] = await claim(true)
+  assert.deepEqual([retry.eventId, retry.attempt], [soon.eventId, 2])
+  between(await queue.eventWaitMs(id, 'work', true), 1, 400)
+  assert.deepEqual(await claim(true), [])
+  between(await queue.eventWaitMs(id, 'work', true), 3_580_000, 3_601_000)
+  assert.equal(await queue.ackEvent(id, 'work', retry.receipt), false)
+  const [dead] = await queue.deadLetters(id, 'work')
+  assert.deepEqual([dead.eventId, dead.reason, dead.payload.toString(), dead.attempt], [soon.eventId, 'ack_timeout', 'soon', 2])
+  assert.equal(await queue.redriveEvents(id, 'work', [soon.eventId]), 1)
+  assert.equal(await queue.eventWaitMs(id, 'work', true), 0)
+
+  // A crashed worker: its lease ends, and the read that finds it applies the retry delay.
+  await queue.publishEvent(id, event('crash'))
+  assert.equal((await claim(false)).length, 1)
+  assert.deepEqual(await claim(false), [])
+  assert.equal((await claim(false))[0].attempt, 2)
+
+  const brief = await lane()
+  await queue.publishEvent(brief, event('brief'), 1)
+  await sleep(5)
+  assert.equal(await queue.eventWaitMs(brief, 'work'), null)
+  await queue.publishEvent(brief, event('held'))
+  await setup.unsafe('SELECT tammarpg.pause_consumer_group($1::bigint,$2::text)', [brief, 'work'])
+  assert.equal(await queue.eventWaitMs(brief, 'work'), null)
+  await setup.unsafe('SELECT tammarpg.resume_consumer_group($1::bigint,$2::text)', [brief, 'work'])
+  assert.equal(await queue.eventWaitMs(brief, 'work'), 0)
+  const capped = await lane()
+  await queue.publishEvent(capped, event('capped', { scheduledAt: new Date(Date.now() + 40 * 86_400_000) }))
+  assert.equal(await queue.eventWaitMs(capped, 'work', true), 2 ** 31 - 1)
+  await assert.rejects(queue.eventWaitMs(capped, 'unknown'))
+})
+
+test('maintenance removes finished events and old IDs but keeps dead letters', { skip }, async () => {
+  const id = await lane()
+  const [done, dead, recent] = [event('done'), event('dead'), event('recent')]
+  for (const item of [done, dead, recent]) await queue.publishEvent(id, item)
+  const claimed = await queue.consumeEvents(id, 'work', 10)
+  for (const { eventId, receipt } of claimed) {
+    if (eventId === dead.eventId) await queue.failEvent(id, 'work', receipt, 'broken')
+    else await queue.ackEvent(id, 'work', receipt)
+  }
+  // Per event: undefined once the ID is gone, else [payload kept, deliveries].
+  const stored = async () => {
+    const rows = await setup.unsafe(`SELECT e.event_id,e.payload IS NOT NULL AS body,
+      (SELECT count(*)::integer FROM tammarpg.consumer_delivery d WHERE d.event_id=e.event_id) AS deliveries
+      FROM tammarpg.shared_event e WHERE e.event_id=ANY($1::uuid[])`, [[done.eventId, dead.eventId, recent.eventId]])
+    const found = new Map(rows.map(row => [row.event_id, [row.body, row.deliveries]]))
+    return [done, dead, recent].map(item => found.get(item.eventId))
+  }
+  await queue.maintain()
+  assert.deepEqual(await stored(), [[false, 0], [true, 1], [false, 0]])
+  assert.equal(await queue.publishEvent(id, done), false)
+
+  await setup.unsafe("UPDATE tammarpg.shared_event SET closed_at=closed_at-interval '25 hours' WHERE event_id=$1::uuid", [done.eventId])
+  assert.equal(await queue.maintain(48), 0)
+  assert.equal(await queue.maintain(), 1)
+  assert.deepEqual(await stored(), [undefined, [true, 1], [false, 0]])
+  await assert.rejects(queue.maintain(23))
+
+  assert.equal((await queue.deadLetters(id, 'work')).length, 1)
+  assert.equal(await queue.discardEvents(id, 'work', [dead.eventId]), 1)
+  await queue.maintain()
+  assert.deepEqual(await stored(), [undefined, [false, 0], [false, 0]])
+})
+
+test('the application role reaches the schema only through the granted functions', { skip }, async () => {
+  const denied = error => (error.errno ?? error.code) === '42501'
+  await assert.rejects(sql.unsafe('SELECT 1 FROM tammarpg.shared_event', []), denied)
+  await assert.rejects(sql.unsafe("SELECT tammarpg.drop_consumer_group(1,'work')", []), denied)
+  await assert.rejects(sql.unsafe("SELECT tammarpg.grant_events('public'::regrole)", []))
+  assert.equal(typeof await queue.createConsumerGroup(1, 'late', { filters: ['a.b', 'c.*'], capacity: 5n }), 'bigint')
+})

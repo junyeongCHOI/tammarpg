@@ -21,7 +21,7 @@ All five SDKs connect directly to PostgreSQL 15+. Node.js, Bun and Python batch 
 Use PostgreSQL 15 or later and Node.js 22.15+ on the 22.x line, or 23.8+. Run this once in a Node.js project as the database owner. Set `PGHOST`, `PGPORT` and `PGUSER` for the writer. A lane is a numbered queue. The following commands create lane 42.
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.5.1
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.6.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -105,6 +105,34 @@ await queue.publishEvent(lane, {
 - **Limits** — `setTopicLimit(prefix, capacity, windowSeconds)` caps claims across every topic and consumer below the prefix. Nested limits all apply, so `orders` at 1,000 and `orders:kr` at 100 hold Korea to 100 of the shared 1,000. `clearTopicLimit(prefix)` removes one.
 - **Pause, resume and drop** — `pauseTopic(prefix, group?)` stops claims for one consumer or all of them while publishing continues. Holds from `pauseTopic`, `pauseConsumerGroup` and a pending registration are separate, so resuming one never lifts another. `dropEvents(lane, { group, types })` and `dropTopicEvents(prefix, ...)` discard queued and dead-lettered events but not those a worker holds. `dropConsumerGroup(lane, group)` removes a group and its backlog. Stop naming the group in `required` first, or the next publish reserves the name again.
 - **Fair turns** — `runEventWorkers` rotates across ready lanes and gives each lane `burst × weight` batches per turn. `setTopicWeight(prefix, null)` removes a weight, and `setLaneWeight` sets one on a numbered lane. Publish independent streams to separate topics so a burst on one does not delay the others.
+
+## Use your application's connections
+
+`EventQueue` runs consumer-group calls on a connection you already have, such as `Bun.sql`. It opens no pool, starts no timer and never loads `pg`. Inside a transaction, publishing and acknowledging commit or roll back with your own writes. Transactions must use `READ COMMITTED`, the PostgreSQL default.
+
+```ts
+import { sql } from 'bun'
+import { EventQueue, uuidv7 } from 'tammarpg/event-queue'
+
+await sql.begin(async tx => {
+  await tx`INSERT INTO orders (id) VALUES (7)`
+  await new EventQueue(tx).publishEvent(42, { eventId: uuidv7(), type: 'order.paid', payload: Buffer.from('7') })
+})
+
+const queue = new EventQueue(sql)
+for (const event of await queue.consumeEvents(42, 'billing', 10)) {
+  await sql.begin(async tx => {
+    await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
+    if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
+  })
+}
+const wait = await queue.eventWaitMs(42, 'billing')   // null: nothing until the next publish
+```
+
+- **Connections** — Pass any handle whose `unsafe(text, values)` resolves to row objects. For `pg`, use `{ unsafe: (text, values) => client.query(text, values).then(r => r.rows) }`.
+- **No polling** — `eventWaitMs` returns the milliseconds until a scheduled event, a retry or an expired lease. Signal your workers after a publish commits, and otherwise set one timer for that delay. It ignores rate limits, so wait at least 100 ms between empty reads.
+- **Install from a migration** — `sql/install-events.sql` holds only the event tables and functions and needs no psql. Run it as the owner in one transaction, create lanes and groups, then run `SELECT tammarpg.grant_events('app_role')`. To add these functions to an existing 1.5.1 install, run `sql/events/caller.sql` instead.
+- **Maintenance** — An events-only install needs no pg_cron or per-second job, because reads recover expired leases. Call `maintain()` periodically, for example once a day, to delete finished events and IDs completed more than 24 hours ago. It never deletes dead letters.
 
 ## Operations
 

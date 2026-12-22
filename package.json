@@ -1,6 +1,6 @@
 {
   "name": "tammarpg",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "description": "PostgreSQL job queue for Node.js, TypeScript and Bun. Schedule background jobs, retry failures and share rate limits across queues using SQL.",
   "keywords": [
     "postgresql",
@@ -31,6 +31,14 @@
       ],
       "bun": "./src/index.ts",
       "import": "./dist/index.js"
+    },
+    "./event-queue": {
+      "types": [
+        "./dist/event-queue.d.ts",
+        "./src/event-queue.ts"
+      ],
+      "bun": "./src/event-queue.ts",
+      "import": "./dist/event-queue.js"
     }
   },
   "files": [
@@ -49,6 +57,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepare": "npm run build",
+    "build:sql": "node scripts/install-events.mjs",
     "build:native": "node-gyp rebuild --directory native",
     "test": "npm run build && node --test test/*.test.mjs",
     "test:bun": "bun test test/*.test.mjs",

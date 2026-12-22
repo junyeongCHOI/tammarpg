@@ -21,7 +21,7 @@ tammarpg 是适用于 Node.js、Bun、Go、Python 和 Rust 的 PostgreSQL 任务
 需要 PostgreSQL 15 或更高版本。Node.js 22.x 需使用 22.15 以上版本，其他版本需为 23.8 或更高。设置 `PGHOST`、`PGPORT` 和 `PGUSER`，确保连接到可写实例。在 Node.js 项目中以数据库所有者身份执行以下命令一次。通道（lane）是用编号区分的队列。以下命令会创建编号为 42 的队列。
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.5.1
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.6.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -105,6 +105,34 @@ await queue.publishEvent(lane, {
 - **限速** — `setTopicLimit(prefix, capacity, windowSeconds)` 限制前缀下所有主题和消费者合计领取的任务数。嵌套的限制同时生效。将 `orders` 设为 1,000 条、`orders:kr` 设为 100 条后，`orders:kr` 下最多领取共享的 1,000 条中的 100 条。`clearTopicLimit(prefix)` 解除限制。
 - **暂停、恢复与删除** — `pauseTopic(prefix, group?)` 暂停一个或全部消费者的领取，期间仍可发布。`pauseTopic`、`pauseConsumerGroup` 和等待注册造成的暂停分别记录，恢复其中一个不会解除其他暂停。`dropEvents(lane, { group, types })` 和 `dropTopicEvents(prefix, ...)` 丢弃排队中的事件和失败事件，但不会动工作进程正在处理的事件。`dropConsumerGroup(lane, group)` 删除消费组及其剩余事件。请先从 `required` 中去掉该消费组名称，否则下一次发布会再次预留这个名称。
 - **公平轮转** — `runEventWorkers` 轮流处理有待处理事件的通道，每个通道每轮处理 `burst` 乘以权重的批数。`setTopicWeight(prefix, null)` 删除权重，编号创建的通道用 `setLaneWeight` 设置权重。相互独立的事件流请发布到不同主题，这样一个主题的突发流量不会拖慢其他主题。
+
+## 使用应用自己的数据库连接
+
+`EventQueue` 在应用已有的连接（例如 `Bun.sql`）上执行消费组函数。它不创建连接池，不启动定时器，也不加载 `pg`。在事务中调用时，发布和确认会与应用自身的写入一起提交或回滚。事务隔离级别必须是 PostgreSQL 默认的 `READ COMMITTED`。
+
+```ts
+import { sql } from 'bun'
+import { EventQueue, uuidv7 } from 'tammarpg/event-queue'
+
+await sql.begin(async tx => {
+  await tx`INSERT INTO orders (id) VALUES (7)`
+  await new EventQueue(tx).publishEvent(42, { eventId: uuidv7(), type: 'order.paid', payload: Buffer.from('7') })
+})
+
+const queue = new EventQueue(sql)
+for (const event of await queue.consumeEvents(42, 'billing', 10)) {
+  await sql.begin(async tx => {
+    await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
+    if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
+  })
+}
+const wait = await queue.eventWaitMs(42, 'billing')   // null 表示下次发布前没有待处理事件
+```
+
+- **连接** — 只要 `unsafe(text, values)` 返回行对象数组，就可以传入该连接。使用 `pg` 时请传入 `{ unsafe: (text, values) => client.query(text, values).then(r => r.rows) }`。
+- **无需轮询** — `eventWaitMs` 返回距离最近一次预约、重试或确认超时的毫秒数。发布提交后通知工作进程，其余时间只需按该时长设置一个定时器。它不考虑限速，因此读取为空后请至少等待 100 毫秒。
+- **通过迁移安装** — `sql/install-events.sql` 只包含事件所需的表和函数，不依赖 psql。请由所有者在一个事务中执行，创建通道和消费组后，用 `SELECT tammarpg.grant_events('app_role')` 授权。已安装的 1.5.1 只需执行 `sql/events/caller.sql`。
+- **维护** — 确认超时的事件会在下次读取时回收，因此仅含事件的安装不需要 pg_cron，也不需要每秒任务。定期（例如每天一次）调用 `maintain()`，即可删除已完成的事件以及完成超过 24 小时的 ID。失败事件不会被删除。
 
 ## 运维
 

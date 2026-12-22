@@ -5,7 +5,7 @@ as Node.js. Bun uses its built-in SHA-256 implementation. Use a Bun release with
 in `node:zlib`. Tested on Bun 1.4.5.
 
 ```sh
-bun add git+https://github.com/junyeongCHOI/tammarpg.git#v1.5.1
+bun add git+https://github.com/junyeongCHOI/tammarpg.git#v1.6.0
 ```
 
 The SDK runs directly from source. If your project enables
@@ -54,3 +54,7 @@ permissions and periodic maintenance.
 Topics, subscriptions, prefix limits and required consumers use the same calls
 as on Node.js: `topic`, `createSubscription`, `setTopicLimit`, `pauseTopic` and
 the `required` field of an event. See [topics and required consumers](../../README.md#topics-and-required-consumers).
+
+To run consumer groups on `Bun.sql`, including inside your own transactions, import `EventQueue`
+from `tammarpg/event-queue`. It loads neither `pg` nor a second pool. See
+[use your application's connections](../../README.md#use-your-applications-connections).

@@ -21,7 +21,7 @@ tammarpg は Node.js、Bun、Go、Python、Rust で使える PostgreSQL ジョ�
 PostgreSQL 15 以上と Node.js が必要です。Node.js は 22 系なら 22.15 以上、それ以外は 23.8 以上に対応しています。書き込み先の `PGHOST`、`PGPORT`、`PGUSER` を設定し、Node.js プロジェクト内でデータベース所有者として一度だけ実行します。レーン（lane）は番号で識別するキューです。以下のコマンドで 42 番のキューを作成します。
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.5.1
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.6.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -105,6 +105,34 @@ await queue.publishEvent(lane, {
 - **流量制御** — `setTopicLimit(prefix, capacity, windowSeconds)` は、接頭辞以下のすべてのトピックとコンシューマーの取得件数を合計で制限します。入れ子の制限はすべて適用されます。`orders` を 1,000 件、`orders:kr` を 100 件にすると、`orders:kr` 以下は共有する 1,000 件のうち最大 100 件を取得します。`clearTopicLimit(prefix)` は制限を解除します。
 - **一時停止、再開、削除** — `pauseTopic(prefix, group?)` は 1 つまたはすべてのコンシューマーの取得を停止し、発行は引き続き受け付けます。`pauseTopic`、`pauseConsumerGroup`、登録待ちによる停止は別々に記録するため、1 つを再開しても他の停止は解除されません。`dropEvents(lane, { group, types })` と `dropTopicEvents(prefix, ...)` は待機中のイベントと失敗したイベントを破棄し、ワーカーが処理中のイベントには触れません。`dropConsumerGroup(lane, group)` はグループと残りのイベントを削除します。先に `required` からそのグループ名を外してください。残したままだと、次の発行がその名前を再び予約します。
 - **公平な順番** — `runEventWorkers` は処理待ちのイベントがあるレーンを順に回り、1 回の順番でレーンごとに `burst` に重みを掛けた数のバッチを処理します。`setTopicWeight(prefix, null)` は重みを削除し、番号で作ったレーンには `setLaneWeight` で重みを設定します。独立した流れは別のトピックに発行してください。1 つのトピックにイベントが集中しても、他のトピックの処理は遅れません。
+
+## アプリケーションの接続で使う
+
+`EventQueue` は、`Bun.sql` など既存の接続でコンシューマーグループの関数を実行します。接続プールもタイマーも作らず、`pg` も読み込みません。トランザクション内で呼び出すと、発行と完了の記録はアプリケーションの変更と一緒にコミットまたはロールバックされます。トランザクション分離レベルは PostgreSQL の既定値である `READ COMMITTED` にしてください。
+
+```ts
+import { sql } from 'bun'
+import { EventQueue, uuidv7 } from 'tammarpg/event-queue'
+
+await sql.begin(async tx => {
+  await tx`INSERT INTO orders (id) VALUES (7)`
+  await new EventQueue(tx).publishEvent(42, { eventId: uuidv7(), type: 'order.paid', payload: Buffer.from('7') })
+})
+
+const queue = new EventQueue(sql)
+for (const event of await queue.consumeEvents(42, 'billing', 10)) {
+  await sql.begin(async tx => {
+    await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
+    if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
+  })
+}
+const wait = await queue.eventWaitMs(42, 'billing')   // null なら次の発行まで処理対象なし
+```
+
+- **接続** — `unsafe(text, values)` が行オブジェクトの配列を返す接続を渡せます。`pg` では `{ unsafe: (text, values) => client.query(text, values).then(r => r.rows) }` を渡してください。
+- **ポーリングなしの処理** — `eventWaitMs` は、予約、再試行、完了期限切れのうち最も早い時刻までの時間をミリ秒で返します。発行のコミット後にワーカーへ通知し、それ以外はこの時間に合わせたタイマーを 1 つだけ設定してください。流量制御は計算に含まれないため、空の取得の後は 100 ms 以上待ってください。
+- **マイグレーションでのインストール** — `sql/install-events.sql` にはイベント用のテーブルと関数だけが含まれ、psql は不要です。所有者として 1 つのトランザクションで実行し、レーンとグループを作成してから `SELECT tammarpg.grant_events('app_role')` で権限を付与してください。インストール済みの 1.5.1 には `sql/events/caller.sql` だけを実行します。
+- **メンテナンス** — 完了期限を過ぎたイベントは次の取得時に回収されるため、イベント専用のインストールでは pg_cron も毎秒の処理も不要です。1 日 1 回など定期的に `maintain()` を呼び出すと、完了したイベントと、完了から 24 時間を過ぎた ID を削除します。失敗したイベントは削除しません。
 
 ## 運用
 
