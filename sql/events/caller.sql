@@ -49,6 +49,69 @@ BEGIN
 END
 $$;
 
+-- One call for a consumer that waits on its own timer. ACKs p_receipts, then claims due events of both
+-- modes, oldest due mode first. With a rejected receipt, or receipts on a rate-limited lane or group, it
+-- claims nothing. Without an event it returns one row, whose wait_ms is the shorter event_wait_ms.
+-- VOLATILE, so every step sees the ones before it.
+CREATE OR REPLACE FUNCTION tammarpg.next_events(p_lane bigint,p_name text,p_limit integer DEFAULT 1,p_worker text DEFAULT NULL,
+    p_receipts uuid[] DEFAULT NULL)
+RETURNS TABLE(event_id uuid,event_type text,payload bytea,receipt uuid,attempt integer,
+    scheduled_at timestamptz,expires_at timestamptz,ack_due_at timestamptz,
+    frame_id bigint,frame_index integer,frame_data bytea,acked integer,wait_ms integer)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp
+SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
+DECLARE t timestamptz; g bigint; due timestamptz[]; overdue boolean; late boolean; free boolean:=true;
+    n integer; total integer:=0;
+BEGIN
+    IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 1000 THEN
+        RAISE EXCEPTION 'expected a limit of 1..1000' USING ERRCODE='22023';
+    END IF;
+    acked:=0;
+    IF cardinality(p_receipts)>0 THEN
+        -- The claim locks the lane, so lock it before the receipts, as drop_consumer_group does. An ACK
+        -- never waits: if the lane is busy, or a limit's counter may be, claim on the next call.
+        SELECT c.capacity IS NULL AND cardinality(l.quota_keys)=0 INTO free
+        FROM tammarpg.lane l JOIN tammarpg.consumer_group c ON c.lane_id=l.lane_id
+        WHERE l.lane_id=p_lane AND c.group_name=p_name FOR KEY SHARE OF l SKIP LOCKED FOR SHARE OF c SKIP LOCKED;
+        acked:=tammarpg.ack_events(p_lane,p_name,p_receipts);
+        free:=coalesce(free,false) AND acked=cardinality(p_receipts);
+    END IF;
+    IF free THEN
+        t:=clock_timestamp();
+        SELECT c.group_id INTO STRICT g FROM tammarpg.consumer_group c WHERE c.lane_id=p_lane AND c.group_name=p_name;
+        SELECT array_agg(least(
+            (SELECT d.visible_at FROM tammarpg.consumer_delivery d WHERE d.group_id=g AND d.state='ready'
+               AND d.scheduled=m.late AND d.visible_at<=t AND (d.expires_at IS NULL OR d.expires_at>t)
+             ORDER BY d.visible_at LIMIT 1),
+            (SELECT p.visible_at FROM tammarpg.consumer_pack p WHERE p.group_id=g AND p.state='ready'
+               AND p.scheduled=m.late AND p.visible_at<=t AND (p.expires_at IS NULL OR p.expires_at>t)
+             ORDER BY p.visible_at LIMIT 1)) ORDER BY m.late)
+        INTO due FROM (VALUES (false),(true)) m(late);
+        late:=coalesce(due[2]<coalesce(due[1],'infinity'),false);
+        FOR i IN 1..2 LOOP
+            -- A claim that finds nothing ready still resolves ended leases, so skip it only without those.
+            IF due[1+late::integer] IS NULL AND overdue IS NULL THEN
+                overdue:=EXISTS(SELECT FROM tammarpg.consumer_pack p WHERE p.state='inflight' AND p.group_id=g
+                        AND (p.group_id,p.ack_due_at)<=(g,t))
+                    OR EXISTS(SELECT FROM tammarpg.consumer_delivery d WHERE d.state='inflight' AND d.group_id=g
+                        AND (d.group_id,d.ack_due_at)<=(g,t));
+            END IF;
+            IF due[1+late::integer] IS NOT NULL OR overdue THEN
+                RETURN QUERY SELECT w.*,acked,NULL::integer
+                FROM tammarpg.consume_events_wire(p_lane,p_name,p_limit-total,late,p_worker) w;
+                GET DIAGNOSTICS n=ROW_COUNT;
+                total:=total+n;
+                EXIT WHEN total>=p_limit;
+            END IF;
+            late:=NOT late;
+        END LOOP;
+        IF total>0 THEN RETURN; END IF;
+    END IF;
+    wait_ms:=least(tammarpg.event_wait_ms(p_lane,p_name,false),tammarpg.event_wait_ms(p_lane,p_name,true));
+    RETURN NEXT;
+END
+$$;
+
 -- One bounded step of everything an events-only install needs: timed-out leases, expiry, finished
 -- deliveries and event IDs closed for p_hours (0 keeps them). Repeat while it returns 1000 or more.
 CREATE OR REPLACE FUNCTION tammarpg.maintain_events(p_hours integer DEFAULT 24,p_limit integer DEFAULT 5000)
@@ -68,10 +131,11 @@ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
     EXECUTE format('GRANT USAGE ON SCHEMA tammarpg TO %s',p_role);
     EXECUTE format('GRANT EXECUTE ON FUNCTION tammarpg.create_consumer_group,tammarpg.publish_encoded_events,
-        tammarpg.consume_events_wire,tammarpg.event_wait_ms,tammarpg.ack_events,tammarpg.fail_events,
-        tammarpg.consumer_dead_letters_wire,tammarpg.redrive_events,tammarpg.discard_events,
-        tammarpg.maintain_events TO %s',p_role);
+        tammarpg.consume_events_wire,tammarpg.next_events,tammarpg.event_wait_ms,tammarpg.ack_events,
+        tammarpg.fail_events,tammarpg.consumer_dead_letters_wire,tammarpg.redrive_events,
+        tammarpg.discard_events,tammarpg.maintain_events TO %s',p_role);
 END
 $$;
-REVOKE ALL ON FUNCTION tammarpg.event_wait_ms(bigint,text,boolean),tammarpg.maintain_events(integer,integer),
+REVOKE ALL ON FUNCTION tammarpg.event_wait_ms(bigint,text,boolean),
+    tammarpg.next_events(bigint,text,integer,text,uuid[]),tammarpg.maintain_events(integer,integer),
     tammarpg.grant_events(regrole) FROM PUBLIC;

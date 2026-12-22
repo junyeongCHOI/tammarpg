@@ -196,6 +196,7 @@ pub struct Queue {
     single_calls: Arc<pipeline::SingleCalls>,
     internal_writer: bool,
     topics: Arc<topics::Topics>,
+    max_idle: Option<Duration>,
 }
 
 struct Connection {
@@ -245,6 +246,7 @@ impl Queue {
             single_calls: Arc::new(pipeline::SingleCalls::new(2)),
             internal_writer: false,
             topics: Arc::default(),
+            max_idle: None,
         }
     }
 
@@ -257,6 +259,13 @@ impl Queue {
         options.check()?;
         self.codec_options = options;
         Ok(self)
+    }
+
+    /// Lets consecutive empty scans of the event workers double their idle delay up to this. By
+    /// default the delay is fixed.
+    pub fn with_max_idle(mut self, max_idle: Duration) -> Self {
+        self.max_idle = Some(max_idle);
+        self
     }
 
     pub fn with_fast_single(mut self, enabled: bool) -> Self {
@@ -632,6 +641,25 @@ impl Queue {
             .producer_scalar(sql, &args[..7 + usize::from(named)])
             .await?;
         Ok(Publication::Mask(flags))
+    }
+
+    /// The time until a claim of this mode can return an event, counting schedules, retries, expired
+    /// leases and rate limits. None when nothing will come due by itself.
+    pub async fn event_wait(
+        &self,
+        lane: LaneId,
+        group: &str,
+        scheduled: bool,
+    ) -> Result<Option<Duration>> {
+        check_name(group, 128)?;
+        let row = self
+            .row(
+                "SELECT tammarpg.event_wait_ms($1,$2,$3)",
+                &[&lane, &group, &scheduled],
+            )
+            .await?;
+        let ms: Option<i32> = row.try_get(0)?;
+        Ok(ms.map(|ms| Duration::from_millis(ms as u64)))
     }
 
     /// Lanes with ready events for a consumer name, with their worker-turn weights.

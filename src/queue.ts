@@ -516,6 +516,13 @@ export class Queue {
     return {lanes: ids.map(readLane), next: next === null ? null : BigInt(next)};
   }
 
+  /** Milliseconds until a claim of this mode can return an event, or null; see EventQueue.eventWaitMs. */
+  async eventWaitMs(lane: LaneId, group: string, scheduled = false): Promise<number | null> {
+    const [[ms]] = await this.rows<[number | null]>('tammarpg_event_wait_ms',
+      'SELECT tammarpg.event_wait_ms($1,$2,$3)', [laneParam(lane), consumerName(group), scheduled]);
+    return ms;
+  }
+
   /** Lane of a ':'-separated path, created on first use with matching subscriptions and rules. */
   topic(path: string): Promise<LaneId> {
     return this.#topics.topic(path);

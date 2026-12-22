@@ -20,6 +20,8 @@ GRANT EXECUTE ON FUNCTION
     tammarpg.consume_events(bigint,text,integer,boolean,text),
     tammarpg.consume_event_frames(bigint,text,integer,boolean,text),
     tammarpg.consume_events_wire(bigint,text,integer,boolean,text),
+    tammarpg.event_wait_ms(bigint,text,boolean),
+    tammarpg.next_events(bigint,text,integer,text,uuid[]),
     tammarpg.ack_event_frames(bigint,text,uuid[]),
     tammarpg.ack_events(bigint,text,uuid[]),
     tammarpg.fail_events(bigint,text,uuid[],text)

@@ -33,7 +33,7 @@ func (q *Queue) ProcessEvents(ctx context.Context, lane int64, group string, han
 		return 0, err
 	}
 	defer q.processing.Done()
-	return q.process(ctx, ctx, lane, group, handle, options)
+	return q.process(ctx, ctx, lane, group, handle, options, nil)
 }
 
 func (options *ProcessOptions) defaults() error {
@@ -49,9 +49,15 @@ func (options *ProcessOptions) defaults() error {
 	return limit(options.Limit)
 }
 
-func (q *Queue) process(claimCtx, ctx context.Context, lane int64, group string, handle Handler, options ProcessOptions) (int, error) {
+// claimed learns the size of the claim before any handler runs, and whether the
+// lane may hold more. A pack is claimed whole, so a short one says nothing. Short
+// single events usually drain it; if a pack was behind them, the next scan finds it.
+func (q *Queue) process(claimCtx, ctx context.Context, lane int64, group string, handle Handler, options ProcessOptions, claimed func(count int, more bool)) (int, error) {
 	events, err := q.ConsumeEvents(claimCtx, lane, group, options.Limit, options.ClaimOptions)
 	n := len(events)
+	if claimed != nil {
+		claimed(n, n > 0 && (n == options.Limit || events[0].Receipt[6]>>4 == 8))
+	}
 	if n == 0 || err != nil {
 		return 0, err
 	}
@@ -135,9 +141,225 @@ type WorkerOptions struct {
 	Burst int
 	// IdleWait defaults to 25 milliseconds between scans with no claims.
 	IdleWait time.Duration
+	// MaxIdleWait lets consecutive empty scans double IdleWait up to this.
+	// Defaults to IdleWait, a fixed delay.
+	MaxIdleWait time.Duration
 }
 
 type LaneHandler func(context.Context, int64, DeliveredEvent) error
+
+// laneLoad counts the claims on one lane. Workers join only as fast as claims
+// keep finding events.
+type laneLoad struct {
+	claims, width int
+	since         time.Time
+}
+
+// A claim stuck longer than this no longer keeps other workers off its lane.
+const stuckClaim = time.Second
+
+// laneScan shares one discovery page among the workers, so a slow lane never
+// delays a finished worker.
+type laneScan struct {
+	q       *Queue
+	group   string
+	options WorkerOptions
+
+	query sync.Mutex // held across the discovery query
+	after int64
+	scans atomic.Uint64
+
+	mu      sync.Mutex
+	lanes   []int64
+	weights []int16
+	// turns indexes lanes: each open lane once, then the workers that may share one.
+	turns              []int
+	cursor, open       int
+	single             bool
+	progress           bool // a claim found events since the current pass over the pages began
+	scanned, idleUntil time.Time
+	idle               time.Duration
+	loads              map[int64]*laneLoad
+}
+
+// take returns a lane with a claim already begun on it, or a nil load.
+func (s *laneScan) take(ctx context.Context) (lane int64, weight int, load *laneLoad, err error) {
+	seen := s.scans.Load()
+	s.query.Lock()
+	defer s.query.Unlock()
+	// A scan that ended while this worker waited also answers for it.
+	fresh := s.scans.Load() != seen && s.after == 0
+	for ctx.Err() == nil {
+		first := s.after == 0
+		lane, weight, load, idle := s.next(first)
+		if load != nil || idle || fresh {
+			return lane, weight, load, nil
+		}
+		free := s.free(first)
+		page, err := s.q.ReadyEventLanes(ctx, s.group, s.options.Scheduled, s.after, s.options.PageSize)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		s.scans.Add(1)
+		s.after = 0
+		if page.Next != nil {
+			s.after = *page.Next
+		}
+		if !s.fill(page, free, first) {
+			break
+		}
+	}
+	return 0, 0, nil, nil
+}
+
+func (s *laneScan) next(first bool) (lane int64, weight int, load *laneLoad, idle bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if s.cursor < s.open || s.cursor < len(s.turns) && now.Sub(s.scanned) < s.options.IdleWait {
+		index := s.turns[s.cursor]
+		s.cursor++
+		return s.lanes[index], turnWeight(s.weights, index), s.claim(s.lanes[index], now), false
+	}
+	if first && s.fruitless(now) {
+		s.lanes, s.turns, s.cursor, s.open = nil, s.turns[:0], 0, 0
+		s.pause()
+	}
+	return 0, 0, nil, now.Before(s.idleUntil)
+}
+
+// fruitless reports whether the last pass listed lanes, but no claim found an
+// event there: all expired or locked by others.
+func (s *laneScan) fruitless(now time.Time) bool {
+	if s.progress || len(s.lanes) == 0 {
+		return false
+	}
+	for _, load := range s.loads {
+		if load.claims > 0 && now.Sub(load.since) < stuckClaim {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *laneScan) pause() {
+	s.idleUntil = s.scanned.Add(s.idle)
+	s.idle = min(s.options.MaxIdleWait, 2*s.idle)
+}
+
+// free returns how many more claims each lane can take. It runs before the query
+// because a claim in flight may be taking the very events that make its lane ready.
+func (s *laneScan) free(first bool) map[int64]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.progress = s.progress && !first
+	free, now := make(map[int64]int, len(s.loads)), time.Now()
+	for lane, load := range s.loads {
+		if now.Sub(load.since) < stuckClaim {
+			free[lane] = load.width - load.claims
+		}
+	}
+	return free
+}
+
+// fill returns false when no turn is left and the next scan can wait.
+func (s *laneScan) fill(page LanePage, free map[int64]int, first bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	last := page.Next == nil
+	single := first && last
+	room := make([]int, len(page.Lanes))
+	listed := make(map[int64]struct{}, len(page.Lanes))
+	for i, lane := range page.Lanes {
+		listed[lane] = struct{}{}
+		if n, ok := free[lane]; ok {
+			room[i] = n
+		} else if load := s.loads[lane]; load != nil {
+			room[i] = load.width
+		} else {
+			room[i] = 1
+		}
+	}
+	if single {
+		for lane, load := range s.loads {
+			if _, ok := listed[lane]; !ok && load.claims == 0 {
+				delete(s.loads, lane)
+			}
+		}
+	}
+	s.lanes, s.weights, s.single, s.cursor, s.turns = page.Lanes, page.Weights, single, 0, s.turns[:0]
+	for depth := 0; depth == 0 || single && len(s.turns) < s.options.MaxWorkers; depth++ {
+		before := len(s.turns)
+		for i, n := range room {
+			if n > depth {
+				s.turns = append(s.turns, i)
+			}
+		}
+		if depth == 0 {
+			s.open = len(s.turns)
+		}
+		if len(s.turns) == before {
+			break
+		}
+	}
+	s.scanned = time.Now()
+	if len(page.Lanes) == 0 && last {
+		// An empty last page says nothing about the lanes passed earlier.
+		if s.progress && !first {
+			return true
+		}
+		s.pause()
+	}
+	return len(s.turns) != 0 || !last
+}
+
+func (s *laneScan) begin(lane int64) *laneLoad {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.claim(lane, time.Now())
+}
+
+func (s *laneScan) claim(lane int64, now time.Time) *laneLoad {
+	load := s.loads[lane]
+	if load == nil {
+		load = &laneLoad{width: 1}
+		s.loads[lane] = load
+	}
+	load.claims++
+	load.since = now
+	return load
+}
+
+func (s *laneScan) settle(lane int64, load *laneLoad, count int, more bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	load.claims--
+	if count == 0 {
+		load.width = 1
+		s.turns = s.turns[:min(len(s.turns), s.open)]
+	} else {
+		s.progress, s.idle = true, s.options.IdleWait
+		if s.single && load.width < s.options.MaxWorkers {
+			load.width++
+		}
+	}
+	if more {
+		s.idleUntil = time.Time{}
+	}
+	if load.width == 1 && load.claims == 0 && s.loads[lane] == load {
+		delete(s.loads, lane)
+	}
+}
+
+// idleWait is the time until the next scan may run.
+func (s *laneScan) idleWait() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if left := time.Until(s.idleUntil); left > 0 {
+		return left
+	}
+	return s.options.IdleWait
+}
 
 // Weights is nil when every lane has weight 1. Burst*weight fits in an int.
 func turnWeight(weights []int16, index int) int {
@@ -174,6 +396,12 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 	if options.IdleWait == 0 {
 		options.IdleWait = 25 * time.Millisecond
 	}
+	if options.Pool.MaxIdleWait != 0 {
+		options.MaxIdleWait = options.Pool.MaxIdleWait
+	}
+	if options.MaxIdleWait == 0 {
+		options.MaxIdleWait = options.IdleWait
+	}
 	if options.MaxWorkers < 1 || options.MaxWorkers > 256 || options.Burst < 1 || options.Burst > 1024 || options.IdleWait < 0 {
 		return errors.New("worker count must be 1..256, burst 1..1024 and idle wait nonnegative")
 	}
@@ -185,7 +413,7 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 	if pool.ScalingOptions == (ScalingOptions{}) && pool.ReadLoad == nil && pool.OnSample == nil {
 		pool.Min = options.MaxWorkers
 	}
-	pool.Max, pool.IdleWait = options.MaxWorkers, options.IdleWait
+	pool.Max, pool.IdleWait, pool.MaxIdleWait = options.MaxWorkers, options.IdleWait, options.MaxIdleWait
 	if err := q.beginProcess(); err != nil {
 		return err
 	}
@@ -201,66 +429,38 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 	}()
 	active := context.WithoutCancel(ctx)
 
-	// Slots share one discovery page, so a slow lane never delays a finished slot.
-	var discovery sync.Mutex
-	var lanes []int64
-	var weights []int16
-	var after int64
-	var cursor, turns int
-	var idleUntil time.Time
-	takeLane := func(control context.Context) (int64, int, bool, error) {
-		discovery.Lock()
-		defer discovery.Unlock()
-		for cursor == turns && control.Err() == nil {
-			if time.Now().Before(idleUntil) {
-				return 0, 0, false, nil
-			}
-			page, err := q.ReadyEventLanes(control, group, options.Scheduled, after, options.PageSize)
-			if err != nil {
-				return 0, 0, false, err
-			}
-			lanes, weights, cursor, turns = page.Lanes, page.Weights, 0, len(page.Lanes)
-			if page.Next != nil {
-				after = *page.Next
-				continue
-			}
-			if turns == 0 {
-				idleUntil = time.Now().Add(options.IdleWait)
-			} else if after == 0 {
-				// Claims use SKIP LOCKED, so one ready lane can keep every worker busy.
-				turns = max(turns, options.MaxWorkers)
-			}
-			after = 0
-		}
-		if control.Err() != nil {
-			return 0, 0, false, nil
-		}
-		index := cursor % len(lanes)
-		cursor++
-		return lanes[index], turnWeight(weights, index), true, nil
-	}
-
+	scan := &laneScan{q: q, group: group, options: options, loads: make(map[int64]*laneLoad), idle: options.IdleWait}
 	type slot struct {
 		lane      int64
 		remaining int
 	}
 	slots := make([]slot, options.MaxWorkers)
+	wake := &poolWake{signal: make(chan struct{}, 1), idleWait: scan.idleWait}
 	return runPool(control, options.MaxWorkers, func(claim context.Context, id int) (int, error) {
-		state := &slots[id]
+		state, more := &slots[id], false
+		var load *laneLoad
 		if state.remaining == 0 {
-			lane, weight, ready, err := takeLane(claim)
-			if !ready || err != nil {
+			lane, weight, begun, err := scan.take(claim)
+			if begun == nil || err != nil {
 				return 0, err
 			}
-			state.lane, state.remaining = lane, options.Burst*weight
+			state.lane, state.remaining, load = lane, options.Burst*weight, begun
+		} else {
+			load = scan.begin(state.lane)
 		}
 		n, err := q.process(claim, active, state.lane, group, func(ctx context.Context, event DeliveredEvent) error {
 			return handle(ctx, state.lane, event)
-		}, options.ProcessOptions)
+		}, options.ProcessOptions, func(count int, rest bool) {
+			more = rest
+			scan.settle(state.lane, load, count, rest)
+			if rest {
+				wake.all()
+			}
+		})
 		state.remaining--
-		if n < options.Limit {
+		if !more {
 			state.remaining = 0
 		}
 		return n, err
-	}, pool)
+	}, pool, wake)
 }

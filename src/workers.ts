@@ -159,7 +159,10 @@ export class AdaptiveWorkers {
 export interface WorkerPoolOptions extends WorkerOptions {
   signal?: AbortSignal;
   intervalMs?: number;
+  /** Delay after a poll that finds nothing. Default 25. */
   idleMs?: number;
+  /** Consecutive empty polls double the delay up to this. Defaults to idleMs, a fixed delay. */
+  maxIdleMs?: number;
   /** Supply cached measurements. Called once per interval, outside the polling path. */
   readLoad?: () => WorkerLoad | Promise<WorkerLoad>;
   onSample?: (sample: WorkerSample, concurrency: number) => void | Promise<void>;
@@ -176,23 +179,40 @@ export async function runWorkers(
   return runPool(shard => handle(shard), options, SHARDS);
 }
 
+export interface PoolControl {
+  stopped(): boolean;
+  /** Poll the idle slots now. */
+  wake(): void;
+}
+
+/** `idleWait` replaces the per-slot delay for handlers that share one source of work. */
 export async function runPool(
-  handle: (slot: number, stopped: () => boolean) => Promise<number>, options: WorkerPoolOptions, slots: number,
+  handle: (slot: number, pool: PoolControl) => Promise<number>, options: WorkerPoolOptions, slots: number,
+  idleWait?: () => number,
 ): Promise<void> {
-  const {signal, intervalMs = 1000, idleMs = 25, readLoad, onSample} = options;
-  for (const delay of [intervalMs, idleMs]) {
+  const {signal, intervalMs = 1000, idleMs = 25, maxIdleMs = idleMs, readLoad, onSample} = options;
+  for (const delay of [intervalMs, idleMs, maxIdleMs]) {
     if (!Number.isInteger(delay) || delay < 1 || delay > 2147483647) throw new RangeError('Invalid worker timer');
   }
+  if (maxIdleMs < idleMs) throw new RangeError('Expected maxIdleMs of at least idleMs');
   const controller = new AdaptiveWorkers(options);
   if (signal?.aborted) return;
   const ready = new Float64Array(slots);
+  const waits = new Float64Array(slots).fill(idleMs);
   let cursor = 0, inFlight = 0, measuring = false, stopped = false;
   let polls = 0, hits = 0, latency = 0, completed = 0, start = performance.now();
   let idleTimer: NodeJS.Timeout | undefined, tickTimer: NodeJS.Timeout | undefined;
-  let pumpQueued = false;
+  let pumpQueued = false, wakes = 0;
   const errors: unknown[] = [];
   await new Promise<void>(resolve => {
-    const isStopped = () => stopped;
+    const pool: PoolControl = {
+      stopped: () => stopped,
+      wake() {
+        wakes++;
+        for (let i = 0; i < slots; i++) if (ready[i] !== Infinity) ready[i] = 0;
+        if (inFlight < controller.concurrency) queuePump();
+      },
+    };
     function finish() {
       if (stopped && !inFlight && !measuring) resolve();
     }
@@ -230,8 +250,9 @@ export async function runPool(
       finally { measuring = false; finish(); }
     }
     async function poll(shard: number, since: number) {
+      const seen = wakes;
       try {
-        const n = await handle(shard, isStopped);
+        const n = await handle(shard, pool);
         if (!Number.isSafeInteger(n) || n < 0) throw new RangeError('Expected a nonnegative completion count');
         const now = performance.now();
         polls++;
@@ -240,17 +261,29 @@ export async function runPool(
           hits++;
           latency += now - since;
         }
-        ready[shard] = n ? 0 : now + idleMs;
+        if (n) {
+          ready[shard] = 0;
+          if (maxIdleMs > idleMs) for (let i = 0; i < slots; i++) {
+            waits[i] = idleMs;
+            if (ready[i] !== Infinity) ready[i] = Math.min(ready[i], now + idleMs);
+          }
+        } else {
+          // A wake during this poll may announce work it missed.
+          ready[shard] = wakes === seen ? now + (idleWait?.() ?? waits[shard]) : 0;
+          waits[shard] = Math.min(maxIdleMs, waits[shard] * 2);
+        }
       } catch (error) { fail(error); }
       finally {
         inFlight--;
-        if (!stopped && !pumpQueued) {
-          // Yield to timers, including when user code resolves synchronously.
-          pumpQueued = true;
-          setImmediate(pump);
-        }
+        queuePump();
         finish();
       }
+    }
+    function queuePump() {
+      if (stopped || pumpQueued) return;
+      // Yield to timers, including when user code resolves synchronously.
+      pumpQueued = true;
+      setImmediate(pump);
     }
     function pump() {
       pumpQueued = false;

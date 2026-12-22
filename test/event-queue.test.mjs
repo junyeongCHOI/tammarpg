@@ -180,6 +180,104 @@ test('payload bytes survive raw, compressed and escaped storage, and match Queue
   }
 })
 
+test('nextEvents claims both modes, oldest due first, and otherwise says how long to wait', { skip }, async () => {
+  const id = await lane({ maxRetries: 1 })
+  assert.deepEqual(await queue.nextEvents(id, 'work', 10), { events: [], acked: 0, waitMs: null })
+  const at = ms => ({ scheduledAt: new Date(Date.now() + ms) })
+  const [early, now, later] = [event('early', at(40)), event('now'), event('later', at(3_600_000))]
+  for (const item of [early, later]) await queue.publishEvent(id, item)
+  between((await queue.nextEvents(id, 'work', 10)).waitMs, 0, 1_000)
+  await sleep(80)
+  await queue.publishEvent(id, now)
+  const one = await queue.nextEvents(id, 'work', 1, { worker: 'w1' })
+  assert.deepEqual([one.events.map(x => x.eventId), one.acked, one.waitMs], [[early.eventId], 0, null])
+  assert.ok(one.events[0].scheduledAt instanceof Date)
+  await queue.failEvent(id, 'work', one.events[0].receipt, 'again')
+  const two = await queue.nextEvents(id, 'work', 10)
+  assert.deepEqual(two.events.map(x => [x.payload.toString(), x.attempt]), [['now', 1]])
+  // The hour-long schedule is the only wait left once these leases are gone.
+  between((await queue.nextEvents(id, 'work', 10)).waitMs, 1, 1_000)
+  await assert.rejects(queue.nextEvents(id, 'unknown', 1))
+  await assert.rejects(queue.nextEvents(id, 'work', 0))
+
+  // A full pack, a compressed frame and split singles share one reply.
+  const mixed = await lane()
+  const pool = new Queue({ database })
+  const items = n => Array.from({ length: n }, (_, i) => event(`${n}:${i}:`.padEnd(200, 'x')))
+  const sent = [...items(12), ...items(64), ...items(3)]
+  await pool.publishEvents(mixed, sent.slice(0, 12))
+  await pool.publishEvents(mixed, sent.slice(12, 76))
+  for (const item of sent.slice(76)) await pool.publishEvent(mixed, item)
+  assert.equal(await pool.eventWaitMs(mixed, 'work'), 0)
+  await pool.close()
+  const got = new Map()
+  let receipts = [], reply
+  do {
+    reply = await queue.nextEvents(mixed, 'work', 1000, { receipts })
+    assert.equal(reply.acked, receipts.length)
+    receipts = reply.events.map(x => x.receipt)
+    for (const x of reply.events) got.set(x.eventId, x.payload.toString())
+  } while (reply.events.length)
+  assert.deepEqual([...got].sort(), sent.map(x => [x.eventId, x.payload.toString()]).sort())
+  assert.equal(reply.waitMs, null)
+
+  // An expired event that maintenance has not removed yet must not make its mode look the oldest.
+  const stale = await lane()
+  const [due, fresh] = [event('due', at(20)), event('fresh')]
+  await queue.publishEvent(stale, event('expired'), 1)
+  await queue.publishEvent(stale, due)
+  await sleep(40)
+  await queue.publishEvent(stale, fresh)
+  for (const item of [due, fresh]) assert.equal((await queue.nextEvents(stale, 'work', 1)).events[0].eventId, item.eventId)
+})
+
+test('nextEvents never makes an ACK wait for a rate limit', { skip }, async () => {
+  const id = await lane({ capacity: 100 })
+  for (const name of ['a', 'b', 'c']) await queue.publishEvent(id, event(name))
+  const [a] = (await queue.nextEvents(id, 'work', 1)).events
+  await sql.begin(async tx => {
+    // This claim holds the group's counter until it commits.
+    const [b] = (await new EventQueue(tx).nextEvents(id, 'work', 1)).events
+    assert.equal(b.payload.toString(), 'b')
+    await setup.unsafe("SET lock_timeout='200ms'")
+    const other = new EventQueue(setup)
+    assert.deepEqual(await other.nextEvents(id, 'work', 1, { receipts: [a.receipt] }), { events: [], acked: 1, waitMs: 0 })
+    await setup.unsafe('RESET lock_timeout')
+  })
+  assert.equal((await queue.nextEvents(id, 'work', 1)).events[0].payload.toString(), 'c')
+})
+
+test('nextEvents ACKs first and commits or rolls back both with the caller', { skip }, async () => {
+  const id = await lane({ maxRetries: 1 })
+  const [a, b] = [event('a'), event('b')]
+  for (const item of [a, b]) await queue.publishEvent(id, item)
+  const [{ receipt }] = (await queue.nextEvents(id, 'work', 1)).events
+  let undone
+  await assert.rejects(sql.begin(async tx => {
+    undone = await new EventQueue(tx).nextEvents(id, 'work', 1, { receipts: [receipt] })
+    throw new Rollback()
+  }), Rollback)
+  assert.deepEqual([undone.acked, undone.events[0].eventId], [1, b.eventId])
+  assert.equal(await queue.ackEvent(id, 'work', undone.events[0].receipt), false)
+  const next = await sql.begin(tx => new EventQueue(tx).nextEvents(id, 'work', 1, { receipts: [receipt] }))
+  assert.deepEqual([next.acked, next.events[0].eventId, next.events[0].attempt], [1, b.eventId, 1])
+  // The wait must not count the lease that this very call ends.
+  assert.deepEqual(await queue.nextEvents(id, 'work', 1, { receipts: [next.events[0].receipt] }),
+    { events: [], acked: 1, waitMs: null })
+
+  // A rejected receipt claims nothing, and says that there is something to claim.
+  await queue.publishEvent(id, event('c'))
+  assert.deepEqual(await queue.nextEvents(id, 'work', 1, { receipts: [uuidv7()] }), { events: [], acked: 0, waitMs: 0 })
+  const [c] = (await queue.nextEvents(id, 'work', 1)).events
+  await queue.publishEvent(id, event('d'))
+  // An administrator holding the lane delays the claim, not the ACK.
+  await setup.begin(async tx => {
+    await tx.unsafe('SELECT FROM tammarpg.lane WHERE lane_id=$1::bigint FOR UPDATE', [id])
+    assert.deepEqual(await queue.nextEvents(id, 'work', 1, { receipts: [c.receipt] }), { events: [], acked: 1, waitMs: 0 })
+  })
+  assert.equal((await queue.nextEvents(id, 'work', 1)).events[0].payload.toString(), 'd')
+})
+
 test('eventWaitMs follows schedules, retries, leases, expiry and pauses', { skip }, async () => {
   const id = await lane({ filters: ['test.*'], ackTimeoutMs: 400, maxRetries: 1, retryDelayMs: 300 })
   assert.equal(await queue.eventWaitMs(id, 'work', true), null)

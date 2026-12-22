@@ -1,7 +1,8 @@
--- Brings a full or compact 1.5.1 install to 1.6.0. Run once on the writer as the owner.
+-- Brings any install since 1.5.1 up to date. Run on the writer as the owner; running it again is safe.
 -- Queued work, grants and running clients stay as they are.
 \set ON_ERROR_STOP on
-SELECT to_regclass('tammarpg.once_job') IS NOT NULL AS full_install \gset
+SELECT to_regclass('tammarpg.once_job') IS NOT NULL AS full_install,
+    to_regclass('tammarpg.s1_job') IS NOT NULL AS messages \gset
 BEGIN;
 SET LOCAL search_path = pg_catalog, pg_temp;
 SET LOCAL TIME ZONE 'UTC';
@@ -13,7 +14,9 @@ ALTER TABLE tammarpg.shared_event SET (toast_tuple_target=8160);
   ALTER FUNCTION tammarpg.scale_turn SET enable_seqscan=off;
   ALTER FUNCTION tammarpg.scale_block_turn SET enable_seqscan=off;
 \endif
-\ir messages/delivery.sql
+\if :messages
+  \ir messages/delivery.sql
+\endif
 \ir events/publish.sql
 \ir events/consume.sql
 \ir events/recovery.sql

@@ -3,15 +3,26 @@ import type { LaneId } from './lane.js';
 import type { ProcessEventsOptions } from './queue-types.js';
 import type { Queue } from './queue.js';
 
+/** Hidden processEvents option: receives each claim's size before its handlers run. */
+export const onClaim = Symbol('onClaim');
+
+export interface ClaimOptions extends ProcessEventsOptions {
+  /** `more` is false when the claim shows that nothing else was ready. */
+  readonly [onClaim]?: (count: number, more: boolean) => void;
+}
+
 export async function processEventBatch(
   queue: Pick<Queue, 'consumeEvents' | 'ackEvents' | 'failEvents'>,
   lane: LaneId, group: string, handler: (event: DeliveredEvent) => void | PromiseLike<void>,
-  options: ProcessEventsOptions,
+  options: ClaimOptions,
 ): Promise<number> {
   if (typeof handler !== 'function') throw new TypeError('Expected an event handler');
   const limit = eventLimit(options.limit ?? 64);
   const concurrency = eventLimit(options.concurrency ?? 1);
   let events = await queue.consumeEvents(lane, group, limit, options);
+  // A claim takes one pack (version 8 receipts) even if others wait. A short claim of single events usually
+  // drains the lane; if a pack was behind them, the next scan finds it.
+  options[onClaim]?.(events.length, events.length === limit || events[0]?.receipt[14] === '8');
   if (!events.length) return 0;
   const tickets = events.map(e => e.receipt);
   const rejected = new Map<string, string[]>();

@@ -105,6 +105,7 @@ await queue.publishEvent(lane, {
 - **限速** — `setTopicLimit(prefix, capacity, windowSeconds)` 限制前缀下所有主题和消费者合计领取的任务数。嵌套的限制同时生效。将 `orders` 设为 1,000 条、`orders:kr` 设为 100 条后，`orders:kr` 下最多领取共享的 1,000 条中的 100 条。`clearTopicLimit(prefix)` 解除限制。
 - **暂停、恢复与删除** — `pauseTopic(prefix, group?)` 暂停一个或全部消费者的领取，期间仍可发布。`pauseTopic`、`pauseConsumerGroup` 和等待注册造成的暂停分别记录，恢复其中一个不会解除其他暂停。`dropEvents(lane, { group, types })` 和 `dropTopicEvents(prefix, ...)` 丢弃排队中的事件和失败事件，但不会动工作进程正在处理的事件。`dropConsumerGroup(lane, group)` 删除消费组及其剩余事件。请先从 `required` 中去掉该消费组名称，否则下一次发布会再次预留这个名称。
 - **公平轮转** — `runEventWorkers` 轮流处理有待处理事件的通道，每个通道每轮处理 `burst` 乘以权重的批数。`setTopicWeight(prefix, null)` 删除权重，编号创建的通道用 `setLaneWeight` 设置权重。相互独立的事件流请发布到不同主题，这样一个主题的突发流量不会拖慢其他主题。
+- **空闲的工作进程** — 没有事件可处理时，工作进程池每 25 毫秒查找一次，每分钟约 2,200 次查询。设置 `maxIdleMs: 1000` 后，每次没有找到就把间隔加倍，最长 1 秒，查询降到每分钟约 60 次。代价是空闲一段时间后的第一个事件最多可能晚这么久才开始处理。Go 中为 `MaxIdleWait`，Python 中为 `max_idle_delay`，Rust 中为 `Queue::with_max_idle`。
 
 ## 使用应用自己的数据库连接
 
@@ -149,6 +150,7 @@ async function run() {   // 发布提交后也要调用
 - **连接** — 只要 `unsafe(text, values)` 返回行对象数组，就可以传入该连接。使用 `pg` 时请传入 `{ unsafe: (text, values) => client.query(text, values).then(r => r.rows) }`。
 - **批量发布** — `publishEvents(lane, events)` 通过一次往返发布最多 1,000 个事件，要么全部保存，要么全不保存，并逐个返回是否为新事件。所有事件的 `required` 必须相同。达到 8 个且类型和预约时间全部相同时，会按每包最多 64 个保存。读取时 `limit` 小于包内事件数会把整包拆成行，成本高于读取逐个发布的事件，因此 `limit` 应不小于 64。
 - **无需轮询** — `eventWaitMs` 返回距离可以取到事件的毫秒数，已计入预约、重试、确认超时和限速。第三个参数不为 `true` 时只针对即时事件，因此预约事件要单独读取，也要单独查询等待时间。`null` 表示没有会自行到期的事件。重试次数已用完的事件即使确认超时也不计入，请用 `deadLetters` 查看。发布、重新投递（`redriveEvents`）、注册必需消费组、恢复或提高限速之后，请唤醒休眠的工作进程。`failEvent` 会提前重试时间，因此调用它的工作进程需要重新设置定时器。被其他未结束事务锁定的事件也算作可读取，因此读取为空后请至少等待 100 毫秒，持续为空时逐次延长间隔。
+- **每步一条语句** — `nextEvents(lane, group, limit, { receipts })` 先确认 `receipts`，再读取即时事件和预约事件，到期早的一类优先；没有可读取的事件时返回 `waitMs`。如果设有限速，读取会留到下一次调用，确认不会因限速而等待。在事务中传入 `receipts` 时，下一批事件的确认时限也随这次提交开始。如果事务回滚，请丢弃它返回的事件，不要处理。
 - **事务中止** — 如果通道上没有消费组接收该事件类型，或同一 ID 已用于其他内容，发布会抛出异常并中止事务。`dropConsumerGroup` 可能与先确认再发布的事务发生死锁，请先停止该组的工作进程再调用。
 - **通过迁移安装** — `sql/install-events.sql` 只包含事件所需的表和函数，不依赖 psql。请由所有者在一个事务中执行，创建通道和消费组后，用 `SELECT tammarpg.grant_events('app_role')` 授权。该角色可以在所有通道上发布、消费、创建消费组、重新投递和丢弃事件。如果已安装 1.5.1，请改为[升级](#从-151-升级)，然后以同样方式授权。
 - **维护** — 确认超时的事件会在没有待处理事件的读取或 `maintain()` 中回收，因此仅含事件的安装不需要 pg_cron，也不需要每秒任务。定期（例如每天一次）调用 `maintain()`，即可删除已完成的事件以及完成超过 24 小时的 ID。失败事件不会被删除。

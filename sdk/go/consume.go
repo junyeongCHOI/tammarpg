@@ -43,6 +43,18 @@ func (q *Queue) ReadyEventLanes(ctx context.Context, group string, scheduled boo
 	return page, err
 }
 
+// EventWait returns the time until a claim of this mode can return an event. It
+// counts schedules, retries, expired leases and rate limits; ok is false when
+// nothing will come due by itself.
+func (q *Queue) EventWait(ctx context.Context, lane int64, group string, scheduled bool) (wait time.Duration, ok bool, err error) {
+	var ms *int64
+	err = q.pool.QueryRow(ctx, "SELECT tammarpg.event_wait_ms($1,$2,$3)::bigint", lane, group, scheduled).Scan(&ms)
+	if ms == nil || err != nil {
+		return 0, false, err
+	}
+	return time.Duration(*ms) * time.Millisecond, true, nil
+}
+
 // ConsumeEvent returns nil when there is no eligible event.
 func (q *Queue) ConsumeEvent(ctx context.Context, lane int64, group string, options ClaimOptions) (*DeliveredEvent, error) {
 	events, err := q.ConsumeEvents(ctx, lane, group, 1, options)

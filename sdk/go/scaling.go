@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -172,11 +173,31 @@ type WorkerPoolOptions struct {
 	Interval, IdleWait time.Duration
 	ReadLoad           func(context.Context) (WorkerLoad, error)
 	OnSample           func(context.Context, WorkerSample, int) error
+	// MaxIdleWait lets consecutive empty polls double IdleWait up to this.
+	// Defaults to IdleWait, a fixed delay.
+	MaxIdleWait time.Duration
 }
 
 // RunWorkers polls the 16 shards in rotation. A shard has at most one active callback.
 func RunWorkers(ctx context.Context, handle func(context.Context, int) (int, error), options WorkerPoolOptions) error {
-	return runPool(ctx, shardsPerLane, handle, options)
+	return runPool(ctx, shardsPerLane, handle, options, nil)
+}
+
+// poolWake is for handlers that share one source of work.
+type poolWake struct {
+	count  atomic.Uint64
+	signal chan struct{} // capacity 1
+	// idleWait replaces the delay of each slot.
+	idleWait func() time.Duration
+}
+
+// all polls the idle slots now.
+func (w *poolWake) all() {
+	w.count.Add(1)
+	select {
+	case w.signal <- struct{}{}:
+	default:
+	}
 }
 
 type pollResult struct {
@@ -184,17 +205,20 @@ type pollResult struct {
 	elapsed     time.Duration
 }
 
-func runPool(ctx context.Context, slots int, handle func(context.Context, int) (int, error), o WorkerPoolOptions) error {
+func runPool(ctx context.Context, slots int, handle func(context.Context, int) (int, error), o WorkerPoolOptions, shared *poolWake) error {
 	if o.Interval == 0 {
 		o.Interval = time.Second
 	}
 	if o.IdleWait == 0 {
 		o.IdleWait = 25 * time.Millisecond
 	}
+	if o.MaxIdleWait == 0 {
+		o.MaxIdleWait = o.IdleWait
+	}
 	if o.Max == 0 {
 		o.Max = slots
 	}
-	if slots < 1 || slots > 256 || o.Max > slots || o.Interval < time.Millisecond || o.IdleWait < time.Millisecond || handle == nil {
+	if slots < 1 || slots > 256 || o.Max > slots || o.Interval < time.Millisecond || o.IdleWait < time.Millisecond || o.MaxIdleWait < o.IdleWait || handle == nil {
 		return errors.New("invalid worker pool options")
 	}
 	a, err := NewAdaptiveWorkers(o.ScalingOptions)
@@ -268,6 +292,15 @@ func runPool(ctx context.Context, slots int, handle func(context.Context, int) (
 	defer idle.Stop()
 	ready := make([]time.Time, slots)
 	active := make([]bool, slots)
+	waits := make([]time.Duration, slots)
+	for i := range waits {
+		waits[i] = o.IdleWait
+	}
+	seen := make([]uint64, slots)
+	var signal <-chan struct{}
+	if shared != nil {
+		signal = shared.signal
+	}
 	cursor, running, started := 0, 0, 0
 	start := time.Now()
 	var polls, hits, completed int64
@@ -288,6 +321,9 @@ func runPool(ctx context.Context, slots int, handle func(context.Context, int) (
 				continue
 			}
 			active[id] = true
+			if shared != nil {
+				seen[id] = shared.count.Load()
+			}
 			running++
 			if running > started {
 				started++
@@ -303,6 +339,8 @@ func runPool(ctx context.Context, slots int, handle func(context.Context, int) (
 		select {
 		case <-control.Done():
 		case <-timer:
+		case <-signal:
+			clear(ready)
 		case r := <-done:
 			running--
 			active[r.slot] = false
@@ -311,8 +349,21 @@ func runPool(ctx context.Context, slots int, handle func(context.Context, int) (
 				hits++
 				latency += r.elapsed
 				completed += int64(r.count)
-			} else {
-				ready[r.slot] = time.Now().Add(o.IdleWait)
+				if o.MaxIdleWait > o.IdleWait {
+					soon := time.Now().Add(o.IdleWait)
+					for i := range waits {
+						waits[i] = o.IdleWait
+						if ready[i].After(soon) {
+							ready[i] = soon
+						}
+					}
+				}
+			} else if shared == nil {
+				ready[r.slot] = time.Now().Add(waits[r.slot])
+				waits[r.slot] = min(o.MaxIdleWait, 2*waits[r.slot])
+			} else if shared.count.Load() == seen[r.slot] {
+				// A wake during this poll may announce work it missed.
+				ready[r.slot] = time.Now().Add(shared.idleWait())
 			}
 		case load := <-ticks:
 			now := time.Now()

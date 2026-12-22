@@ -652,3 +652,55 @@ async fn weighted_lanes_take_proportionally_longer_worker_turns() {
     );
     queue.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_backlog_uses_every_worker_and_event_wait_names_the_next_one() {
+    let Some(config) = config() else { return };
+    let queue = Queue::new(connect(&config).await).with_max_idle(Duration::from_millis(200));
+    let (lane, group) = (random_lane(), format!("b{}", tag()));
+    queue.create_lane(lane).await.unwrap();
+    queue
+        .create_consumer_group(lane, &group, ConsumerGroupOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(queue.event_wait(lane, &group, false).await.unwrap(), None);
+    for _ in 0..64 {
+        let event = Event::new(uuid7(), "e", b"x");
+        queue.publish_event(lane, event, None).await.unwrap();
+    }
+    assert_eq!(
+        queue.event_wait(lane, &group, false).await.unwrap(),
+        Some(Duration::ZERO)
+    );
+    // Running, peak and handled.
+    let counts = Mutex::new((0, 0, 0));
+    let stop = CancellationToken::new();
+    let options = WorkerOptions {
+        max_lanes: 8,
+        process: ProcessOptions {
+            limit: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let handler = |_, _| async {
+        {
+            let mut n = counts.lock().unwrap();
+            n.0 += 1;
+            n.1 = n.1.max(n.0);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut n = counts.lock().unwrap();
+        n.0 -= 1;
+        n.2 += 1;
+        if n.2 == 64 {
+            stop.cancel();
+        }
+        Ok::<_, Infallible>(())
+    };
+    queue
+        .run_event_workers(&group, handler, options, stop.clone())
+        .await
+        .unwrap();
+    assert_eq!(*counts.lock().unwrap(), (0, 8, 64));
+}
