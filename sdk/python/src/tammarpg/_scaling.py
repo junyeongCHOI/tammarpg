@@ -3,7 +3,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from inspect import isawaitable
-from math import isfinite
+from math import inf, isfinite
 from typing import Any
 
 _SHARDS = 16
@@ -132,24 +132,46 @@ class AdaptiveWorkers:
         return self._width
 
 
+class Pool:
+    """What a pool shares with the handlers it polls."""
+
+    def __init__(self) -> None:
+        self.halt, self.woken = asyncio.Event(), asyncio.Event()
+        self.wakes = 0
+
+    def wake(self) -> None:
+        """Poll the idle slots now."""
+        self.wakes += 1
+        self.woken.set()
+
+
 async def run_pool(
-    handle: Callable[[int, asyncio.Event], Awaitable[int]], slots: int, *,
+    handle: Callable[[int, Pool], Awaitable[int]], slots: int, *,
     min_workers: int = 1, max_workers: int = _SHARDS, initial: int | None = None,
     workers_per_unit: float = 1, target_latency: float = 0.025,
     interval: float = 1, idle_delay: float = 0.025, stop: asyncio.Event | None = None,
     read_load: LoadReader | None = None, on_sample: SampleHandler | None = None,
+    max_idle_delay: float | None = None, idle_wait: Callable[[], float] | None = None,
 ) -> None:
+    """idle_wait replaces the delay of each slot when slots share one source of work."""
     controller = AdaptiveWorkers(min_workers=min_workers, max_workers=max_workers, initial=initial,
                                  workers_per_unit=workers_per_unit, target_latency=target_latency)
     if type(slots) is not int or not max_workers <= slots <= 1024:
         raise ValueError("expected max_workers <= slots <= 1024")
     if not all(isfinite(t) and 0 < t <= 2147483.647 for t in (interval, idle_delay)):
         raise ValueError("expected positive polling and sampling intervals")
+    if max_idle_delay is None:
+        max_idle_delay = idle_delay
+    if not idle_delay <= max_idle_delay <= 2147483.647:
+        raise ValueError("expected max_idle_delay of at least idle_delay")
     if stop is not None and stop.is_set():
         return
     loop = asyncio.get_running_loop()
-    halt, wake = asyncio.Event(), asyncio.Event()
+    pool = Pool()
+    halt, wake = pool.halt, pool.woken
     ready = [0.0] * slots
+    waits = [idle_delay] * slots
+    wakes = 0
     work: asyncio.Queue[int | None] = asyncio.Queue()
     running = polls = hits = completed = 0
     latency = 0.0
@@ -165,8 +187,8 @@ async def run_pool(
             if halt.is_set():
                 return
             try:
-                start = loop.time()
-                count = await handle(slot, halt)
+                start, seen = loop.time(), pool.wakes
+                count = await handle(slot, pool)
                 if type(count) is not int or count < 0:
                     raise ValueError("worker returned an invalid completion count")
                 now = loop.time()
@@ -175,7 +197,18 @@ async def run_pool(
                     hits += 1
                     completed += count
                     latency += now - start
-                ready[slot] = 0.0 if count else now + idle_delay
+                    ready[slot] = 0.0
+                    if max_idle_delay > idle_delay:
+                        for i, at in enumerate(ready):
+                            waits[i] = idle_delay
+                            if at != inf:
+                                ready[i] = min(at, now + idle_delay)
+                elif pool.wakes != seen:
+                    # A wake during this poll may announce work it missed.
+                    ready[slot] = 0.0
+                else:
+                    ready[slot] = now + (idle_wait() if idle_wait else waits[slot])
+                    waits[slot] = min(max_idle_delay, waits[slot] * 2)
             except asyncio.CancelledError:
                 finish()
                 raise
@@ -230,8 +263,11 @@ async def run_pool(
     try:
         while not halt.is_set():
             wake.clear()
+            if wakes != pool.wakes:
+                wakes = pool.wakes
+                ready[:] = [at if at == inf else 0.0 for at in ready]
             now = loop.time()
-            due = float("inf")
+            due = inf
             for _ in range(slots):
                 if running >= controller.concurrency:
                     break
@@ -240,7 +276,7 @@ async def run_pool(
                 if ready[slot] > now:
                     due = min(due, ready[slot])
                     continue
-                ready[slot] = float("inf")
+                ready[slot] = inf
                 running += 1
                 if running >= len(tasks):
                     tasks.append(asyncio.create_task(worker()))
@@ -275,11 +311,16 @@ async def run_workers(
     initial: int | None = None, workers_per_unit: float = 1, target_latency: float = 0.025,
     interval: float = 1, idle_delay: float = 0.025, stop: asyncio.Event | None = None,
     read_load: LoadReader | None = None, on_sample: SampleHandler | None = None,
+    max_idle_delay: float | None = None,
 ) -> None:
-    """Poll each shard exclusively. Setting stop drains admitted callbacks."""
+    """Poll each shard exclusively. Setting stop drains admitted callbacks.
+
+    Consecutive empty polls of a shard double idle_delay up to max_idle_delay, by default idle_delay itself.
+    """
     await run_pool(lambda slot, _: handle(slot), _SHARDS, min_workers=min_workers, max_workers=max_workers,
                    initial=initial, workers_per_unit=workers_per_unit, target_latency=target_latency,
-                   interval=interval, idle_delay=idle_delay, stop=stop, read_load=read_load, on_sample=on_sample)
+                   interval=interval, idle_delay=idle_delay, stop=stop, read_load=read_load, on_sample=on_sample,
+                   max_idle_delay=max_idle_delay)
 
 
 def aurora_writer_load(

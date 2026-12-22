@@ -208,3 +208,59 @@ test('scheduled maintenance purges history once the oldest closed entry passes t
     await db.end()
   }
 })
+
+
+test('keep_event_bodies closes small events in one row and keeps their IDs', { skip: !database }, async () => {
+  const db = connection()
+  await db.connect()
+  try {
+    await db.query('BEGIN')
+    const id = await lane(db, [['one'], ['two']])
+    const ids = Array.from({ length: 10 }, () => randomUUID())
+    const [large, late, lone] = [randomUUID(), randomUUID(), randomUUID()]
+    const publish = (eventId, body) => value(db, "SELECT tammarpg.publish_event($1,$2,'event.test',$3)", [id, eventId, body])
+    for (const eventId of ids.slice(8)) await publish(eventId, Buffer.alloc(1024))
+    await publish(large, Buffer.alloc(1025))
+    assert.equal(await value(db, "SELECT tammarpg.publish_events($1,$2,array_fill('event.test'::text,ARRAY[8]),array_fill('x'::bytea,ARRAY[8]))",
+      [id, ids.slice(0, 8)]), 8)
+    const drain = async name => {
+      for (let r; (r = await claim(db, id, name, 100)).length;) assert.equal(await ack(db, id, name, r), r.length)
+    }
+    const maintain = async bytes => {
+      await db.query('SELECT tammarpg.keep_event_bodies($1)', [bytes])
+      while (await value(db, 'SELECT tammarpg.maintain_consumer_events()'));
+    }
+    const state = () => first(db, `
+        SELECT (SELECT count(*) FROM tammarpg.shared_event WHERE lane_id=$1 AND payload IS NOT NULL)::int AS bodies,
+               (SELECT count(*) FROM tammarpg.shared_event WHERE lane_id=$1 AND closed_at IS NOT NULL)::int AS cleared,
+               (SELECT array_agg(cardinality(event_ids)) FROM tammarpg.closed_frame WHERE event_ids&&$2) AS kept
+      `, [id, [...ids, large, late, lone]])
+    await drain('one')
+    await maintain(1024)
+    assert.deepEqual(await state(), { bodies: 11, cleared: 0, kept: null })
+    await drain('two')
+    await maintain(1024)
+    assert.deepEqual(await state(), { bodies: 10, cleared: 1, kept: [10] })
+    assert.equal(await publish(ids[9], Buffer.alloc(1024)), false)
+
+    // A lone event gains nothing, so it closes as usual.
+    await publish(lone, Buffer.alloc(1))
+    await drain('one')
+    await drain('two')
+    await maintain(1024)
+    assert.deepEqual(await state(), { bodies: 10, cleared: 2, kept: [10] })
+
+    // Turning it off affects only events that close later.
+    await publish(late, Buffer.alloc(1))
+    await drain('one')
+    await drain('two')
+    await maintain(0)
+    assert.deepEqual(await state(), { bodies: 10, cleared: 3, kept: [10] })
+    await db.query("UPDATE tammarpg.closed_frame SET closed_at=now()-interval '25 hours' WHERE event_ids&&$1", [ids])
+    await db.query('SELECT tammarpg._purge_consumer_history(1000,24)')
+    assert.deepEqual(await state(), { bodies: 0, cleared: 3, kept: null })
+  } finally {
+    await db.query('ROLLBACK')
+    await db.end()
+  }
+})

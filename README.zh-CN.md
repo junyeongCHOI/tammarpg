@@ -105,6 +105,7 @@ await queue.publishEvent(lane, {
 - **限速** — `setTopicLimit(prefix, capacity, windowSeconds)` 限制前缀下所有主题和消费者合计领取的任务数。嵌套的限制同时生效。将 `orders` 设为 1,000 条、`orders:kr` 设为 100 条后，`orders:kr` 下最多领取共享的 1,000 条中的 100 条。`clearTopicLimit(prefix)` 解除限制。
 - **暂停、恢复与删除** — `pauseTopic(prefix, group?)` 暂停一个或全部消费者的领取，期间仍可发布。`pauseTopic`、`pauseConsumerGroup` 和等待注册造成的暂停分别记录，恢复其中一个不会解除其他暂停。`dropEvents(lane, { group, types })` 和 `dropTopicEvents(prefix, ...)` 丢弃排队中的事件和失败事件，但不会动工作进程正在处理的事件。`dropConsumerGroup(lane, group)` 删除消费组及其剩余事件。请先从 `required` 中去掉该消费组名称，否则下一次发布会再次预留这个名称。
 - **公平轮转** — `runEventWorkers` 轮流处理有待处理事件的通道，每个通道每轮处理 `burst` 乘以权重的批数。`setTopicWeight(prefix, null)` 删除权重，编号创建的通道用 `setLaneWeight` 设置权重。相互独立的事件流请发布到不同主题，这样一个主题的突发流量不会拖慢其他主题。
+- **空闲的工作进程** — 没有事件可处理时，工作进程池每 25 毫秒查找一次，每分钟约 2,200 次查询。设置 `maxIdleMs: 1000` 后，每次没有找到就把间隔加倍，最长 1 秒，查询降到每分钟约 60 次。代价是空闲一段时间后的第一个事件最多可能晚这么久才开始处理。Go 中为 `MaxIdleWait`，Python 中为 `max_idle_delay`，Rust 中为 `Queue::with_max_idle`。
 
 ## 使用应用自己的数据库连接
 
@@ -149,6 +150,7 @@ async function run() {   // 发布提交后也要调用
 - **连接** — 只要 `unsafe(text, values)` 返回行对象数组，就可以传入该连接。使用 `pg` 时请传入 `{ unsafe: (text, values) => client.query(text, values).then(r => r.rows) }`。
 - **批量发布** — `publishEvents(lane, events)` 通过一次往返发布最多 1,000 个事件，要么全部保存，要么全不保存，并逐个返回是否为新事件。所有事件的 `required` 必须相同。达到 8 个且类型和预约时间全部相同时，会按每包最多 64 个保存。读取时 `limit` 小于包内事件数会把整包拆成行，成本高于读取逐个发布的事件，因此 `limit` 应不小于 64。
 - **无需轮询** — `eventWaitMs` 返回距离可以取到事件的毫秒数，已计入预约、重试、确认超时和限速。第三个参数不为 `true` 时只针对即时事件，因此预约事件要单独读取，也要单独查询等待时间。`null` 表示没有会自行到期的事件。重试次数已用完的事件即使确认超时也不计入，请用 `deadLetters` 查看。发布、重新投递（`redriveEvents`）、注册必需消费组、恢复或提高限速之后，请唤醒休眠的工作进程。`failEvent` 会提前重试时间，因此调用它的工作进程需要重新设置定时器。被其他未结束事务锁定的事件也算作可读取，因此读取为空后请至少等待 100 毫秒，持续为空时逐次延长间隔。
+- **每步一条语句** — `nextEvents(lane, group, limit, { receipts })` 先确认 `receipts`，再读取即时事件和预约事件，到期早的一类优先；没有可读取的事件时返回 `waitMs`。如果设有限速，读取会留到下一次调用，确认不会因限速而等待。在事务中传入 `receipts` 时，下一批事件的确认时限也随这次提交开始。如果事务回滚，请丢弃它返回的事件，不要处理。
 - **事务中止** — 如果通道上没有消费组接收该事件类型，或同一 ID 已用于其他内容，发布会抛出异常并中止事务。`dropConsumerGroup` 可能与先确认再发布的事务发生死锁，请先停止该组的工作进程再调用。
 - **通过迁移安装** — `sql/install-events.sql` 只包含事件所需的表和函数，不依赖 psql。请由所有者在一个事务中执行，创建通道和消费组后，用 `SELECT tammarpg.grant_events('app_role')` 授权。该角色可以在所有通道上发布、消费、创建消费组、重新投递和丢弃事件。如果已安装 1.5.1，请改为[升级](#从-151-升级)，然后以同样方式授权。
 - **维护** — 确认超时的事件会在没有待处理事件的读取或 `maintain()` 中回收，因此仅含事件的安装不需要 pg_cron，也不需要每秒任务。定期（例如每天一次）调用 `maintain()`，即可删除已完成的事件以及完成超过 24 小时的 ID。失败事件不会被删除。
@@ -178,11 +180,13 @@ psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/upgrade.sql
 
 事件和任务 ID 请使用 `uuidv7()` 这类按时间递增的 ID。随机的 UUIDv4 会落在索引的任意页上，而检查点之后首次修改的页会把整页 8 KiB 写入 WAL。在历史中保留 100 万个 ID 时，随机 ID 每个事件约写入 6.3 KB WAL，UUIDv7 约为 2.6 KB。开启 `wal_compression = zstd` 并拉长检查点间隔（`checkpoint_timeout`、`max_wal_size`）可以进一步减少剩余的整页镜像。
 
+事件处理完成后，维护任务会清除其正文，这需要重写整行。由所有者执行 `SELECT tammarpg.keep_event_bodies(1024)` 后，不超过 1,024 字节的正文会一直保留到 ID 被删除。正文为 100 字节、每次清理 640 个事件时，这一步的 WAL 从每个事件约 480 字节降到 130 字节。每次只清理一个事件时没有减少。保留的正文会占用 24 小时的存储空间，因此只适合较小的正文。传入 `0` 可恢复默认行为。
+
 以下数据不会被维护任务删除：
 
 - 失败事件会连同正文一起保留。消费者组的失败事件可以重新投递或丢弃，但队列任务的失败没有丢弃函数。
 - 已暂停的消费者组仍会收到新事件。没有 TTL 的事件会一直保留到该组处理为止，为尚未注册的必需消费者保留的事件也是如此。可用 `dropEvents` 和 `dropConsumerGroup` 删除。
-- 当 `history_hours=0` 时，所有已完成的 ID 都会保留。
+- 当 `history_hours=0` 时，所有已完成的 ID 都会保留，`keep_event_bodies` 留下的正文也一并保留。
 
 `cron/register.sql` 会将成功的 pg_cron 运行记录保留 1 小时，其他结果保留 7 天。如果不需要运行记录，请设置 `cron.log_run = off`。
 

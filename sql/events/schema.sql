@@ -357,6 +357,9 @@ CREATE TABLE tammarpg.closed_frame (
 );
 CREATE INDEX closed_frame_deadline ON tammarpg.closed_frame(closed_at);
 REVOKE ALL ON tammarpg.closed_frame FROM PUBLIC;
+-- Set by keep_event_bodies. Without a row, every body is cleared as its event closes.
+CREATE TABLE tammarpg.kept_body (max_bytes integer NOT NULL CHECK (max_bytes>0));
+REVOKE ALL ON tammarpg.kept_body FROM PUBLIC;
 
 CREATE TABLE tammarpg.consumer_pack (
     pack_id bigint NOT NULL,

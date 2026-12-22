@@ -26,13 +26,18 @@ class Event:
         _set_scheduled_at(self, scheduled_at)
         _set_required(self, required)
 
-    def __setstate__(self, state: Sequence[object]) -> None:
-        # Older pickles lack required; let it take its default.
-        Event.__init__(self, *state)  # type: ignore[arg-type]
-
 
 _set_event_id, _set_type, _set_payload, _set_scheduled_at, _set_required = (
     Event.__dict__[name].__set__ for name in ("event_id", "type", "payload", "scheduled_at", "required"))
+
+
+def _set_state(self: Event, state: Sequence[object]) -> None:
+    # Older pickles lack required; let it take its default.
+    Event.__init__(self, *state)  # type: ignore[arg-type]
+
+
+# Set after the decorator, because early Python 3.11 releases replace one defined in the class.
+Event.__setstate__ = _set_state  # type: ignore[attr-defined]
 
 
 @dataclass(frozen=True, slots=True)

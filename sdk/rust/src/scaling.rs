@@ -4,11 +4,14 @@ use futures_util::{
     stream::{FuturesUnordered, StreamExt},
 };
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, SystemTime},
 };
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, Notify},
     time::{Instant, sleep, sleep_until},
 };
 
@@ -254,7 +257,45 @@ where
     F: Fn(usize) -> Fut,
     Fut: Future<Output = Result<usize>>,
 {
-    run_pool(SHARDS, |slot, _| handle(slot), stop, options).await
+    let idle = Idle::Slots(options.idle);
+    run_pool(SHARDS, |slot, _| handle(slot), stop, options, idle).await
+}
+
+/// `run_workers`, with consecutive empty polls of a shard doubling its delay up to `max_idle`.
+pub async fn run_workers_with_max_idle<F, Fut>(
+    handle: F,
+    stop: CancellationToken,
+    options: WorkerPoolOptions,
+    max_idle: Duration,
+) -> Result<()>
+where
+    F: Fn(usize) -> Fut,
+    Fut: Future<Output = Result<usize>>,
+{
+    let idle = Idle::Slots(max_idle);
+    run_pool(SHARDS, |slot, _| handle(slot), stop, options, idle).await
+}
+
+#[derive(Default)]
+pub(crate) struct Wake {
+    count: AtomicU64,
+    pub signal: Notify,
+}
+
+impl Wake {
+    /// Polls the idle slots now.
+    pub fn all(&self) {
+        self.count.fetch_add(1, Relaxed);
+        self.signal.notify_waiters();
+    }
+}
+
+/// The delay after an empty poll.
+pub(crate) enum Idle<'a> {
+    /// Each slot doubles its own up to this.
+    Slots(Duration),
+    /// Slots share one source of work, which knows when to look again.
+    Shared(&'a Wake, &'a (dyn Fn() -> Duration + Sync)),
 }
 
 async fn measurement(
@@ -281,15 +322,22 @@ pub(crate) async fn run_pool<F, Fut>(
     handle: F,
     stop: CancellationToken,
     options: WorkerPoolOptions,
+    idle: Idle<'_>,
 ) -> Result<()>
 where
     F: Fn(usize, CancellationToken) -> Fut,
     Fut: Future<Output = Result<usize>>,
 {
     let mut controller = AdaptiveWorkers::new(options.scaling)?;
+    let unused = Wake::default();
+    let (wake, max_idle) = match &idle {
+        Idle::Slots(max) => (&unused, *max),
+        Idle::Shared(wake, _) => (*wake, options.idle),
+    };
     if slots > 256
         || controller.options.max > slots
-        || [options.interval, options.idle]
+        || max_idle < options.idle
+        || [options.interval, options.idle, max_idle]
             .iter()
             .any(|d| d.is_zero() || d.as_millis() > i32::MAX as u128)
     {
@@ -299,6 +347,8 @@ where
     let mut pending = FuturesUnordered::new();
     let mut start = Instant::now();
     let mut ready = vec![Some(start); slots];
+    let mut waits = vec![options.idle; slots];
+    let mut wakes = 0;
     let mut cursor = 0;
     let measurement = measurement(&options, &stop, None);
     tokio::pin!(measurement);
@@ -308,8 +358,17 @@ where
     let mut measuring = true;
     let mut turns = 0;
     while !stop.is_cancelled() {
+        // Registered before the count is read, so no wake is lost.
+        let woken = wake.signal.notified();
         let now = Instant::now();
-        let mut wake = now + options.idle;
+        let seen = wake.count.load(Relaxed);
+        if seen != wakes {
+            wakes = seen;
+            for at in ready.iter_mut().flatten() {
+                *at = now;
+            }
+        }
+        let mut next = now + max_idle;
         for _ in 0..slots {
             if pending.len() >= controller.concurrency() || stop.is_cancelled() {
                 break;
@@ -318,17 +377,18 @@ where
             cursor = (cursor + 1) % slots;
             let Some(at) = ready[slot] else { continue };
             if at > now {
-                wake = wake.min(at);
+                next = next.min(at);
                 continue;
             }
             ready[slot] = None;
             let work = handle(slot, stop.clone());
-            pending.push(async move { (slot, now, work.await) });
+            pending.push(async move { (slot, now, seen, work.await) });
         }
         tokio::select! {
             _ = stop.cancelled() => break,
-            _ = sleep_until(wake), if pending.len() < controller.concurrency() => {},
-            Some((slot, since, result)) = pending.next() => {
+            _ = woken => {}
+            _ = sleep_until(next), if pending.len() < controller.concurrency() => {},
+            Some((slot, since, seen, result)) = pending.next() => {
                 let count = match result {
                     Ok(n) => n,
                     Err(e) => { error = Some(e); break; }
@@ -339,8 +399,26 @@ where
                     completed = completed.saturating_add(count as u64);
                     hits += 1;
                     latency += now - since;
+                    ready[slot] = Some(now);
+                    if max_idle > options.idle {
+                        waits.fill(options.idle);
+                        for at in ready.iter_mut().flatten() {
+                            *at = (*at).min(now + options.idle);
+                        }
+                    }
+                } else {
+                    // A wake during this poll may announce work it missed.
+                    let missed = wake.count.load(Relaxed) != seen;
+                    ready[slot] = Some(match &idle {
+                        Idle::Shared(..) if missed => now,
+                        Idle::Shared(_, wait) => now + wait(),
+                        Idle::Slots(max) => {
+                            let wait = waits[slot];
+                            waits[slot] = (wait * 2).min(*max);
+                            now + wait
+                        }
+                    });
                 }
-                ready[slot] = Some(if count > 0 { now } else { now + options.idle });
                 turns += 1;
                 if turns == slots {
                     turns = 0;
@@ -380,7 +458,7 @@ where
     }
     stop.cancel();
     let drain = async {
-        while let Some((_, _, r)) = pending.next().await {
+        while let Some((.., r)) = pending.next().await {
             if let Err(e) = r {
                 error.get_or_insert(e);
             }

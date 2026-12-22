@@ -656,11 +656,25 @@ class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
         row = await self._pool.fetchrow("SELECT * FROM tammarpg.ready_event_lanes($1,$2,$3,$4)", *args)
         return LanePage(row[0], row[1])
 
+    async def event_wait(self, lane: int, group: str, *, scheduled: bool = False) -> float | None:
+        """Seconds until a claim of this mode can return an event, or None when nothing will come due by itself.
+
+        Counts schedules, retries, expired leases and rate limits.
+        """
+        ms = await self._pool.fetchval("SELECT tammarpg.event_wait_ms($1,$2,$3)", lane, group, scheduled)
+        return None if ms is None else ms / 1000
+
     async def process_events(
         self, lane: int, group: str, handler: EventHandler, *, limit: int = 64,
         concurrency: int = 1, scheduled: bool = False, worker: str | None = None,
     ) -> int:
+        return await self._process_claim(lane, group, handler, limit, concurrency, scheduled, worker)
+
+    async def _process_claim(
+        self, lane: int, group: str, handler: EventHandler, limit: int, concurrency: int, scheduled: bool,
+        worker: str | None, claimed: Callable[[int, bool], None] | None = None,
+    ) -> int:
         with self._track():
             return await process_events(
-                self, lane, group, handler, _limit(limit), _limit(concurrency), scheduled, worker,
+                self, lane, group, handler, _limit(limit), _limit(concurrency), scheduled, worker, claimed,
             )

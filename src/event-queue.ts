@@ -12,6 +12,21 @@ export { uuidv7 } from './ids.js';
 export type { ConsumeEventOptions, ConsumerGroupOptions, DeadLetter, DeliveredEvent, EventToPublish } from './events.js';
 export type { LaneId } from './lane.js';
 
+export interface NextEventsOptions {
+  /** Diagnostic label only; it does not define the subscription. */
+  readonly worker?: string;
+  /** Receipts to ACK first. */
+  readonly receipts?: readonly string[];
+}
+
+export interface NextEvents {
+  readonly events: DeliveredEvent[];
+  /** Fewer than the receipts passed means some lease ended; nothing is claimed then. */
+  readonly acked: number;
+  /** With no events, the shorter eventWaitMs of the two modes. Null otherwise, or when nothing will come due by itself. */
+  readonly waitMs: number | null;
+}
+
 /** A pool or an open transaction, such as Bun.sql or the handle passed to its begin() callback. */
 export interface SqlConnection {
   /** Runs one parameterized statement and resolves to its rows as objects. */
@@ -122,6 +137,25 @@ export class EventQueue {
   async eventWaitMs(lane: LaneId, group: string, scheduled = false): Promise<number | null> {
     return this.scalar('SELECT tammarpg.event_wait_ms($1::bigint,$2::text,$3::boolean)',
       [laneParam(lane), consumerName(group), scheduled]);
+  }
+
+  /**
+   * One statement for consumeEvents of both modes, oldest due mode first, and eventWaitMs when neither has an
+   * event. With `receipts` it ACKs them first; on a lane or group with a rate limit it then leaves the claim to
+   * the next call, so an ACK never waits for the limit. Inside a transaction the new leases commit, or roll back
+   * uncounted, with that ACK, so drop the returned events if it does not commit.
+   */
+  async nextEvents(lane: LaneId, group: string, limit: number,
+                   { worker, receipts }: NextEventsOptions = {}): Promise<NextEvents> {
+    if (receipts?.length) eventUuids(receipts);
+    const rows = await this.rows<[...DeliveryRow, unknown, unknown, unknown, number, number | null]>(
+      'SELECT * FROM tammarpg.next_events($1::bigint,$2::text,$3::integer,$4::text,$5::uuid[])',
+      [laneParam(lane), consumerName(group), eventLimit(limit), worker === undefined ? null : consumerName(worker),
+        receipts ?? null]);
+    const [, , , , , , , , , , , acked, waitMs] = rows[0];
+    if (rows[0][0] === null) return { events: [], acked, waitMs };
+    frames.decode(rows as unknown as DeliveryRow[], 8);
+    return { events: rows.map(row => deliveredEvent(row as unknown as DeliveryRow)), acked, waitMs: null };
   }
 
   /** False means the lease ended and another attempt may run: roll back the handler's changes. */
