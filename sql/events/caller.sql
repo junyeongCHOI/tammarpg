@@ -1,15 +1,11 @@
 -- For applications that run the event functions on their own connections, without polling or pg_cron.
 
--- Milliseconds until the same claim has work: an event comes due, a retry delay ends, or a lease that
--- can still be retried runs out and its delay passes. A spent rate limit defers all of them to its next
--- window. NULL means nothing until a publish, redrive, registration, resume or higher limit.
--- Rows another transaction holds locked still count. Capped at the longest signed 32-bit timer.
-CREATE OR REPLACE FUNCTION tammarpg.event_wait_ms(p_lane bigint,p_name text,p_scheduled boolean DEFAULT false)
-RETURNS integer LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp
-SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
+-- event_wait_ms for one mode, or for both with p_scheduled NULL. Sorts are off for the reason in _leases_ended.
+CREATE OR REPLACE FUNCTION tammarpg._event_wait(p_lane bigint,p_name text,p_scheduled boolean) RETURNS integer
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp
+SET plan_cache_mode=force_generic_plan SET enable_seqscan=off SET enable_sort=off AS $$
 DECLARE g record; r record; t timestamptz:=clock_timestamp(); due timestamptz; retry timestamptz; resume_at timestamptz;
 BEGIN
-    IF p_scheduled IS NULL THEN RAISE invalid_parameter_value; END IF;
     SELECT c.*,l.quota_keys INTO STRICT g
     FROM tammarpg.lane l JOIN tammarpg.consumer_group c ON c.lane_id=l.lane_id
     WHERE l.lane_id=p_lane AND c.group_name=p_name;
@@ -17,15 +13,17 @@ BEGIN
     IF cardinality(g.quota_keys)>0 THEN resume_at:=tammarpg._quota_resume(p_lane,g.quota_keys,t); END IF;
     IF resume_at='infinity' THEN RETURN NULL; END IF;
     -- A ready event past its TTL is never claimed, so it must not wake anyone.
-    due:=least(
+    due:=(SELECT min(least(
         (SELECT d.visible_at FROM tammarpg.consumer_delivery d WHERE d.group_id=g.group_id AND d.state='ready'
-           AND d.scheduled=p_scheduled AND (d.expires_at IS NULL OR d.expires_at>t) ORDER BY d.visible_at LIMIT 1),
+           AND d.scheduled=m.late AND (d.expires_at IS NULL OR d.expires_at>t) ORDER BY d.visible_at LIMIT 1),
         (SELECT p.visible_at FROM tammarpg.consumer_pack p WHERE p.group_id=g.group_id AND p.state='ready'
-           AND p.scheduled=p_scheduled AND (p.expires_at IS NULL OR p.expires_at>t) ORDER BY p.visible_at LIMIT 1));
+           AND p.scheduled=m.late AND (p.expires_at IS NULL OR p.expires_at>t) ORDER BY p.visible_at LIMIT 1)))
+        FROM (VALUES (false),(true)) m(late) WHERE m.late=coalesce(p_scheduled,m.late));
     IF g.max_retries>0 THEN
         -- Delays grow from retry_delay, so no later deadline can beat a retry due before deadline+retry_delay.
         FOR r IN SELECT d.attempt,d.ack_due_at,d.expires_at FROM tammarpg.consumer_delivery d
-            WHERE d.group_id=g.group_id AND d.state='inflight' AND d.scheduled=p_scheduled ORDER BY d.ack_due_at
+            WHERE d.group_id BETWEEN g.group_id AND g.group_id AND d.state='inflight'
+              AND d.scheduled=coalesce(p_scheduled,d.scheduled) ORDER BY d.group_id,d.ack_due_at
         LOOP
             EXIT WHEN r.ack_due_at+g.retry_delay>=due;
             retry:=r.ack_due_at+tammarpg._consumer_retry(g.retry_delay,g.retry_max,r.attempt);
@@ -35,9 +33,10 @@ BEGIN
         END LOOP;
         -- A pack is always on its first attempt.
         due:=least(due,(SELECT p.ack_due_at+g.retry_delay FROM tammarpg.consumer_pack p
-            WHERE p.group_id=g.group_id AND p.state='inflight' AND p.scheduled=p_scheduled
+            WHERE p.group_id BETWEEN g.group_id AND g.group_id AND p.state='inflight'
+              AND p.scheduled=coalesce(p_scheduled,p.scheduled)
               AND (p.expires_at IS NULL OR p.expires_at>greatest(t,p.ack_due_at+g.retry_delay))
-            ORDER BY p.ack_due_at LIMIT 1));
+            ORDER BY p.group_id,p.ack_due_at LIMIT 1));
     END IF;
     IF due IS NULL THEN RETURN NULL; END IF;
     IF g.capacity IS NOT NULL THEN
@@ -46,6 +45,18 @@ BEGIN
         FROM tammarpg.consumer_budget b WHERE b.group_id=g.group_id;
     END IF;
     RETURN least(2147483647,greatest(0,ceil(extract(epoch FROM greatest(due,resume_at)-t)*1000)));
+END
+$$;
+
+-- Milliseconds until the same claim has work: an event comes due, a retry delay ends, or a lease that
+-- can still be retried runs out and its delay passes. A spent rate limit defers all of them to its next
+-- window. NULL means nothing until a publish, redrive, registration, resume or higher limit.
+-- Rows another transaction holds locked still count. Capped at the longest signed 32-bit timer.
+CREATE OR REPLACE FUNCTION tammarpg.event_wait_ms(p_lane bigint,p_name text,p_scheduled boolean DEFAULT false)
+RETURNS integer LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    IF p_scheduled IS NULL THEN RAISE invalid_parameter_value; END IF;
+    RETURN tammarpg._event_wait(p_lane,p_name,p_scheduled);
 END
 $$;
 
@@ -91,10 +102,7 @@ BEGIN
         FOR i IN 1..2 LOOP
             -- A claim that finds nothing ready still resolves ended leases, so skip it only without those.
             IF due[1+late::integer] IS NULL AND overdue IS NULL THEN
-                overdue:=EXISTS(SELECT FROM tammarpg.consumer_pack p WHERE p.state='inflight' AND p.group_id=g
-                        AND (p.group_id,p.ack_due_at)<=(g,t))
-                    OR EXISTS(SELECT FROM tammarpg.consumer_delivery d WHERE d.state='inflight' AND d.group_id=g
-                        AND (d.group_id,d.ack_due_at)<=(g,t));
+                overdue:=tammarpg._leases_ended(g,t);
             END IF;
             IF due[1+late::integer] IS NOT NULL OR overdue THEN
                 RETURN QUERY SELECT w.*,acked,NULL::integer
@@ -107,7 +115,7 @@ BEGIN
         END LOOP;
         IF total>0 THEN RETURN; END IF;
     END IF;
-    wait_ms:=least(tammarpg.event_wait_ms(p_lane,p_name,false),tammarpg.event_wait_ms(p_lane,p_name,true));
+    wait_ms:=tammarpg._event_wait(p_lane,p_name,NULL);
     RETURN NEXT;
 END
 $$;
@@ -136,6 +144,6 @@ BEGIN
         tammarpg.discard_events,tammarpg.maintain_events TO %s',p_role);
 END
 $$;
-REVOKE ALL ON FUNCTION tammarpg.event_wait_ms(bigint,text,boolean),
+REVOKE ALL ON FUNCTION tammarpg._event_wait(bigint,text,boolean),tammarpg.event_wait_ms(bigint,text,boolean),
     tammarpg.next_events(bigint,text,integer,text,uuid[]),tammarpg.maintain_events(integer,integer),
     tammarpg.grant_events(regrole) FROM PUBLIC;

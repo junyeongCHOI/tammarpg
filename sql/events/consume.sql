@@ -20,6 +20,20 @@ END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._quota_resume(bigint,text[],timestamptz) FROM PUBLIC;
 
+-- Whether a lease of the group has run out. One group's range sorted by the group first, with sorts off,
+-- keeps every plan off the indexes of all groups' deadlines, also one made while nothing was leased.
+CREATE OR REPLACE FUNCTION tammarpg._leases_ended(p_group bigint,t timestamptz) RETURNS boolean
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp
+SET plan_cache_mode=force_generic_plan SET enable_seqscan=off SET enable_sort=off AS $$
+BEGIN
+    RETURN (SELECT true FROM tammarpg.consumer_pack p WHERE p.state='inflight' AND p.group_id BETWEEN p_group AND p_group
+            AND (p.group_id,p.ack_due_at)<=(p_group,t) ORDER BY p.group_id,p.ack_due_at LIMIT 1) IS NOT NULL
+        OR (SELECT true FROM tammarpg.consumer_delivery d WHERE d.state='inflight' AND d.group_id BETWEEN p_group AND p_group
+            AND (d.group_id,d.ack_due_at)<=(p_group,t) ORDER BY d.group_id,d.ack_due_at LIMIT 1) IS NOT NULL;
+END
+$$;
+REVOKE ALL ON FUNCTION tammarpg._leases_ended(bigint,timestamptz) FROM PUBLIC;
+
 -- Claims and quota reservations roll back together.
 -- A plan cached while the tables were nearly empty must still suit a backlog. Without sequential scans,
 -- ctid updates stay TID scans; OFFSET 0 keeps each lookup by key; "+0", "||''" and uuid_send(), which
@@ -92,12 +106,7 @@ BEGIN
               AND c.visible_at<=t AND (c.expires_at IS NULL OR c.expires_at>t)
             ORDER BY c.visible_at LIMIT 1
         ) p ON true;
-        IF oldest IS NULL AND (checked OR NOT (EXISTS(SELECT FROM tammarpg.consumer_pack c
-                WHERE c.state='inflight' AND c.group_id=g.group_id AND (c.group_id,c.ack_due_at)<=(g.group_id,t))
-            OR EXISTS(SELECT FROM tammarpg.consumer_delivery d
-                WHERE d.state='inflight' AND d.group_id=g.group_id AND (d.group_id,d.ack_due_at)<=(g.group_id,t)))) THEN
-            RETURN;
-        END IF;
+        IF oldest IS NULL AND (checked OR NOT tammarpg._leases_ended(g.group_id,t)) THEN RETURN; END IF;
         IF NOT locked THEN
             IF g.capacity IS NOT NULL AND EXISTS(SELECT FROM tammarpg.consumer_budget cb WHERE cb.group_id=g.group_id
                 AND (cb.hold_until>t OR (cb.used>=g.capacity AND cb.window_start+make_interval(secs=>g.window_seconds)>t))) THEN
@@ -178,11 +187,7 @@ BEGIN
         END IF;
         EXIT WHEN wanted>0;
         -- An empty poll can resolve timeouts without waiting for cron.
-        IF checked THEN RETURN; END IF;
-        IF NOT EXISTS(SELECT FROM tammarpg.consumer_pack c WHERE c.state='inflight' AND c.group_id=g.group_id
-            AND (c.group_id,c.ack_due_at)<=(g.group_id,t))
-          AND NOT EXISTS(SELECT FROM tammarpg.consumer_delivery d WHERE d.state='inflight' AND d.group_id=g.group_id
-            AND (d.group_id,d.ack_due_at)<=(g.group_id,t)) THEN RETURN; END IF;
+        IF checked OR NOT tammarpg._leases_ended(g.group_id,t) THEN RETURN; END IF;
         PERFORM tammarpg._consumer_timeouts(g.group_id,least(1000,greatest(32,p_limit)));
         checked:=true;
     END LOOP;

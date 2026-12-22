@@ -70,6 +70,40 @@ after(async () => {
   await root.end()
 })
 
+test("an idle group's calls read only its own leases", { skip }, async () => {
+  const lease = async count => {
+    const id = await lane({ work: "p_max_retries=>3,p_ack_timeout=>'1 hour'" })
+    for (let i = 0; i < count; i += 1000) {
+      const size = Math.min(1000, count - i)
+      await publish(id, ids(size), { types: Array.from({ length: size }, (_, j) => `t${j % 2}`) })
+      if (count > 1000) await publish(id, ids(960))
+    }
+    while ((await claim(id, 'work', 1000)).length);
+    return id
+  }
+  await assert.rejects(rows("SELECT tammarpg.event_wait_ms($1,'work',NULL)", [await lane()]), { code: '22023' })
+  // First with statistics from a nearly empty database, then with new ones.
+  const idle = await lease(1)
+  await publish(idle, ids(64))
+  await claim(idle, 'work', 64)
+  await db.query('VACUUM ANALYZE tammarpg.consumer_delivery,tammarpg.consumer_pack')
+  const [busy] = [await lease(6000), await lease(6000)]
+  for (const statistics of ['old', 'new']) {
+    if (statistics === 'new') await db.query('ANALYZE tammarpg.consumer_delivery,tammarpg.consumer_pack')
+    const on = await connect(database)
+    await on.query('BEGIN')
+    // While any database on the server has a transaction open, a claim also passes the index entries of finished events.
+    for (const [sql, id, most] of [["event_wait_ms($1,'work')", idle, 30], ["consume_events_wire($1,'work')", idle, 30],
+      ["next_events($1,'work')", idle, 50], ["next_events($1,'work')", busy, 400]]) {
+      let pages = Infinity
+      // The first call also plans.
+      for (let i = 0; i < 2; i++) pages = Math.min(pages, await pagesOf(on, `SELECT * FROM tammarpg.${sql}`, [id]))
+      assert.ok(pages < most, `${sql}, ${statistics} statistics: ${pages} pages`)
+    }
+    await on.query('ROLLBACK')
+  }
+})
+
 test('ready lanes are looked up by key after many lanes appear', { skip }, async () => {
   for (let i = 0; i < 8; i++) await publish(await lane({ turns: '' }), ids(1))
   await db.query('VACUUM ANALYZE tammarpg.lane,tammarpg.consumer_group,tammarpg.consumer_delivery,tammarpg.consumer_pack')
