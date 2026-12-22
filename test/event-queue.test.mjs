@@ -20,12 +20,15 @@ const database = `tammarpg_events_${suffix}`
 const owner = `tammarpg_owner_${suffix}`
 const app = `tammarpg_App_${suffix}` // Upper case, so every statement must quote it.
 
-// Bun runs these tests on Bun.sql, Node.js on pg behind the same unsafe() and begin().
+// Bun runs these tests on Bun.sql, Node.js on pg behind the same template tag, unsafe() and begin().
 function connect(role, max = 2) {
   if (bun) return new Bun.SQL({ adapter: 'postgres', database, max, connection: { role } })
   const pool = new pg.Pool({ database, max, options: `-c role=${role}` })
-  const handle = client => ({ unsafe: (text, values) => client.query(text, values).then(({ rows }) => rows) })
-  return { ...handle(pool), end: () => pool.end(), async begin(run) {
+  const handle = client => {
+    const unsafe = (text, values) => client.query(text, values).then(({ rows }) => rows)
+    return Object.assign((parts, ...values) => unsafe(parts.reduce((text, part, i) => `${text}$${i}${part}`), values), { unsafe })
+  }
+  return Object.assign(handle(pool), { end: () => pool.end(), async begin(run) {
     const client = await pool.connect()
     try {
       await client.query('BEGIN')
@@ -38,7 +41,7 @@ function connect(role, max = 2) {
     } finally {
       client.release()
     }
-  } }
+  } })
 }
 
 const first = async (sql, text, values = []) => Object.values((await sql.unsafe(text, values))[0])[0]
@@ -245,6 +248,57 @@ test('eventWaitMs waits for the next window of a spent rate limit', { skip }, as
   await setup.unsafe("SELECT tammarpg.set_group_rate('shared',2,make_interval(secs=>$1::integer))", [windowSeconds])
   assert.equal(await queue.eventWaitMs(shared, 'work'), 0)
   assert.equal((await queue.consumeEvents(shared, 'work', 10)).length, 1)
+
+  // One claim prepays a block of permits, which a lane with a second key or its own credits cannot spend.
+  await setup.unsafe("SELECT tammarpg.create_group('prepaid',160,make_interval(secs=>$1::integer))", [windowSeconds])
+  await setup.unsafe("SELECT tammarpg.configure_group_scale('prepaid',10)", [])
+  const [single, double, scaled] = [await lane(), await lane(), await lane()]
+  for (const id of [single, scaled]) await setup.unsafe("SELECT tammarpg.attach_group($1::bigint,'prepaid')", [id])
+  await setup.unsafe("SELECT tammarpg.set_lane_groups($1::bigint,ARRAY['prepaid','shared'])", [double])
+  for (const id of [single, double]) await queue.publishEvent(id, event('one'))
+  assert.equal((await queue.consumeEvents(single, 'work', 1)).length, 1)
+  assert.equal(await first(setup, "SELECT sum(remaining)::integer FROM tammarpg.group_credit WHERE group_key='prepaid'"), 9)
+  assert.equal(await queue.eventWaitMs(double, 'work'), 2 ** 31 - 1)
+  assert.deepEqual(await queue.consumeEvents(double, 'work', 1), [])
+  await setup.unsafe('SELECT tammarpg.configure_scale($1::bigint,1)', [scaled])
+  for (let i = 0; i <= 150; i++) await queue.publishEvent(scaled, event('many'))
+  assert.equal((await queue.consumeEvents(scaled, 'work', 1000)).length, 150)
+  assert.equal(await queue.eventWaitMs(scaled, 'work'), 2 ** 31 - 1)
+  assert.deepEqual(await queue.consumeEvents(scaled, 'work', 1), [])
+  await queue.publishEvent(single, event('two'))
+  assert.equal(await queue.eventWaitMs(single, 'work'), 0)
+  assert.equal((await queue.consumeEvents(single, 'work', 1)).length, 1)
+})
+
+test('the README consumer outlives a failing handler', { skip }, async () => {
+  const [code, ...translated] = ['', '.ko', '.ja', '.zh-CN'].map(language => {
+    const text = readFileSync(new URL(`../README${language}.md`, import.meta.url), 'utf8')
+    return text.match(/```js\n(import \{ sql \} from 'bun'\n[^]*?)```/)[1].replace(/ +\/\/ .*/g, '')
+  })
+  for (const other of translated) assert.equal(other, code)
+
+  await setup.unsafe('CREATE TABLE public.orders(id integer PRIMARY KEY,billed boolean NOT NULL DEFAULT false)', [])
+  await setup.unsafe(`GRANT SELECT,INSERT,UPDATE ON public.orders TO "${app}"`, [])
+  await setup.unsafe('INSERT INTO tammarpg.lane(lane_id) VALUES(42)', [])
+  await queue.createConsumerGroup(42, 'billing', { maxRetries: 1, retryDelayMs: 50 })
+  await sql.unsafe('INSERT INTO public.orders(id) VALUES(8),(9)', [])
+  const bad = event('not a number')
+  for (const item of [bad, event('8'), event('9', { scheduledAt: new Date(Date.now() + 400) })]) await queue.publishEvent(42, item)
+
+  // Only the first run is started here; the retry and the scheduled event rely on its timer.
+  const AsyncFunction = (async () => {}).constructor
+  const { run, stop } = await new AsyncFunction('sql', 'EventQueue', 'uuidv7',
+    `${code.replace(/^import .*\n/gm, '')}\nreturn { run, stop: () => clearTimeout(timer) }`)(sql, EventQueue, uuidv7)
+  try {
+    await run()
+    await sleep(1000)
+    assert.equal(await first(sql, 'SELECT string_agg(id::text,$1::text ORDER BY id) FROM public.orders WHERE billed', [',']), '7,8,9')
+    const dead = await queue.deadLetters(42, 'billing')
+    assert.deepEqual(dead.map(x => [x.eventId, x.attempt]), [[bad.eventId, 2]])
+    assert.match(dead[0].reason, /not a number/)
+  } finally {
+    stop()
+  }
 })
 
 test('maintenance removes finished events and old IDs but keeps dead letters', { skip }, async () => {

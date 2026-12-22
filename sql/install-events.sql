@@ -3363,11 +3363,13 @@ BEGIN
             THEN g.window_seconds ELSE 0 END)) INTO STRICT due
         FROM tammarpg.consumer_budget b WHERE b.group_id=g.group_id;
     END IF;
-    -- Prepaid credits outlast the shared window's count, so any that remain leave the claim to decide.
+    -- Prepaid credits outlast the shared window's count, so any this lane can spend leave the claim to
+    -- decide. As in _scale_take, group credits serve only a single-key lane without its own credit rows.
     IF cardinality(g.quota_keys)>0
        AND NOT EXISTS(SELECT FROM tammarpg.scale_credit s WHERE s.lane_id=p_lane AND s.remaining>0 AND s.valid_until>t)
-       AND NOT EXISTS(SELECT FROM tammarpg.group_credit s WHERE s.group_key=ANY(g.quota_keys)
-           AND s.remaining>0 AND s.valid_until>t) THEN
+       AND (cardinality(g.quota_keys)>1 OR EXISTS(SELECT FROM tammarpg.scale_credit s WHERE s.lane_id=p_lane)
+           OR NOT EXISTS(SELECT FROM tammarpg.group_credit s WHERE s.group_key=ANY(g.quota_keys)
+               AND s.remaining>0 AND s.valid_until>t)) THEN
         SELECT greatest(due,max(q.group_hold_until) FILTER (WHERE q.capacity<9223372036854775807),
             max(q.window_start+make_interval(secs=>CASE WHEN q.used>=q.capacity THEN q.window_seconds ELSE 0 END)))
         INTO due FROM tammarpg.quota q WHERE q.quota_key=ANY(g.quota_keys);

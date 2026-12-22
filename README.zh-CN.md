@@ -110,7 +110,7 @@ await queue.publishEvent(lane, {
 
 `EventQueue` 在应用已有的连接（例如 `Bun.sql`）上执行消费组函数。它不创建连接池，不启动定时器，也不加载 `pg`。在事务中调用时，发布和确认会与应用自身的写入一起提交或回滚。事务隔离级别必须是 PostgreSQL 默认的 `READ COMMITTED`。
 
-```ts
+```js
 import { sql } from 'bun'
 import { EventQueue, uuidv7 } from 'tammarpg/event-queue'
 
@@ -120,20 +120,28 @@ await sql.begin(async tx => {
 })
 
 const queue = new EventQueue(sql)
-let timer: Timer | undefined
+let timer
 async function run() {   // 发布提交后也要调用
   clearTimeout(timer)
-  const waits: number[] = []
-  for (const scheduled of [false, true]) {
-    for (const event of await queue.consumeEvents(42, 'billing', 10, { scheduled })) {
-      await sql.begin(async tx => {
-        await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
-        if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
-      })
+  let wait = 5_000   // 数据库出错后的等待时间
+  try {
+    for (const scheduled of [false, true]) {
+      for (const event of await queue.consumeEvents(42, 'billing', 10, { scheduled })) {
+        try {
+          await sql.begin(async tx => {
+            await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
+            if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
+          })
+        } catch (error) {
+          await queue.failEvent(42, 'billing', event.receipt, String(error).slice(0, 500))
+        }
+      }
     }
-    waits.push(await queue.eventWaitMs(42, 'billing', scheduled) ?? Infinity)
+    const waits = [await queue.eventWaitMs(42, 'billing'), await queue.eventWaitMs(42, 'billing', true)]
+    wait = Math.min(...waits.map(ms => ms ?? Infinity))
+  } catch (error) {
+    console.error(error)
   }
-  const wait = Math.min(...waits)
   if (wait < Infinity) timer = setTimeout(run, Math.max(100, wait))
 }
 ```

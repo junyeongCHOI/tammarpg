@@ -110,7 +110,7 @@ await queue.publishEvent(lane, {
 
 `EventQueue`는 `Bun.sql`처럼 이미 쓰고 있는 연결에서 소비자 그룹 함수를 실행합니다. 연결 풀을 만들지 않고 타이머도 돌리지 않으며 `pg`를 불러오지 않습니다. 트랜잭션 안에서 부르면 발행과 완료 기록이 애플리케이션의 변경과 함께 커밋되거나 롤백됩니다. 트랜잭션 격리 수준은 PostgreSQL 기본값인 `READ COMMITTED`여야 합니다.
 
-```ts
+```js
 import { sql } from 'bun'
 import { EventQueue, uuidv7 } from 'tammarpg/event-queue'
 
@@ -120,20 +120,28 @@ await sql.begin(async tx => {
 })
 
 const queue = new EventQueue(sql)
-let timer: Timer | undefined
+let timer
 async function run() {   // 발행을 커밋한 뒤에도 호출
   clearTimeout(timer)
-  const waits: number[] = []
-  for (const scheduled of [false, true]) {
-    for (const event of await queue.consumeEvents(42, 'billing', 10, { scheduled })) {
-      await sql.begin(async tx => {
-        await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
-        if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
-      })
+  let wait = 5_000   // DB 오류가 났을 때 쉬는 시간
+  try {
+    for (const scheduled of [false, true]) {
+      for (const event of await queue.consumeEvents(42, 'billing', 10, { scheduled })) {
+        try {
+          await sql.begin(async tx => {
+            await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
+            if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
+          })
+        } catch (error) {
+          await queue.failEvent(42, 'billing', event.receipt, String(error).slice(0, 500))
+        }
+      }
     }
-    waits.push(await queue.eventWaitMs(42, 'billing', scheduled) ?? Infinity)
+    const waits = [await queue.eventWaitMs(42, 'billing'), await queue.eventWaitMs(42, 'billing', true)]
+    wait = Math.min(...waits.map(ms => ms ?? Infinity))
+  } catch (error) {
+    console.error(error)
   }
-  const wait = Math.min(...waits)
   if (wait < Infinity) timer = setTimeout(run, Math.max(100, wait))
 }
 ```

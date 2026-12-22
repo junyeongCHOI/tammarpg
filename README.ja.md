@@ -110,7 +110,7 @@ await queue.publishEvent(lane, {
 
 `EventQueue` は、`Bun.sql` など既存の接続でコンシューマーグループの関数を実行します。接続プールもタイマーも作らず、`pg` も読み込みません。トランザクション内で呼び出すと、発行と完了の記録はアプリケーションの変更と一緒にコミットまたはロールバックされます。トランザクション分離レベルは PostgreSQL の既定値である `READ COMMITTED` にしてください。
 
-```ts
+```js
 import { sql } from 'bun'
 import { EventQueue, uuidv7 } from 'tammarpg/event-queue'
 
@@ -120,20 +120,28 @@ await sql.begin(async tx => {
 })
 
 const queue = new EventQueue(sql)
-let timer: Timer | undefined
+let timer
 async function run() {   // 発行のコミット後にも呼び出す
   clearTimeout(timer)
-  const waits: number[] = []
-  for (const scheduled of [false, true]) {
-    for (const event of await queue.consumeEvents(42, 'billing', 10, { scheduled })) {
-      await sql.begin(async tx => {
-        await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
-        if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
-      })
+  let wait = 5_000   // データベースエラー後の待ち時間
+  try {
+    for (const scheduled of [false, true]) {
+      for (const event of await queue.consumeEvents(42, 'billing', 10, { scheduled })) {
+        try {
+          await sql.begin(async tx => {
+            await tx`UPDATE orders SET billed = true WHERE id = ${event.payload.toString()}`
+            if (!await new EventQueue(tx).ackEvent(42, 'billing', event.receipt)) throw new Error('lease ended')
+          })
+        } catch (error) {
+          await queue.failEvent(42, 'billing', event.receipt, String(error).slice(0, 500))
+        }
+      }
     }
-    waits.push(await queue.eventWaitMs(42, 'billing', scheduled) ?? Infinity)
+    const waits = [await queue.eventWaitMs(42, 'billing'), await queue.eventWaitMs(42, 'billing', true)]
+    wait = Math.min(...waits.map(ms => ms ?? Infinity))
+  } catch (error) {
+    console.error(error)
   }
-  const wait = Math.min(...waits)
   if (wait < Infinity) timer = setTimeout(run, Math.max(100, wait))
 }
 ```
