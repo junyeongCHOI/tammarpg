@@ -1,13 +1,13 @@
 -- Measure retries from failure or deadline, regardless of scheduler lag.
-CREATE FUNCTION tammarpg._consumer_retry(p_delay interval,p_ceiling interval,p_attempt integer)
+CREATE OR REPLACE FUNCTION tammarpg._consumer_retry(p_delay interval,p_ceiling interval,p_attempt integer)
 RETURNS interval LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
     SELECT pg_catalog.make_interval(secs=>least(extract(epoch FROM p_ceiling)::float8,
         extract(epoch FROM p_delay)::float8*pg_catalog.power(2::float8,least(40,p_attempt-1))))
 $$;
 
-CREATE FUNCTION tammarpg.fail_events(p_lane bigint,p_name text,p_receipts uuid[],p_error text)
+CREATE OR REPLACE FUNCTION tammarpg.fail_events(p_lane bigint,p_name text,p_receipts uuid[],p_error text)
 RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp
-SET TimeZone='UTC' SET plan_cache_mode=force_generic_plan AS $$
+SET TimeZone='UTC' SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
 DECLARE g tammarpg.consumer_group%ROWTYPE; n integer;
 BEGIN
     IF p_error IS NULL OR octet_length(p_error) NOT BETWEEN 1 AND 2048 OR p_receipts IS NULL
@@ -21,8 +21,8 @@ BEGIN
     END IF;
     WITH locked AS MATERIALIZED (
         SELECT d.ctid AS pos,d.ack_due_at,d.attempt,d.expires_at FROM tammarpg.consumer_delivery d
-        WHERE d.group_id=g.group_id AND d.receipt=ANY(p_receipts) AND d.state='inflight'
-        ORDER BY d.event_id FOR UPDATE
+        WHERE d.receipt=ANY(p_receipts) AND d.group_id+0=g.group_id AND d.state||''='inflight'
+        ORDER BY uuid_send(d.event_id) FOR UPDATE
     ), checked AS MATERIALIZED (
         SELECT r.*,clock_timestamp() AS t FROM locked r
     ), decisions AS MATERIALIZED (
@@ -39,8 +39,8 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION tammarpg._consumer_timeouts(p_group bigint,p_limit integer) RETURNS integer
-LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' AS $$
+CREATE OR REPLACE FUNCTION tammarpg._consumer_timeouts(p_group bigint,p_limit integer) RETURNS integer
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' SET enable_seqscan=off AS $$
 DECLARE t timestamptz:=clock_timestamp(); n integer;
 BEGIN
     PERFORM tammarpg._expand_overdue(p_group,p_limit);
@@ -69,13 +69,13 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION tammarpg.consumer_dead_letters_wire(p_lane bigint,p_name text,p_limit integer DEFAULT 100)
+CREATE OR REPLACE FUNCTION tammarpg.consumer_dead_letters_wire(p_lane bigint,p_name text,p_limit integer DEFAULT 100)
 RETURNS TABLE(event_id uuid,event_type text,payload bytea,attempt integer,reason text,
     failed_at timestamptz,worker text,scheduled_at timestamptz,expires_at timestamptz,
     frame_id bigint,frame_index integer,frame_data bytea)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET TimeZone='UTC'
 -- Prefer the grouped date-and-ID order over sorting rows from the global maintenance indexes.
-SET enable_incremental_sort=off AS $$
+SET enable_incremental_sort=off SET enable_seqscan=off AS $$
 DECLARE g tammarpg.consumer_group%ROWTYPE; t timestamptz:=clock_timestamp();
 BEGIN
     IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 1000 THEN RAISE invalid_parameter_value; END IF;
@@ -106,7 +106,7 @@ BEGIN
             WHERE b.group_id=g.group_id AND b.state='inflight' AND (b.group_id,b.ack_due_at)<=(g.group_id,t)
               AND (g.max_retries=0 OR b.expires_at<=greatest(t,b.ack_due_at+g.retry_delay))
             ORDER BY b.ack_due_at,b.min_event_id LIMIT p_limit
-        ) p JOIN tammarpg.shared_pack s ON s.pack_id=p.pack_id
+        ) p CROSS JOIN LATERAL (SELECT * FROM tammarpg.shared_pack q WHERE q.pack_id=p.pack_id OFFSET 0) s
         CROSS JOIN LATERAL unnest(s.event_ids) x(id)
         UNION ALL
         SELECT x.id,0,'expired',p.expires_at,NULL
@@ -116,7 +116,7 @@ BEGIN
             WHERE g.required AND b.group_id=g.group_id AND b.state='ready' AND b.expires_at IS NOT NULL
               AND (b.group_id,b.expires_at)<=(g.group_id,t)
             ORDER BY b.expires_at,b.min_event_id LIMIT p_limit
-        ) p JOIN tammarpg.shared_pack s ON s.pack_id=p.pack_id
+        ) p CROSS JOIN LATERAL (SELECT * FROM tammarpg.shared_pack q WHERE q.pack_id=p.pack_id OFFSET 0) s
         CROSS JOIN LATERAL unnest(s.event_ids) x(id)
     ), page AS MATERIALIZED (
         SELECT f.* FROM failed f ORDER BY f.failed_at,f.event_id LIMIT p_limit
@@ -127,14 +127,14 @@ BEGIN
            CASE WHEN e.frame_index IS NOT NULL AND
                 row_number() OVER (PARTITION BY e.pack_id ORDER BY f.failed_at,f.event_id)=1
              THEN (SELECT z.data FROM tammarpg.shared_frame z WHERE z.frame_id=e.pack_id) END
-    FROM page f JOIN tammarpg.shared_event e ON e.event_id=f.event_id
+    FROM page f CROSS JOIN LATERAL (SELECT * FROM tammarpg.shared_event q WHERE q.event_id=f.event_id OFFSET 0) e
     ORDER BY f.failed_at,f.event_id;
 END
 $$;
 
 REVOKE ALL ON FUNCTION tammarpg.consumer_dead_letters_wire(bigint,text,integer) FROM PUBLIC;
 
-CREATE FUNCTION tammarpg.consumer_dead_letters(p_lane bigint,p_name text,p_limit integer DEFAULT 100)
+CREATE OR REPLACE FUNCTION tammarpg.consumer_dead_letters(p_lane bigint,p_name text,p_limit integer DEFAULT 100)
 RETURNS TABLE(event_id uuid,event_type text,payload bytea,attempt integer,reason text,
     failed_at timestamptz,worker text,scheduled_at timestamptz,expires_at timestamptz)
 LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
@@ -144,8 +144,8 @@ LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 $$;
 
 -- Redrive one subscription without extending the original TTL.
-CREATE FUNCTION tammarpg._resolve_delivery(p_lane bigint,p_name text,p_ids uuid[],p_replay boolean)
-RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' AS $$
+CREATE OR REPLACE FUNCTION tammarpg._resolve_delivery(p_lane bigint,p_name text,p_ids uuid[],p_replay boolean)
+RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' SET enable_seqscan=off AS $$
 DECLARE g tammarpg.consumer_group%ROWTYPE; n integer; b record; cutoff timestamptz;
 BEGIN
     IF p_ids IS NULL OR cardinality(p_ids) NOT BETWEEN 1 AND 1000 OR array_ndims(p_ids)<>1
@@ -181,11 +181,11 @@ BEGIN
     RETURN n;
 END
 $$;
-CREATE FUNCTION tammarpg.redrive_events(p_lane bigint,p_name text,p_ids uuid[])
+CREATE OR REPLACE FUNCTION tammarpg.redrive_events(p_lane bigint,p_name text,p_ids uuid[])
 RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
     SELECT tammarpg._resolve_delivery(p_lane,p_name,p_ids,true)
 $$;
-CREATE FUNCTION tammarpg.discard_events(p_lane bigint,p_name text,p_ids uuid[])
+CREATE OR REPLACE FUNCTION tammarpg.discard_events(p_lane bigint,p_name text,p_ids uuid[])
 RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
     SELECT tammarpg._resolve_delivery(p_lane,p_name,p_ids,false)
 $$;
@@ -196,7 +196,7 @@ REVOKE ALL ON FUNCTION tammarpg._consumer_retry(interval,interval,integer),tamma
     tammarpg.discard_events(bigint,text,uuid[]) FROM PUBLIC;
 
 -- Purge closed UUIDs independently of delivery cleanup.
-CREATE FUNCTION tammarpg._purge_consumer_history(p_limit integer,p_hours integer)
+CREATE OR REPLACE FUNCTION tammarpg._purge_consumer_history(p_limit integer,p_hours integer)
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE t timestamptz:=clock_timestamp(); n integer; packed uuid[]; m integer;
 BEGIN
@@ -236,8 +236,8 @@ REVOKE ALL ON FUNCTION tammarpg._purge_consumer_history(integer,integer) FROM PU
 
 -- Concurrent subscription splits can both observe the other subscription.
 -- Scan a bounded number of lists per slice and resume after the last one.
-CREATE FUNCTION tammarpg._sweep_orphan_consumer_packs(p_limit integer) RETURNS integer
-LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+CREATE OR REPLACE FUNCTION tammarpg._sweep_orphan_consumer_packs(p_limit integer) RETURNS integer
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET enable_seqscan=off AS $$
 DECLARE last_pack bigint; next_pack bigint; scanned integer; batch_size integer:=least(p_limit,1000);
 BEGIN
     IF NOT pg_try_advisory_xact_lock(170525,111) THEN RETURN 0; END IF;
@@ -246,8 +246,8 @@ BEGIN
         SELECT s.pack_id FROM tammarpg.shared_pack s
         WHERE s.pack_id>coalesce(last_pack,0) ORDER BY s.pack_id LIMIT batch_size
     ), orphaned AS MATERIALIZED (
-        SELECT s.ctid AS pos FROM candidates k JOIN tammarpg.shared_pack s USING (pack_id)
-        WHERE NOT EXISTS (SELECT FROM tammarpg.consumer_pack c WHERE c.pack_id=s.pack_id)
+        SELECT s.ctid AS pos FROM tammarpg.shared_pack s WHERE s.pack_id=ANY(ARRAY(SELECT pack_id FROM candidates))
+          AND NOT EXISTS (SELECT FROM tammarpg.consumer_pack c WHERE c.pack_id=s.pack_id OFFSET 0)
         FOR UPDATE OF s SKIP LOCKED
     ), removed AS (
         DELETE FROM tammarpg.shared_pack s USING orphaned o WHERE s.ctid=o.pos
@@ -265,8 +265,8 @@ $$;
 REVOKE ALL ON FUNCTION tammarpg._sweep_orphan_consumer_packs(integer) FROM PUBLIC;
 
 -- Unresolved dead letters still pin the original.
-CREATE FUNCTION tammarpg._maintain_consumer_events(p_limit integer,p_hours integer)
-RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' AS $$
+CREATE OR REPLACE FUNCTION tammarpg._maintain_consumer_events(p_limit integer,p_hours integer)
+RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' SET enable_seqscan=off AS $$
 DECLARE
     t timestamptz:=clock_timestamp();
     ids uuid[]; packed_ids uuid[]; expired_ids uuid[]; packs bigint[]; intact_packs bigint[]; b record; expanded integer:=0;
@@ -332,15 +332,16 @@ BEGIN
         -- Recheck surviving packs in a new statement after DELETE.
         WITH retired AS (
             DELETE FROM tammarpg.shared_pack s WHERE s.pack_id=ANY(packs) AND NOT EXISTS
-                (SELECT FROM tammarpg.consumer_pack c WHERE c.pack_id=s.pack_id)
+                (SELECT FROM tammarpg.consumer_pack c WHERE c.pack_id=s.pack_id OFFSET 0)
             RETURNING s.pack_id,s.event_ids,s.frame_type
         ), intact AS (
             -- A split subscriber can still hold any member. Check it in the same snapshot.
             INSERT INTO tammarpg.closed_frame(frame_id,closed_at,event_ids)
             SELECT r.pack_id,t,r.event_ids FROM retired r
-            JOIN tammarpg.shared_frame f ON f.frame_id=r.pack_id AND f.remaining=cardinality(r.event_ids)
+            CROSS JOIN LATERAL (SELECT FROM tammarpg.shared_frame q WHERE q.frame_id=r.pack_id
+                AND q.remaining=cardinality(r.event_ids) OFFSET 0) f
             WHERE r.frame_type IS NOT NULL AND NOT EXISTS
-                (SELECT FROM tammarpg.consumer_delivery d WHERE d.event_id=ANY(r.event_ids))
+                (SELECT FROM tammarpg.consumer_delivery d WHERE d.event_id=ANY(r.event_ids) OFFSET 0)
             RETURNING frame_id
         ), released AS (
             DELETE FROM tammarpg.shared_frame f USING intact i WHERE f.frame_id=i.frame_id
@@ -356,9 +357,10 @@ BEGIN
         WITH closed AS (
             UPDATE tammarpg.shared_event e SET payload=NULL,closed_at=t
             WHERE e.event_id=ANY(ids) AND e.closed_at IS NULL AND NOT EXISTS
-              (SELECT FROM tammarpg.consumer_delivery d WHERE d.event_id=e.event_id)
+              (SELECT FROM tammarpg.consumer_delivery d WHERE d.event_id=e.event_id OFFSET 0)
               AND (intact_packs IS NULL OR e.pack_id IS NULL OR e.pack_id<>ALL(intact_packs))
-              AND (whole_packs OR e.pack_id IS NULL OR NOT EXISTS(SELECT FROM tammarpg.consumer_pack c WHERE c.pack_id=e.pack_id))
+              AND (whole_packs OR e.pack_id IS NULL OR NOT EXISTS(SELECT FROM tammarpg.consumer_pack c
+                  WHERE c.pack_id=e.pack_id OFFSET 0))
             RETURNING e.pack_id,e.frame_index
         ), delta AS MATERIALIZED (
             SELECT pack_id,count(*)::integer AS n,bit_or(1::bigint << frame_index::integer) AS mask
@@ -370,20 +372,21 @@ BEGIN
         )
         DELETE FROM tammarpg.shared_frame f USING delta d WHERE f.frame_id=d.pack_id AND f.remaining=d.n;
     END IF;
-    PERFORM tammarpg._sweep_orphan_consumer_packs(p_limit);
     IF p_hours>0 THEN
         m:=tammarpg._purge_consumer_history(p_limit,p_hours);
         n:=n+m;
     END IF;
+    -- Leftovers are rare and the check reads up to 1000 packs, so it waits for an idle slice.
+    IF n=0 THEN PERFORM tammarpg._sweep_orphan_consumer_packs(p_limit); END IF;
     RETURN n;
 END
 $$;
 -- Never purges history, so the deduplication window stays intact.
-CREATE FUNCTION tammarpg.maintain_consumer_events(p_limit integer DEFAULT 5000)
+CREATE OR REPLACE FUNCTION tammarpg.maintain_consumer_events(p_limit integer DEFAULT 5000)
 RETURNS integer LANGUAGE sql SET search_path=pg_catalog,pg_temp AS $$
     SELECT tammarpg._maintain_consumer_events(p_limit,0)
 $$;
-CREATE PROCEDURE tammarpg.run_consumer_maintenance(p_history_hours integer DEFAULT 24)
+CREATE OR REPLACE PROCEDURE tammarpg.run_consumer_maintenance(p_history_hours integer DEFAULT 24)
 LANGUAGE plpgsql AS $$
 DECLARE stop_at timestamptz:=clock_timestamp()+interval '8 seconds'; n integer;
 BEGIN

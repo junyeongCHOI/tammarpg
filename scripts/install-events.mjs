@@ -15,8 +15,8 @@ const save = `SELECT set_config('tammarpg.search_path',current_setting('search_p
 const restore = `SELECT set_config('search_path',current_setting('tammarpg.search_path'),true),
     set_config('TimeZone',current_setting('tammarpg.timezone'),true);`
 
-export function render() {
-  const vars = new Map([['events', 'true']])
+export function render(events = true) {
+  const vars = new Map([['events', String(events)]])
   const include = path => {
     const active = [true]
     const out = []

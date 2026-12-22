@@ -22,6 +22,7 @@ REVOKE ALL ON SCHEMA tammarpg FROM PUBLIC;
 \else
   \ir leases.sql
   \ir batches/text.sql
+  \ir batches/jobs.sql
   \ir batches/blocks.sql
   \ir batches/schedule.sql
   \ir batches/shards.sql

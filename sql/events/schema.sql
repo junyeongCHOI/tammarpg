@@ -54,7 +54,7 @@ CREATE TABLE tammarpg.shared_event (
     frame_index smallint,
     CHECK (CASE WHEN frame_index IS NULL THEN (payload IS NULL)=(closed_at IS NOT NULL)
                 ELSE pack_id IS NOT NULL AND payload IS NULL END)
-);
+) WITH (toast_tuple_target=8160); -- A body that fits a page skips the TOAST table and its index.
 ALTER TABLE tammarpg.shared_event ALTER COLUMN payload SET STORAGE EXTERNAL;
 CREATE INDEX shared_closed ON tammarpg.shared_event(closed_at) WHERE closed_at IS NOT NULL;
 
@@ -412,41 +412,6 @@ BEGIN
 END
 $$;
 
--- An ACK replay counts valid members once without rebuilding settled rows.
-CREATE FUNCTION tammarpg._resolve_tickets(p_group bigint,p_receipts uuid[],p_ack boolean) RETURNS integer
-LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
-DECLARE b record; n integer:=0;
-BEGIN
-    FOR b IN
-        WITH requested AS (
-            SELECT left(x.receipt::text,33) COLLATE "C" AS ticket,
-                   array_agg(DISTINCT right(x.receipt::text,3) COLLATE "C" ORDER BY right(x.receipt::text,3) COLLATE "C") AS members
-            FROM unnest(p_receipts) x(receipt)
-            WHERE get_byte(uuid_send(x.receipt),6)>>4=8 AND right(x.receipt::text,3)<>'000'
-            GROUP BY 1
-        )
-        SELECT c.pack_id,c.ack_due_at,c.state,c.item_count,r.members FROM tammarpg.consumer_pack c
-        JOIN requested r ON r.ticket=c.ticket AND r.members[1]<=lpad(to_hex(c.item_count::integer),3,'0')
-        WHERE c.group_id=p_group AND ((p_ack AND c.state='acked') OR
-            (c.state='inflight' AND c.ack_due_at>clock_timestamp()))
-        ORDER BY c.pack_id FOR UPDATE OF c
-    LOOP
-        IF b.state='acked' THEN
-            n:=n+(SELECT count(*) FROM unnest(b.members) m
-                  WHERE m COLLATE "C"<=lpad(to_hex(b.item_count::integer),3,'0'));
-        ELSIF b.ack_due_at>clock_timestamp() THEN
-            PERFORM tammarpg._expand_delivery(p_group,b.pack_id);
-        END IF;
-    END LOOP;
-    RETURN n;
-END
-$$;
-
-CREATE FUNCTION tammarpg._expand_tickets(p_group bigint,p_receipts uuid[]) RETURNS void
-LANGUAGE sql SET search_path=pg_catalog,pg_temp AS $$
-    SELECT tammarpg._resolve_tickets(p_group,p_receipts,false)
-$$;
-
 CREATE FUNCTION tammarpg._expand_overdue(p_group bigint,p_limit integer) RETURNS integer
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE r record; n integer:=0; cutoff timestamptz:=clock_timestamp();
@@ -475,5 +440,4 @@ BEGIN
 END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._item_ticket(text,integer),tammarpg._expand_delivery(bigint,bigint),
-    tammarpg._expand_tickets(bigint,uuid[]),tammarpg._resolve_tickets(bigint,uuid[],boolean),
     tammarpg._expand_overdue(bigint,integer) FROM PUBLIC;

@@ -1,7 +1,23 @@
-CREATE FUNCTION tammarpg.s1_put(
+-- Leading 48-bit milliseconds of a v7 ID, else -1. STRICT would keep callers from inlining it.
+CREATE OR REPLACE FUNCTION tammarpg._s1_id_ms(p_id uuid)
+RETURNS bigint LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE WHEN p_id IS NULL THEN NULL
+        WHEN pg_catalog.get_byte(pg_catalog.uuid_send(p_id),6) >> 4 = 7
+         AND pg_catalog.get_byte(pg_catalog.uuid_send(p_id),8) >> 6 = 2
+        THEN (pg_catalog.get_byte(pg_catalog.uuid_send(p_id),0)::bigint << 40)
+           | (pg_catalog.get_byte(pg_catalog.uuid_send(p_id),1)::bigint << 32)
+           | (pg_catalog.get_byte(pg_catalog.uuid_send(p_id),2)::bigint << 24)
+           | (pg_catalog.get_byte(pg_catalog.uuid_send(p_id),3)::bigint << 16)
+           | (pg_catalog.get_byte(pg_catalog.uuid_send(p_id),4)::bigint << 8)
+           | pg_catalog.get_byte(pg_catalog.uuid_send(p_id),5)::bigint
+        ELSE -1::bigint END
+$$;
+REVOKE ALL ON FUNCTION tammarpg._s1_id_ms(uuid) FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION tammarpg.s1_put(
     p_lane bigint,p_id uuid,p_payload bytea,p_at timestamptz DEFAULT NULL,p_ttl interval DEFAULT NULL
 ) RETURNS boolean
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
 DECLARE
     start_at timestamptz := coalesce(p_at,statement_timestamp());
     expiry timestamptz := ((start_at AT TIME ZONE 'UTC')+p_ttl) AT TIME ZONE 'UTC';
@@ -88,8 +104,8 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION tammarpg.s1_ack(p_id uuid,p_receipt uuid) RETURNS boolean
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan AS $$
+CREATE OR REPLACE FUNCTION tammarpg.s1_ack(p_id uuid,p_receipt uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
 BEGIN
     UPDATE tammarpg.s1_job j SET acked_at=clock_timestamp(),archived=NULL
     WHERE j.event_id=p_id AND j.receipt=p_receipt AND j.acked_at IS NULL AND j.failed_at IS NULL;
@@ -99,8 +115,8 @@ BEGIN
         UNION ALL SELECT FROM tammarpg.s1_recent r WHERE r.event_id=p_id AND r.receipt=p_receipt);
 END
 $$;
-CREATE FUNCTION tammarpg.s1_fail(p_id uuid,p_receipt uuid,p_error text) RETURNS boolean
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan AS $$
+CREATE OR REPLACE FUNCTION tammarpg.s1_fail(p_id uuid,p_receipt uuid,p_error text) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
 BEGIN
     IF p_error IS NULL OR btrim(p_error)='' THEN
         RAISE EXCEPTION 'expected failure reason' USING ERRCODE='22023';
@@ -112,12 +128,12 @@ BEGIN
         AND j.receipt=p_receipt AND j.failed_at IS NOT NULL AND j.error_text=p_error);
 END
 $$;
-CREATE FUNCTION tammarpg.s1_turn(
+CREATE OR REPLACE FUNCTION tammarpg.s1_turn(
     p_lane bigint,p_shard integer,p_scheduled boolean,p_previous uuid DEFAULT NULL,p_receipt uuid DEFAULT NULL,
     p_timeout interval DEFAULT interval '15 minutes',p_hint tid DEFAULT NULL
 ) RETURNS TABLE(acknowledged boolean,event_id uuid,receipt uuid,payload bytea,scheduled_at timestamptz,
     expires_at timestamptz,ack_due_at timestamptz,hint tid)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
 DECLARE
     lo timestamptz;
     hi timestamptz;
@@ -210,10 +226,10 @@ REVOKE ALL ON FUNCTION tammarpg.s1_put(bigint,uuid,bytea,timestamptz,interval),t
  tammarpg.s1_fail(uuid,uuid,text),tammarpg.s1_turn(bigint,integer,boolean,uuid,uuid,interval,tid) FROM PUBLIC;
 
 -- Shares s1_put's ID ledger, shards and worker API; returns one result per input.
-CREATE FUNCTION tammarpg.s1_put_batch(
+CREATE OR REPLACE FUNCTION tammarpg.s1_put_batch(
     p_lane bigint,p_ids uuid[],p_payloads bytea[],p_at timestamptz[] DEFAULT NULL,p_ttl interval DEFAULT NULL
 ) RETURNS boolean[] LANGUAGE plpgsql SECURITY DEFINER
-SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' SET plan_cache_mode=force_generic_plan AS $$
+SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
 DECLARE
     n integer:=cardinality(p_ids);
     t timestamptz:=statement_timestamp();

@@ -276,19 +276,6 @@ CREATE TABLE tammarpg.s1_floor (
 INSERT INTO tammarpg.s1_floor DEFAULT VALUES;
 REVOKE ALL ON TABLE tammarpg.s1_floor FROM PUBLIC;
 
--- Leading 48-bit milliseconds of a v7 ID, else -1.
-CREATE FUNCTION tammarpg._s1_id_ms(p_id uuid)
-RETURNS bigint LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
-    SELECT CASE WHEN pg_catalog.get_byte(pg_catalog.uuid_send(p_id),6) >> 4 = 7
-                 AND pg_catalog.get_byte(pg_catalog.uuid_send(p_id),8) >> 6 = 2
-        THEN (pg_catalog.get_byte(pg_catalog.uuid_send(p_id),0)::bigint << 40)
-           | (pg_catalog.get_byte(pg_catalog.uuid_send(p_id),1)::bigint << 32)
-           | (pg_catalog.get_byte(pg_catalog.uuid_send(p_id),2)::bigint << 24)
-           | (pg_catalog.get_byte(pg_catalog.uuid_send(p_id),3)::bigint << 16)
-           | (pg_catalog.get_byte(pg_catalog.uuid_send(p_id),4)::bigint << 8)
-           | pg_catalog.get_byte(pg_catalog.uuid_send(p_id),5)::bigint
-        ELSE -1::bigint END
-$$;
 -- Generate once per logical message and persist it before the first attempt.
 CREATE FUNCTION tammarpg.s1_new_id()
 RETURNS uuid LANGUAGE sql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
@@ -350,4 +337,4 @@ BEGIN
     RETURN NEXT;
 END
 $$;
-REVOKE ALL ON FUNCTION tammarpg.retire_s1_history_hour(integer),tammarpg._s1_id_ms(uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION tammarpg.retire_s1_history_hour(integer) FROM PUBLIC;
