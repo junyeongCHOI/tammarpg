@@ -147,6 +147,7 @@ async function run() {   // 发布提交后也要调用
 ```
 
 - **连接** — 只要 `unsafe(text, values)` 返回行对象数组，就可以传入该连接。使用 `pg` 时请传入 `{ unsafe: (text, values) => client.query(text, values).then(r => r.rows) }`。
+- **批量发布** — `publishEvents(lane, events)` 通过一次往返发布最多 1,000 个事件，要么全部保存，要么全不保存，并逐个返回是否为新事件。所有事件的 `required` 必须相同。达到 8 个且类型和预约时间全部相同时，会保存为一个整包。用更小的 `limit` 读取会把整包拆成行，成本高于读取逐个发布的事件，因此每次发布的数量不要超过工作进程一次读取的数量。
 - **无需轮询** — `eventWaitMs` 返回距离可以取到事件的毫秒数，已计入预约、重试、确认超时和限速。第三个参数不为 `true` 时只针对即时事件，因此预约事件要单独读取，也要单独查询等待时间。`null` 表示没有会自行到期的事件。重试次数已用完的事件即使确认超时也不计入，请用 `deadLetters` 查看。发布、重新投递（`redriveEvents`）、注册必需消费组、恢复或提高限速之后，请唤醒休眠的工作进程。`failEvent` 会提前重试时间，因此调用它的工作进程需要重新设置定时器。被其他未结束事务锁定的事件也算作可读取，因此读取为空后请至少等待 100 毫秒，持续为空时逐次延长间隔。
 - **事务中止** — 如果通道上没有消费组接收该事件类型，或同一 ID 已用于其他内容，发布会抛出异常并中止事务。`dropConsumerGroup` 可能与先确认再发布的事务发生死锁，请先停止该组的工作进程再调用。
 - **通过迁移安装** — `sql/install-events.sql` 只包含事件所需的表和函数，不依赖 psql。请由所有者在一个事务中执行，创建通道和消费组后，用 `SELECT tammarpg.grant_events('app_role')` 授权。该角色可以在所有通道上发布、消费、创建消费组、重新投递和丢弃事件。已安装的 1.5.1 只需执行 `sql/events/caller.sql`。
@@ -176,6 +177,22 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 `cron/register.sql` 会将成功的 pg_cron 运行记录保留 1 小时，其他结果保留 7 天。如果不需要运行记录，请设置 `cron.log_run = off`。
 
 在 Aurora Serverless 上，将 `auroraWriterLoad(...)` 传给工作进程池的 `readLoad`，即可从 CloudWatch 获取写入实例的容量。根据处理延迟和可用连接数调整每个容量单位的并发数（`workersPerUnit`）和并发上限（`max`）。
+
+### 降低成本
+
+最小容量为 0 ACU 的 Aurora 等无服务器数据库，只有在没有打开的连接时才会暂停。请用 [`eventWaitMs`](#使用应用自己的数据库连接) 决定唤醒工作进程的时间，不要使用 `runEventWorkers` 或 pg_cron，并确认驱动会关闭空闲连接。
+
+| 驱动 | 关闭空闲连接的时机 |
+| --- | --- |
+| `pg` | 10 秒后 |
+| `Bun.sql` | 仅在设置 `idleTimeout`（秒）后 |
+| pgx | 30 分钟后，可用 `pool_max_conn_idle_time` 修改 |
+| asyncpg | 5 分钟后，但 `Queue.connect` 会保留一个，除非传入 `min_size=0` |
+| `tokio-postgres` | 释放客户端时 |
+
+- **确认期限** — `ackTimeoutMs` 只需略长于最长的处理时间。在启用重试的消费组中，如果其他工作进程还有未确认的事件，没有读到事件的工作进程也会在该期限到达时再醒来一次。默认值为 15 分钟。
+- **读取数量** — 对于批量发布的通道，`limit` 应不小于 64，也不小于每次 `EventQueue.publishEvents` 的事件数。
+- **高吞吐时的 vacuum** — 每秒逐个处理 2,000 个事件时，`autovacuum_naptime` 为默认的 60 秒，每次领取读取 274 个块；设为 10 秒时为 88 个。吞吐量较低时无需调整。
 
 ## 常见问题
 

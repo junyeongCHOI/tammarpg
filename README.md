@@ -147,6 +147,7 @@ async function run() {   // also call it after a publish commits
 ```
 
 - **Connections** — Pass any handle whose `unsafe(text, values)` resolves to row objects. For `pg`, use `{ unsafe: (text, values) => client.query(text, values).then(r => r.rows) }`.
+- **Batches** — `publishEvents(lane, events)` publishes up to 1,000 events in one round trip, all or none, and returns whether each was new. They must name the same `required` consumers. Eight or more events, all of one type and time, are stored as one pack. Reading it with a smaller `limit` splits it into rows, which costs more than reading events published one by one, so publish no more per call than your workers read at once.
 - **No polling** — `eventWaitMs` returns the milliseconds until a read can return an event, counting schedules, retries, expired leases and rate limits. It covers immediate events unless its third argument is `true`, so read and time scheduled events separately. `null` means nothing will come due by itself. A lease with no retries left does not count; check `deadLetters` for it. Wake sleeping workers after you publish, redrive, register a required group, resume or raise a limit. `failEvent` brings a retry forward, so the worker that calls it must reset its own timer. An event locked by another open transaction counts as ready, so wait at least 100 ms after an empty read and longer after each one that follows.
 - **Aborted transactions** — Publishing throws, which aborts your transaction, when no group on the lane accepts the event type or when the ID already has other contents. Stop a group's workers before `dropConsumerGroup`, because it can deadlock with a transaction that acknowledges and then publishes.
 - **Install from a migration** — `sql/install-events.sql` holds only the event tables and functions and needs no psql. Run it as the owner in one transaction, create lanes and groups, then run `SELECT tammarpg.grant_events('app_role')`. The role can then publish, consume, create groups, redrive and discard on every lane. To add these functions to an existing 1.5.1 install, run `sql/events/caller.sql` instead.
@@ -176,6 +177,22 @@ Maintenance does not remove the following rows:
 `cron/register.sql` keeps successful pg_cron runs for one hour and other outcomes for seven days. To stop recording runs, set `cron.log_run = off`.
 
 On Aurora Serverless, pass `auroraWriterLoad(...)` as the pool's `readLoad` callback. It reads the writer's capacity from CloudWatch. Tune `workersPerUnit` and `max` against processing latency and available connections.
+
+### Low-cost operation
+
+A serverless database, such as Aurora with a minimum of 0 ACUs, pauses only when no connection is open. Time workers with [`eventWaitMs`](#use-your-applications-connections) instead of `runEventWorkers` or pg_cron, and make sure the driver closes idle connections.
+
+| Driver | Closes idle connections |
+| --- | --- |
+| `pg` | After 10 seconds |
+| `Bun.sql` | Only if you set `idleTimeout`, in seconds |
+| pgx | After 30 minutes. `pool_max_conn_idle_time` changes it |
+| asyncpg | After 5 minutes, but `Queue.connect` keeps one unless you pass `min_size=0` |
+| `tokio-postgres` | When you drop the client |
+
+- **Lease time** — Set `ackTimeoutMs` just above your longest handler run. In a group with retries, a worker that finds nothing to read while another holds a lease wakes again when that lease ends, 15 minutes later by default.
+- **Read size** — On a lane that receives batches, read with a `limit` of at least 64, and no less than the number of events in each `EventQueue.publishEvents` call.
+- **Vacuum at high volume** — At 2,000 single events per second, a claim read 274 blocks with `autovacuum_naptime` at its default of 60 seconds and 88 at 10 seconds. Low volumes need no change.
 
 ## FAQ
 

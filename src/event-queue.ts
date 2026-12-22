@@ -21,6 +21,14 @@ export interface SqlConnection {
 const codec = new PayloadCodec();
 const frames = new EventFrames(codec, {});
 
+function encodeEvent({ eventId, type, payload, scheduledAt = null }: EventToPublish) {
+  const body = codec.encode(payload);
+  const digest = Buffer.allocUnsafe(32);
+  hashInto(payload, digest, 0);
+  return { id: uuidParam(eventId), type: eventType(type), body, digest,
+    at: scheduledAt === null ? null : scheduledAt.toISOString() };
+}
+
 /**
  * Consumer-group events on the caller's own connection. Inside a transaction, every call commits
  * or rolls back with it. Holds no pool, timer or batch, so create one per transaction handle.
@@ -56,14 +64,41 @@ export class EventQueue {
    * other contents or no group on the lane accepts this type.
    */
   async publishEvent(lane: LaneId, event: EventToPublish, ttlMs?: number): Promise<boolean> {
-    const { eventId, type, payload, scheduledAt = null } = event;
-    const body = codec.encode(payload);
-    const digest = Buffer.allocUnsafe(32);
-    hashInto(payload, digest, 0);
+    const { id, type, body, at, digest } = encodeEvent(event);
     return this.scalar('SELECT (tammarpg.publish_encoded_events($1::bigint,ARRAY[$2::uuid],ARRAY[$3::text],' +
       'ARRAY[$4::bytea],ARRAY[$5::timestamptz],$6::interval,ARRAY[$7::bytea],$8::text[]))[1]',
-      [laneParam(lane), uuidParam(eventId), eventType(type), body, scheduledAt === null ? null : scheduledAt.toISOString(),
-        ttl(ttlMs), digest, requiredConsumers(event.required)?.key.split('\n') ?? null]);
+      [laneParam(lane), id, type, body, at, ttl(ttlMs), digest,
+        requiredConsumers(event.required)?.key.split('\n') ?? null]);
+  }
+
+  /**
+   * Publishes 1..1000 events in one statement, all or none, and returns publishEvent's result for each in
+   * order. Every event must name the same required consumers. Eight or more, all of one type and time, are
+   * stored as one pack, which a read with a smaller limit splits into rows. That costs more than reading
+   * events published singly, so publish no more per call than consumers read at once.
+   */
+  async publishEvents(lane: LaneId, events: readonly EventToPublish[], ttlMs?: number): Promise<boolean[]> {
+    if (!Array.isArray(events)) throw new TypeError('Expected an array of events');
+    eventLimit(events.length);
+    const required = requiredConsumers(events[0].required)?.key;
+    // The statement rejects a repeated ID, so exact copies travel once; only the first can be new.
+    const batch = new Map<string, ReturnType<typeof encodeEvent>>();
+    const keys = events.map(event => {
+      if (requiredConsumers(event.required)?.key !== required) {
+        throw new TypeError('Events in one publishEvents call must name the same required consumers');
+      }
+      const item = encodeEvent(event);
+      const key = [item.id.toLowerCase(), item.type, item.at, item.digest.toString('hex')].join();
+      batch.set(key, item);
+      return key;
+    });
+    const sent = [...batch.values()];
+    const flags = await this.scalar<boolean[]>('SELECT tammarpg.publish_encoded_events($1::bigint,$2::uuid[],' +
+      '$3::text[],$4::bytea[],$5::timestamptz[],$6::interval,$7::bytea[],$8::text[])',
+      [laneParam(lane), sent.map(x => x.id), sent.map(x => x.type), sent.map(x => x.body), sent.map(x => x.at),
+        ttl(ttlMs), sent.map(x => x.digest), required?.split('\n') ?? null]);
+    const fresh = new Set([...batch.keys()].filter((_, i) => flags[i]));
+    return keys.map(key => fresh.delete(key));
   }
 
   /** Run this outside the handler's transaction so that a rollback still counts the attempt. */

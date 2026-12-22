@@ -33,6 +33,10 @@ _BIND_PER_EVENT = 20 + 4 + 4 + 12 + 36  # UUID, type, payload, timestamp and dig
 _BIND_PER_NAME = 4 + 128  # One name of up to 128 UTF-8 bytes, with its length.
 
 
+async def _keep_session(_: object) -> None:
+    """Replaces the query asyncpg resets a connection with on release; no call here leaves session state."""
+
+
 def _limit(count: int) -> int:
     if type(count) is not int or not 1 <= count <= 1000:
         raise ValueError("expected a count from 1 to 1000")
@@ -142,6 +146,7 @@ class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
         if on_idle_error is not None:
             base = kwargs.get("connection_class", asyncpg.Connection)
             kwargs["connection_class"] = watch_idle(base, on_idle_error)
+        kwargs.setdefault("reset", _keep_session)
         pool = await asyncpg.create_pool(dsn, min_size=min_size, max_size=max_size, **kwargs)
         try:
             return cls(pool, compress=compress, max_payload_bytes=max_payload_bytes, compression=compression,

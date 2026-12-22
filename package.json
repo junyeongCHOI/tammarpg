@@ -48,8 +48,7 @@
     "native/sha256.c",
     "native/binding.gyp",
     "sql",
-    "README*.md",
-    "assets"
+    "README*.md"
   ],
   "engines": {
     "node": "^22.15.0 || >=23.8.0"
