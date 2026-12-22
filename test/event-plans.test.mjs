@@ -23,6 +23,14 @@ const connect = async name => {
 const rows = async (sql, values, on = db) => (await on.query(sql, values)).rows
 const value = async (sql, values, on) => Object.values((await rows(sql, values, on))[0])[0]
 const CLAIM = 'SELECT * FROM tammarpg.consume_events_wire($1,$2,$3)'
+// Pages a call reads from the queue's own tables and indexes, inside a transaction. EXPLAIN would add the
+// catalog pages a session reads again after DDL anywhere on the server empties its cache.
+const READ = "SELECT sum(pg_stat_get_xact_blocks_fetched(oid))::int FROM pg_class WHERE relnamespace='tammarpg'::regnamespace"
+async function pagesOf(on, sql, values) {
+  const start = await value(READ, [], on)
+  await on.query(sql, values)
+  return await value(READ, [], on) - start
+}
 const claim = (lane, group, limit, on) => rows(CLAIM, [lane, group, limit], on)
 const receipts = items => items.map(item => item.receipt)
 const ack = (lane, group, items) => value('SELECT tammarpg.ack_events($1,$2,$3::uuid[])', [lane, group, receipts(items)])
@@ -69,12 +77,11 @@ test('ready lanes are looked up by key after many lanes appear', { skip }, async
   const pages = {}
   const read = async () => {
     for (const call of ['ready_event_lanes', 'ready_event_turns']) {
-      const [plan] = await rows(`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT * FROM tammarpg.${call}('turns')`, [], old)
-      pages[call] = plan['QUERY PLAN'][0].Plan['Shared Hit Blocks']
+      pages[call] = await pagesOf(old, `SELECT * FROM tammarpg.${call}('turns')`)
     }
   }
-  await read()
   await old.query('BEGIN')
+  await read()
   await old.query('INSERT INTO tammarpg.lane(lane_id) SELECT i FROM generate_series(10001,15000) i')
   await old.query("SELECT count(tammarpg.create_consumer_group(i,'other')) FROM generate_series(10001,15000) i")
   await read()
@@ -97,9 +104,9 @@ test('plans cached on nearly empty tables read as little of a backlog as new one
   async function run(client, count) {
     const pages = {}
     const step = async (name, sql, ...values) => {
-      const [plan] = await rows('EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ' + sql, values, client)
-      const top = plan['QUERY PLAN'][0].Plan
-      pages[name] = top['Shared Hit Blocks'] + top['Shared Read Blocks']
+      await client.query('BEGIN')
+      pages[name] = await pagesOf(client, sql, values)
+      await client.query('COMMIT')
     }
     const settle = (name, call, items, ...more) => step(name, `SELECT tammarpg.${call}($1,'work',$2::uuid[]${more.length ? ',$3' : ''})`, id, receipts(items), ...more)
     await step('claim', CLAIM, id, 'work', count)
@@ -134,12 +141,13 @@ test('plans cached on nearly empty tables read as little of a backlog as new one
     if (i % 2) await ack(id, 'work', items)
   }
   await run(fresh, 64)
-  // Other databases' DDL can empty a session's catalog cache and add reads to one call, so take the lower of two.
-  const [first, second, now] = [await run(old, 64), await run(old, 64), await run(fresh, 64)]
-  for (const name in now) {
-    const pages = Math.min(first[name], second[name])
-    assert.ok(pages <= 2 * now[name] + 20, `${name}: ${pages} pages, ${now[name]} with a new plan`)
+  const pages = await run(old, 64), now = await run(fresh, 64)
+  const wide = () => Object.keys(now).filter(name => pages[name] > 2 * now[name] + 20)
+  // Planning again reads pages too, but only once. A bad plan stays wide.
+  for (let i = 0; i < 3 && wide().length; i++) {
+    for (const [name, count] of Object.entries(await run(old, 64))) pages[name] = Math.min(pages[name], count)
   }
+  assert.deepEqual(wide().map(name => `${name}: ${pages[name]} pages, ${now[name]} with a new plan`), [])
 })
 
 test('a claim that can return nothing writes nothing', { skip }, async () => {
@@ -351,16 +359,14 @@ test('a claim walks past the entries of finished events once', { skip }, async (
   async function measure() {
     const pages = {}
     for (const limit of limits) {
-      for (let i = 0; i < 2; i++) {
+      for (let i = 0; i < 3; i++) {
         // The oldest events are held by another claim, so this one has to look further.
         await first.query('BEGIN')
         await second.query('BEGIN')
         await rows(sql, [id, 'work', limit], first)
-        const [plan] = await rows('EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ' + sql, [id, 'work', limit], second)
+        pages[limit] = Math.min(pages[limit] ?? Infinity, await pagesOf(second, sql, [id, 'work', limit]))
         await first.query('ROLLBACK')
         await second.query('ROLLBACK')
-        const top = plan['QUERY PLAN'][0].Plan
-        pages[limit] = Math.min(pages[limit] ?? Infinity, top['Shared Hit Blocks'] + top['Shared Read Blocks'])
       }
     }
     return pages
@@ -372,10 +378,19 @@ test('a claim walks past the entries of finished events once', { skip }, async (
     await ack(id, 'work', items)
   }
   await put(500, now - 10_000)
-  const dead = await measure()
-  const [walk] = await rows(`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT d.visible_at FROM tammarpg.consumer_delivery d
-    WHERE d.group_id=(SELECT group_id FROM tammarpg.consumer_group WHERE lane_id=$1) AND d.state='ready' AND d.scheduled ORDER BY d.visible_at LIMIT 1`, [id])
-  const past = walk['QUERY PLAN'][0].Plan['Shared Hit Blocks']
+  const walk = async () => {
+    const [plan] = await rows(`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT d.visible_at FROM tammarpg.consumer_delivery d
+      WHERE d.group_id=(SELECT group_id FROM tammarpg.consumer_group WHERE lane_id=$1) AND d.state='ready' AND d.scheduled ORDER BY d.visible_at LIMIT 1`, [id])
+    const top = plan['QUERY PLAN'][0].Plan
+    return top['Shared Hit Blocks'] + top['Shared Read Blocks']
+  }
+  // Walking marks the entries dead, but only once no older transaction is open on the server. Compare in one state.
+  let past = await walk(), dead
+  for (let i = 0, before; i < 50 && past !== before; i++) {
+    before = past
+    dead = await measure()
+    past = await walk()
+  }
   await db.query('VACUUM tammarpg.consumer_delivery')
   const clean = await measure()
   assert.ok(past > 40, `${past} pages of finished entries`)

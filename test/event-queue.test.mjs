@@ -301,7 +301,8 @@ test('eventWaitMs follows schedules, retries, leases, expiry and pauses', { skip
   assert.deepEqual([retry.eventId, retry.attempt], [soon.eventId, 2])
   const hour = [3_580_000, 3_601_000]
   between(await queue.eventWaitMs(id, 'work', true), ...hour)
-  await sleep(retry.ackDueAt - Date.now() + 5)
+  // The database's clock decides when a lease ends, and the test's own may be ahead of it.
+  await setup.unsafe('SELECT pg_sleep(extract(epoch FROM $1::timestamptz-clock_timestamp())+0.005)', [retry.ackDueAt.toISOString()])
   between(await queue.eventWaitMs(id, 'work', true), ...hour)
   assert.equal(await queue.ackEvent(id, 'work', retry.receipt), false)
   const [dead] = await queue.deadLetters(id, 'work')
