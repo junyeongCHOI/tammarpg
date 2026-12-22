@@ -1548,9 +1548,9 @@ BEGIN
             INSERT INTO tammarpg.shared_event(event_id,lane_id,event_type,pack_id,created_at,scheduled_at,expires_at,payload,signature)
             SELECT id,p_lane,first_kind,packs[(ord+63)/64],created,first_at,coalesce(first_at,created)+p_ttl,body,coalesce(sig,sha256(body))
             FROM unnest(p_ids,p_payloads,p_signatures) WITH ORDINALITY a(id,body,sig,ord) ORDER BY id
-            ON CONFLICT(event_id) DO NOTHING RETURNING event_id,pack_id,octet_length(payload) AS size
+            ON CONFLICT(event_id) DO NOTHING RETURNING event_id,pack_id
         ), parts AS MATERIALIZED (
-            SELECT i.pack_id,count(*)::integer AS items,sum(i.size) AS size,array_agg(i.event_id ORDER BY i.event_id) AS ids,
+            SELECT i.pack_id,count(*)::integer AS items,array_agg(i.event_id ORDER BY i.event_id) AS ids,
                    64*(array_position(packs,i.pack_id)-1) AS skipped FROM ins i GROUP BY i.pack_id
         ), members AS (
             -- Keep the published order unless part of the 64 already existed.
@@ -1558,9 +1558,10 @@ BEGIN
             SELECT p.pack_id,CASE WHEN p.items=least(64,n-p.skipped)
                 THEN p_ids[array_lower(p_ids,1)+p.skipped:array_lower(p_ids,1)+p.skipped+63] ELSE p.ids END FROM parts p
         ), routed AS (
-            INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id,batchable)
-            SELECT p.pack_id,g.group_id,p.items,first_at IS NOT NULL,coalesce(first_at,created),
-                   coalesce(first_at,created)+p_ttl,p.ids[1],p.items=64 AND p.size<=1048576
+            -- Packs become ready a microsecond apart, so claims take them in the published order.
+            INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id)
+            SELECT p.pack_id,g.group_id,p.items,first_at IS NOT NULL,
+                   coalesce(first_at,created)+p.skipped/64*interval '1 microsecond',coalesce(first_at,created)+p_ttl,p.ids[1]
             FROM tammarpg.consumer_group g CROSS JOIN parts p
             WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind))
                 OR g.group_name=ANY(p_required)) ORDER BY p.pack_id RETURNING 1
@@ -1846,12 +1847,21 @@ DECLARE
     wanted integer;
     n integer;
     checked boolean:=false;
+    locked boolean:=false;
+    split_at timestamptz;
+    pack_at timestamptz;
+    pack_loc tid;
+    oldest timestamptz;
     b record;
     pack_ids uuid[];
     prefix text;
     frame_kind text;
     packed boolean;
     packed_count integer;
+    room integer;
+    locs tid[];
+    totals bigint[];
+    last timestamptz;
     packs bigint[];
     tickets text[];
 BEGIN
@@ -1863,112 +1873,110 @@ BEGIN
     IF current_setting('transaction_isolation')<>'read committed' THEN
         RAISE EXCEPTION 'consumption requires READ COMMITTED' USING ERRCODE='0A000';
     END IF;
-    -- Look before locking: a claim that cannot return anything must not write, commit or wait.
-    t:=clock_timestamp();
-    SELECT l.quota_keys,c.group_id,c.paused,c.capacity,c.window_seconds INTO STRICT g
-    FROM tammarpg.lane l JOIN tammarpg.consumer_group c ON c.lane_id=l.lane_id
+    SELECT l.quota_keys,c.group_id,c.paused,c.ack_timeout,c.capacity,c.window_seconds,l.ctid AS lane_loc,c.ctid AS group_loc
+    INTO STRICT g FROM tammarpg.lane l JOIN tammarpg.consumer_group c ON c.lane_id=l.lane_id
     WHERE l.lane_id=p_lane AND c.group_name=p_name;
-    IF g.paused THEN RETURN; END IF;
-    pos:=(SELECT d.ctid FROM tammarpg.consumer_delivery d WHERE d.group_id=g.group_id AND d.state='ready'
-        AND d.scheduled=p_scheduled AND d.visible_at<=t AND (d.expires_at IS NULL OR d.expires_at>t)
-        ORDER BY d.visible_at LIMIT 1);
-    IF pos IS NULL
-       AND NOT EXISTS(SELECT FROM tammarpg.consumer_pack c WHERE c.group_id=g.group_id AND c.state='ready'
-            AND c.scheduled=p_scheduled AND c.visible_at<=t AND (c.expires_at IS NULL OR c.expires_at>t))
-       AND NOT EXISTS(SELECT FROM tammarpg.consumer_pack c WHERE c.state='inflight' AND c.group_id=g.group_id
-            AND (c.group_id,c.ack_due_at)<=(g.group_id,t))
-       AND NOT EXISTS(SELECT FROM tammarpg.consumer_delivery d WHERE d.state='inflight' AND d.group_id=g.group_id
-            AND (d.group_id,d.ack_due_at)<=(g.group_id,t)) THEN RETURN; END IF;
-    IF g.capacity IS NOT NULL AND EXISTS(SELECT FROM tammarpg.consumer_budget cb WHERE cb.group_id=g.group_id
-        AND (cb.hold_until>t OR (cb.used>=g.capacity AND cb.window_start+make_interval(secs=>g.window_seconds)>t))) THEN
-        RETURN;
-    END IF;
-    IF cardinality(g.quota_keys)>0 AND tammarpg._quota_resume(p_lane,g.quota_keys,t)>t THEN RETURN; END IF;
-    SELECT l.quota_keys,c.group_id,c.paused,c.ack_timeout,c.capacity,c.window_seconds INTO STRICT g
-    FROM tammarpg.lane l JOIN tammarpg.consumer_group c ON c.lane_id=l.lane_id
-    WHERE l.lane_id=p_lane AND c.group_name=p_name FOR KEY SHARE OF l FOR SHARE OF c;
     IF g.paused THEN RETURN; END IF;
     LOOP
         t:=clock_timestamp();
-        IF p_limit=1 THEN
-            -- When no pack is ready, claim a split item without a separate delivery probe: the one seen
-            -- above, or the oldest unlocked one.
-            SELECT d.ctid,d.visible_at,d.expires_at INTO pos,due,expiry
-            FROM tammarpg.consumer_delivery d WHERE d.ctid=pos AND d.group_id=g.group_id AND d.state='ready'
-              AND d.scheduled=p_scheduled AND d.visible_at<=t AND (d.expires_at IS NULL OR d.expires_at>t)
-              AND NOT EXISTS (
-                SELECT FROM tammarpg.consumer_pack c
-                WHERE c.group_id=g.group_id AND c.state='ready' AND c.scheduled=p_scheduled
-                  AND c.visible_at<=t AND (c.expires_at IS NULL OR c.expires_at>t)
-              )
-            FOR UPDATE SKIP LOCKED;
-            IF NOT FOUND THEN
-                SELECT d.ctid,d.visible_at,d.expires_at INTO pos,due,expiry
-                FROM tammarpg.consumer_delivery d WHERE d.group_id=g.group_id AND d.state='ready'
-                  AND d.scheduled=p_scheduled AND d.visible_at<=t AND (d.expires_at IS NULL OR d.expires_at>t)
-                  AND NOT EXISTS (
-                    SELECT FROM tammarpg.consumer_pack c
-                    WHERE c.group_id=g.group_id AND c.state='ready' AND c.scheduled=p_scheduled
-                      AND c.visible_at<=t AND (c.expires_at IS NULL OR c.expires_at>t)
-                  )
-                ORDER BY d.visible_at LIMIT 1 FOR UPDATE SKIP LOCKED;
-            END IF;
-            IF FOUND THEN
-                packed:=false;
-                wanted:=1;
-                EXIT;
-            END IF;
-        END IF;
-        -- Read the split cutoff once and keep it even when no pack is available.
-        SELECT p.*,oldest.visible_at IS NOT NULL AS has_split INTO b
-        FROM (
-            SELECT (
-                SELECT d.visible_at FROM tammarpg.consumer_delivery d WHERE d.group_id=g.group_id
-                  AND d.scheduled=p_scheduled AND d.state='ready' AND d.visible_at<=t
-                  AND (d.expires_at IS NULL OR d.expires_at>t)
-                ORDER BY d.visible_at LIMIT 1
-            ) AS visible_at OFFSET 0
-        ) oldest LEFT JOIN LATERAL (
-            SELECT c.ctid AS loc,c.pack_id,c.item_count,c.batchable,c.scheduled,c.visible_at,c.expires_at FROM tammarpg.consumer_pack c
+        -- Look before locking: a claim that cannot return anything must not write, commit or wait.
+        -- Claimed items leave dead index entries before the ready ones until vacuum. Walk past them once
+        -- here and start every later scan at the oldest ready item.
+        SELECT s.loc,s.visible_at,p.loc,p.visible_at,least(s.visible_at,p.visible_at) INTO pos,split_at,pack_loc,pack_at,oldest
+        FROM (SELECT) one LEFT JOIN LATERAL (
+            SELECT d.ctid AS loc,d.visible_at FROM tammarpg.consumer_delivery d
+            WHERE d.group_id=g.group_id AND d.state='ready' AND d.scheduled=p_scheduled
+              AND d.visible_at<=t AND (d.expires_at IS NULL OR d.expires_at>t)
+            ORDER BY d.visible_at LIMIT 1
+        ) s ON true LEFT JOIN LATERAL (
+            SELECT c.ctid AS loc,c.visible_at FROM tammarpg.consumer_pack c
             WHERE c.group_id=g.group_id AND c.state='ready' AND c.scheduled=p_scheduled
-              AND c.visible_at<=least(t,oldest.visible_at) AND (c.expires_at IS NULL OR c.expires_at>t)
-            ORDER BY c.visible_at LIMIT 1 FOR UPDATE OF c SKIP LOCKED
+              AND c.visible_at<=t AND (c.expires_at IS NULL OR c.expires_at>t)
+            ORDER BY c.visible_at LIMIT 1
         ) p ON true;
-        packed:=b.pack_id IS NOT NULL;
-        IF packed THEN
-            wanted:=least(p_limit,b.item_count);
-        ELSIF NOT b.has_split THEN
-            wanted:=0;
-        ELSE
+        IF oldest IS NULL AND (checked OR NOT (EXISTS(SELECT FROM tammarpg.consumer_pack c
+                WHERE c.state='inflight' AND c.group_id=g.group_id AND (c.group_id,c.ack_due_at)<=(g.group_id,t))
+            OR EXISTS(SELECT FROM tammarpg.consumer_delivery d
+                WHERE d.state='inflight' AND d.group_id=g.group_id AND (d.group_id,d.ack_due_at)<=(g.group_id,t)))) THEN
+            RETURN;
+        END IF;
+        IF NOT locked THEN
+            IF g.capacity IS NOT NULL AND EXISTS(SELECT FROM tammarpg.consumer_budget cb WHERE cb.group_id=g.group_id
+                AND (cb.hold_until>t OR (cb.used>=g.capacity AND cb.window_start+make_interval(secs=>g.window_seconds)>t))) THEN
+                RETURN;
+            END IF;
+            IF cardinality(g.quota_keys)>0 AND tammarpg._quota_resume(p_lane,g.quota_keys,t)>t THEN RETURN; END IF;
+            SELECT l.quota_keys,c.group_id,c.paused,c.ack_timeout,c.capacity,c.window_seconds INTO g
+            FROM tammarpg.lane l CROSS JOIN tammarpg.consumer_group c
+            WHERE l.ctid=g.lane_loc AND l.lane_id=p_lane AND c.ctid=g.group_loc AND c.lane_id=p_lane AND c.group_name=p_name
+            FOR KEY SHARE OF l FOR SHARE OF c;
+            IF NOT FOUND THEN
+                SELECT l.quota_keys,c.group_id,c.paused,c.ack_timeout,c.capacity,c.window_seconds INTO STRICT g
+                FROM tammarpg.lane l JOIN tammarpg.consumer_group c ON c.lane_id=l.lane_id
+                WHERE l.lane_id=p_lane AND c.group_name=p_name FOR KEY SHARE OF l FOR SHARE OF c;
+            END IF;
+            IF g.paused THEN RETURN; END IF;
+            locked:=true;
+            t:=clock_timestamp();
+        END IF;
+        packed:=false;
+        wanted:=0;
+        IF pack_at<=coalesce(split_at,pack_at) THEN
+            SELECT c.ctid AS loc,c.pack_id,c.item_count,c.batchable,c.scheduled,c.visible_at,c.expires_at
+            INTO b FROM tammarpg.consumer_pack c
+            WHERE c.group_id=g.group_id AND c.state='ready' AND c.scheduled=p_scheduled AND c.visible_at>=oldest
+              AND c.visible_at<=least(t,split_at) AND (c.expires_at IS NULL OR c.expires_at>t)
+            ORDER BY c.visible_at LIMIT 1 FOR UPDATE OF c SKIP LOCKED;
+            packed:=FOUND;
+        END IF;
+        IF NOT packed THEN
             IF p_limit=1 THEN
                 SELECT d.ctid,d.visible_at,d.expires_at INTO pos,due,expiry
-                FROM tammarpg.consumer_delivery d WHERE d.group_id=g.group_id AND d.state='ready'
+                FROM tammarpg.consumer_delivery d WHERE d.ctid=pos AND d.group_id=g.group_id AND d.state='ready'
                   AND d.scheduled=p_scheduled AND d.visible_at<=t AND (d.expires_at IS NULL OR d.expires_at>t)
-                ORDER BY d.visible_at LIMIT 1 FOR UPDATE SKIP LOCKED;
-                wanted:=CASE WHEN FOUND THEN 1 ELSE 0 END;
+                FOR UPDATE SKIP LOCKED;
+                IF NOT FOUND THEN
+                    SELECT d.ctid,d.visible_at,d.expires_at INTO pos,due,expiry
+                    FROM tammarpg.consumer_delivery d WHERE d.group_id=g.group_id AND d.state='ready'
+                      AND d.scheduled=p_scheduled AND d.visible_at>=oldest AND d.visible_at<=t
+                      AND (d.expires_at IS NULL OR d.expires_at>t)
+                    ORDER BY d.visible_at LIMIT 1 FOR UPDATE SKIP LOCKED;
+                END IF;
+                IF FOUND THEN wanted:=1; END IF;
             ELSE
                 SELECT array_agg(tk.pos),max(tk.ready),min(tk.ex) INTO positions,due,expiry FROM (
                     SELECT d.ctid AS pos,d.visible_at AS ready,d.expires_at AS ex
                     FROM tammarpg.consumer_delivery d WHERE d.group_id=g.group_id AND d.state='ready'
-                      AND d.scheduled=p_scheduled AND d.visible_at<=t AND (d.expires_at IS NULL OR d.expires_at>t)
+                      AND d.scheduled=p_scheduled AND d.visible_at>=oldest AND d.visible_at<=t
+                      AND (d.expires_at IS NULL OR d.expires_at>t)
                     ORDER BY d.visible_at LIMIT p_limit FOR UPDATE SKIP LOCKED
                 ) tk;
                 wanted:=coalesce(cardinality(positions),0);
+                IF wanted BETWEEN 1 AND p_limit-1 AND pack_loc IS NOT NULL THEN
+                    -- A small claim that ends one split pack goes on into the next.
+                    SELECT c.ctid AS loc,c.pack_id,c.item_count,c.batchable,c.scheduled,c.visible_at,c.expires_at
+                    INTO b FROM tammarpg.consumer_pack c
+                    WHERE c.ctid=pack_loc AND c.group_id=g.group_id AND c.state='ready' AND c.scheduled=p_scheduled
+                      AND c.visible_at<=t AND (c.expires_at IS NULL OR c.expires_at>t) AND c.item_count>p_limit
+                      AND (SELECT s.frame_type IS NULL FROM tammarpg.shared_pack s WHERE s.pack_id=c.pack_id)
+                    FOR UPDATE OF c SKIP LOCKED;
+                    packed:=FOUND;
+                END IF;
             END IF;
             IF wanted=0 THEN
-                -- The older split items could not be locked. Recheck packs without their cutoff.
-                SELECT c.ctid AS loc,c.pack_id,c.item_count,c.batchable,c.scheduled,c.visible_at,c.expires_at,false AS has_split
+                -- No separate item could be locked. Take a pack even if it became ready after them.
+                SELECT c.ctid AS loc,c.pack_id,c.item_count,c.batchable,c.scheduled,c.visible_at,c.expires_at
                 INTO b FROM tammarpg.consumer_pack c
-                WHERE c.group_id=g.group_id AND c.state='ready' AND c.scheduled=p_scheduled
+                WHERE c.group_id=g.group_id AND c.state='ready' AND c.scheduled=p_scheduled AND c.visible_at>=oldest
                   AND c.visible_at<=t AND (c.expires_at IS NULL OR c.expires_at>t)
                 ORDER BY c.visible_at LIMIT 1 FOR UPDATE OF c SKIP LOCKED;
                 packed:=FOUND;
-                IF packed THEN wanted:=least(p_limit,b.item_count); END IF;
             END IF;
         END IF;
         IF packed THEN
-            due:=b.visible_at;
-            expiry:=b.expires_at;
+            wanted:=least(p_limit,b.item_count);
+            due:=greatest(due,b.visible_at);
+            expiry:=least(expiry,b.expires_at);
         END IF;
         EXIT WHEN wanted>0;
         -- An empty poll can resolve timeouts without waiting for cron.
@@ -1980,6 +1988,48 @@ BEGIN
         PERFORM tammarpg._consumer_timeouts(g.group_id,least(1000,greatest(32,p_limit)));
         checked:=true;
     END LOOP;
+    IF packed THEN
+        packed_count:=b.item_count;
+        SELECT s.event_ids,s.frame_type INTO STRICT pack_ids,frame_kind
+        FROM tammarpg.shared_pack s WHERE s.pack_id=b.pack_id;
+        -- A larger claim gathers the packs that became ready with this one: plain ones up to the limit, or
+        -- full frames that no rate limit can split. A reader decides from the first row how to read the rest.
+        room:=CASE WHEN frame_kind IS NULL THEN least(p_limit,g.capacity)
+                   WHEN b.batchable AND g.capacity IS NULL AND cardinality(g.quota_keys)=0 THEN p_limit END;
+        IF room>=packed_count+64 THEN
+            -- Lock only what is returned: the caller's transaction may hold the locks for long.
+            SELECT array_agg(s.pos ORDER BY s.total),array_agg(s.total ORDER BY s.total),max(s.visible_at) INTO locs,totals,last FROM (
+                SELECT q.pos,q.visible_at,packed_count+sum(q.item_count) OVER (ORDER BY q.visible_at,q.pack_id) AS total FROM (
+                    SELECT c.ctid AS pos,c.pack_id,c.item_count,c.visible_at FROM tammarpg.consumer_pack c
+                    WHERE c.group_id=g.group_id AND c.state='ready' AND c.scheduled=p_scheduled AND c.visible_at>=due
+                      AND c.visible_at<=least(t,due+CASE WHEN frame_kind IS NULL THEN interval '15 microseconds' ELSE '0' END)
+                      AND c.expires_at IS NOT DISTINCT FROM expiry AND c.ctid<>b.loc AND c.item_count<=64
+                      AND CASE WHEN frame_kind IS NOT NULL THEN c.batchable
+                               ELSE (SELECT s.frame_type IS NULL FROM tammarpg.shared_pack s WHERE s.pack_id=c.pack_id) END
+                    ORDER BY c.visible_at LIMIT (room-packed_count)/64 FOR UPDATE SKIP LOCKED
+                ) q
+            ) s;
+            locs:=b.loc||locs;
+            totals:=packed_count||totals;
+            wanted:=totals[cardinality(totals)];
+            IF frame_kind IS NULL AND wanted<room AND cardinality(totals)>(room-packed_count)/64 THEN
+                -- The batch may end in a smaller pack, or the rate limit inside the next one.
+                SELECT c.ctid,c.item_count INTO pos,n FROM tammarpg.consumer_pack c
+                WHERE c.ctid=(SELECT q.ctid FROM tammarpg.consumer_pack q
+                        WHERE q.group_id=g.group_id AND q.state='ready' AND q.scheduled=p_scheduled
+                          AND q.visible_at>last AND q.visible_at<=least(t,due+interval '15 microseconds')
+                        ORDER BY q.visible_at LIMIT 1)
+                  AND c.state='ready' AND c.item_count<=p_limit-wanted AND c.expires_at IS NOT DISTINCT FROM expiry
+                  AND (SELECT s.frame_type IS NULL FROM tammarpg.shared_pack s WHERE s.pack_id=c.pack_id)
+                FOR UPDATE OF c SKIP LOCKED;
+                IF FOUND THEN
+                    locs:=locs||pos;
+                    wanted:=wanted+n;
+                    totals:=totals||wanted::bigint;
+                END IF;
+            END IF;
+        END IF;
+    END IF;
     IF g.capacity IS NULL THEN
         IF cardinality(g.quota_keys)=0 THEN
             t:=clock_timestamp();
@@ -2010,55 +2060,45 @@ BEGIN
     END IF;
     IF n<=0 THEN RETURN; END IF;
     ack_due_at:=t+g.ack_timeout;
-    IF packed THEN
-        packed_count:=b.item_count;
-        SELECT s.event_ids,s.frame_type INTO STRICT pack_ids,frame_kind
-        FROM tammarpg.shared_pack s WHERE s.pack_id=b.pack_id;
-        -- A larger claim takes up to 15 full packs that became ready together, all frames or all plain
-        -- events: a reader decides from the first row how to read the rest.
-        IF b.batchable AND n=64 AND p_limit>=128 AND g.capacity IS NULL
-           AND cardinality(g.quota_keys)=0 THEN
-            WITH siblings AS MATERIALIZED (
-                SELECT c.ctid AS pos FROM tammarpg.consumer_pack c
-                WHERE c.group_id=g.group_id AND c.state='ready' AND c.scheduled=p_scheduled
-                  AND c.visible_at=due AND c.expires_at IS NOT DISTINCT FROM expiry
-                  AND c.ctid<>b.loc AND c.batchable
-                  AND (SELECT s.frame_type IS NULL FROM tammarpg.shared_pack s WHERE s.pack_id=c.pack_id)=(frame_kind IS NULL)
-                LIMIT (p_limit/64)-1 FOR UPDATE SKIP LOCKED
-            ), issued AS (
-                UPDATE tammarpg.consumer_pack c SET state='inflight',
-                    ticket=left(overlay(tammarpg._uuid7()::text placing '8' from 15 for 1),33),
-                    worker=p_worker,ack_due_at=consume_event_frames.ack_due_at
-                FROM (SELECT b.loc AS pos UNION ALL SELECT x.pos FROM siblings x
-                      WHERE due<=clock_timestamp() AND (expiry IS NULL OR expiry>clock_timestamp())
-                        AND consume_event_frames.ack_due_at>clock_timestamp()) x
-                WHERE c.ctid=x.pos RETURNING c.pack_id,c.ticket
-            ) SELECT array_agg(i.pack_id ORDER BY i.pack_id),array_agg(i.ticket ORDER BY i.pack_id)
-            INTO packs,tickets FROM issued i;
-            IF packs IS NULL THEN RAISE serialization_failure; END IF;
-            IF frame_kind IS NOT NULL THEN
-                RETURN QUERY SELECT NULL::uuid,m.frame_type,NULL::bytea,tammarpg._item_ticket(i.ticket,1),
-                    1,CASE WHEN p_scheduled THEN due END,expiry,consume_event_frames.ack_due_at,
-                    i.pack_id,NULL::integer,m.data,m.event_ids
-                FROM unnest(packs,tickets) i(pack_id,ticket) CROSS JOIN LATERAL (
-                    SELECT s.frame_type,s.event_ids,f.data FROM tammarpg.shared_pack s
-                    JOIN tammarpg.shared_frame f ON f.frame_id=s.pack_id WHERE s.pack_id=i.pack_id OFFSET 0) m;
-                n:=cardinality(packs);
-            ELSE
-                RETURN QUERY SELECT e.event_id,e.event_type,e.payload,tammarpg._item_ticket(i.ticket,x.i::integer),
-                    1,e.scheduled_at,e.expires_at,consume_event_frames.ack_due_at,
-                    NULL::bigint,NULL::integer,NULL::bytea,NULL::uuid[]
-                FROM unnest(packs,tickets) WITH ORDINALITY i(pack_id,ticket,ord)
-                CROSS JOIN LATERAL (SELECT s.event_ids FROM tammarpg.shared_pack s WHERE s.pack_id=i.pack_id OFFSET 0) m
-                CROSS JOIN LATERAL unnest(m.event_ids) WITH ORDINALITY x(id,i)
-                CROSS JOIN LATERAL (SELECT * FROM tammarpg.shared_event q WHERE q.event_id=x.id
-                    AND q.payload IS NOT NULL OFFSET 0) e ORDER BY i.ord,x.i;
-                n:=64*cardinality(packs);
-            END IF;
-            GET DIAGNOSTICS wanted=ROW_COUNT;
-            IF wanted<>n THEN RAISE EXCEPTION 'incomplete packed delivery'; END IF;
+    IF totals IS NOT NULL AND n>=packed_count THEN
+        WITH issued AS (
+            UPDATE tammarpg.consumer_pack c SET state='inflight',
+                ticket=left(overlay(tammarpg._uuid7()::text placing '8' from 15 for 1),33),
+                worker=p_worker,ack_due_at=consume_event_frames.ack_due_at
+            FROM unnest(locs,totals) x(pos,total) WHERE c.ctid=x.pos AND x.total<=n
+            RETURNING x.total,c.pack_id,c.ticket
+        ) SELECT array_agg(i.pack_id ORDER BY i.total),array_agg(i.ticket ORDER BY i.total),max(i.total)
+        INTO packs,tickets,wanted FROM issued i;
+        IF packs IS NULL THEN RAISE serialization_failure; END IF;
+        IF frame_kind IS NOT NULL THEN
+            RETURN QUERY SELECT NULL::uuid,m.frame_type,NULL::bytea,tammarpg._item_ticket(i.ticket,1),
+                1,CASE WHEN p_scheduled THEN due END,expiry,consume_event_frames.ack_due_at,
+                i.pack_id,NULL::integer,m.data,m.event_ids
+            FROM unnest(packs,tickets) i(pack_id,ticket) CROSS JOIN LATERAL (
+                SELECT s.frame_type,s.event_ids,f.data FROM tammarpg.shared_pack s
+                JOIN tammarpg.shared_frame f ON f.frame_id=s.pack_id WHERE s.pack_id=i.pack_id OFFSET 0) m;
+            GET DIAGNOSTICS packed_count=ROW_COUNT;
+            IF packed_count<>cardinality(packs) THEN RAISE EXCEPTION 'incomplete packed delivery'; END IF;
             RETURN;
         END IF;
+        RETURN QUERY SELECT e.event_id,e.event_type,e.payload,tammarpg._item_ticket(i.ticket,x.i::integer),
+            1,e.scheduled_at,e.expires_at,consume_event_frames.ack_due_at,
+            NULL::bigint,NULL::integer,NULL::bytea,NULL::uuid[]
+        FROM unnest(packs,tickets) WITH ORDINALITY i(pack_id,ticket,ord)
+        CROSS JOIN LATERAL (SELECT s.event_ids FROM tammarpg.shared_pack s WHERE s.pack_id=i.pack_id OFFSET 0) m
+        CROSS JOIN LATERAL unnest(m.event_ids) WITH ORDINALITY x(id,i)
+        CROSS JOIN LATERAL (SELECT * FROM tammarpg.shared_event q WHERE q.event_id=x.id
+            AND q.payload IS NOT NULL OFFSET 0) e ORDER BY i.ord,x.i;
+        GET DIAGNOSTICS packed_count=ROW_COUNT;
+        IF packed_count<>wanted THEN RAISE EXCEPTION 'incomplete packed delivery'; END IF;
+        n:=n-wanted;
+        IF n=0 THEN RETURN; END IF;
+        -- The rate limit ends inside the next pack.
+        SELECT c.pack_id,c.item_count,s.event_ids INTO STRICT b FROM tammarpg.consumer_pack c
+        CROSS JOIN LATERAL (SELECT q.event_ids FROM tammarpg.shared_pack q WHERE q.pack_id=c.pack_id OFFSET 0) s
+        WHERE c.ctid=locs[cardinality(packs)+1];
+        packed_count:=b.item_count;
+        pack_ids:=b.event_ids;
     END IF;
     IF packed AND n=packed_count THEN
         prefix:=left(overlay(tammarpg._uuid7()::text placing '8' from 15 for 1),33);
@@ -2093,11 +2133,12 @@ BEGIN
     ELSIF packed THEN
         -- Split this subscription only. Its permits are already charged.
         PERFORM tammarpg._expand_delivery(g.group_id,b.pack_id);
-        SELECT array_agg(d.ctid ORDER BY x.i) INTO positions
+        wanted:=coalesce(cardinality(positions),0)+b.item_count;
+        SELECT positions||array_agg(d.ctid ORDER BY x.i) INTO positions
         FROM unnest(pack_ids) WITH ORDINALITY x(id,i)
         CROSS JOIN LATERAL (SELECT q.ctid FROM tammarpg.consumer_delivery q WHERE q.event_id=x.id
             AND q.group_id=g.group_id OFFSET 0) d;
-        IF cardinality(positions) IS DISTINCT FROM b.item_count THEN RAISE serialization_failure; END IF;
+        IF cardinality(positions) IS DISTINCT FROM wanted THEN RAISE serialization_failure; END IF;
         pos:=positions[1];
     END IF;
     IF p_limit=1 THEN
@@ -2167,7 +2208,8 @@ LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
     FROM tammarpg.consume_event_frames(p_lane,p_name,p_limit,p_scheduled,p_worker) w
 $$;
 
--- An ACK replay counts valid members once without rebuilding settled rows.
+-- An ACK settles the packs it covers whole and splits the rest. A replay counts valid members once without
+-- rebuilding settled rows.
 CREATE OR REPLACE FUNCTION tammarpg._resolve_tickets(p_group bigint,p_receipts uuid[],p_ack boolean) RETURNS integer
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE b record; n integer:=0;
@@ -2180,7 +2222,7 @@ BEGIN
             WHERE get_byte(uuid_send(x.receipt),6)>>4=8 AND right(x.receipt::text,3)<>'000'
             GROUP BY 1
         )
-        SELECT c.pack_id,c.ack_due_at,c.state,c.item_count,r.members FROM tammarpg.consumer_pack c
+        SELECT c.ctid AS pos,c.pack_id,c.ack_due_at,c.state,c.item_count,r.members FROM tammarpg.consumer_pack c
         JOIN requested r ON r.ticket=c.ticket AND r.members[1]<=lpad(to_hex(c.item_count::integer),3,'0')
         -- Always look packs up by ticket, even in a plan cached while there were few (see consume.sql).
         WHERE c.ticket=ANY(ARRAY(SELECT q.ticket FROM requested q)) AND c.group_id+0=p_group
@@ -2191,7 +2233,14 @@ BEGIN
             n:=n+(SELECT count(*) FROM unnest(b.members) m
                   WHERE m COLLATE "C"<=lpad(to_hex(b.item_count::integer),3,'0'));
         ELSIF b.ack_due_at>clock_timestamp() THEN
-            PERFORM tammarpg._expand_delivery(p_group,b.pack_id);
+            IF p_ack AND cardinality(b.members)=b.item_count
+               AND b.members[b.item_count]<=lpad(to_hex(b.item_count::integer),3,'0') THEN
+                UPDATE tammarpg.consumer_pack c SET state='acked',ack_due_at=NULL WHERE c.ctid=b.pos;
+                IF NOT FOUND THEN RAISE serialization_failure; END IF;
+                n:=n+b.item_count;
+            ELSE
+                PERFORM tammarpg._expand_delivery(p_group,b.pack_id);
+            END IF;
         END IF;
     END LOOP;
     RETURN n;
@@ -2364,8 +2413,9 @@ BEGIN
         SELECT id FROM page WHERE step>0 AND id IS NOT NULL
     )
     SELECT ARRAY(
-        SELECT g.lane_id FROM candidates c JOIN tammarpg.consumer_group g ON g.group_id=c.id
-        JOIN tammarpg.lane l ON l.lane_id=g.lane_id
+        SELECT g.lane_id FROM candidates c
+        CROSS JOIN LATERAL (SELECT * FROM tammarpg.consumer_group q WHERE q.group_id=c.id OFFSET 0) g
+        CROSS JOIN LATERAL (SELECT * FROM tammarpg.lane q WHERE q.lane_id=g.lane_id OFFSET 0) l
         WHERE g.group_name=p_name AND NOT g.paused
           AND (g.capacity IS NULL OR NOT EXISTS(SELECT FROM tammarpg.consumer_budget cb WHERE cb.group_id=g.group_id
               AND (cb.hold_until>statement_timestamp() OR (cb.used>=g.capacity
@@ -2420,8 +2470,9 @@ BEGIN
     CROSS JOIN (
         SELECT array_agg(s.lane_id) AS lanes,array_agg(s.weight) AS weights,bool_or(s.weight<>1) AS weighted
         FROM (
-            SELECT g.lane_id,l.weight FROM candidates c JOIN tammarpg.consumer_group g ON g.group_id=c.id
-            JOIN tammarpg.lane l ON l.lane_id=g.lane_id
+            SELECT g.lane_id,l.weight FROM candidates c
+            CROSS JOIN LATERAL (SELECT * FROM tammarpg.consumer_group q WHERE q.group_id=c.id OFFSET 0) g
+            CROSS JOIN LATERAL (SELECT * FROM tammarpg.lane q WHERE q.lane_id=g.lane_id OFFSET 0) l
             WHERE g.group_name=p_name AND NOT g.paused
               AND (g.capacity IS NULL OR NOT EXISTS(SELECT FROM tammarpg.consumer_budget cb WHERE cb.group_id=g.group_id
                   AND (cb.hold_until>statement_timestamp() OR (cb.used>=g.capacity
@@ -2845,15 +2896,15 @@ REVOKE ALL ON PROCEDURE tammarpg.run_consumer_maintenance(integer) FROM PUBLIC;
 -- p_limit rows (a pack holds up to 1000 events) and returns events dropped; repeat until 0.
 
 -- SKIP LOCKED leaves rows a worker holds. p_types holds LIKE patterns from _drop_types.
-CREATE OR REPLACE FUNCTION tammarpg._drop_group_events(p_group bigint,p_types text[],p_limit integer)
-RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET enable_seqscan=off AS $$
+CREATE FUNCTION tammarpg._drop_group_events(p_group bigint,p_types text[],p_limit integer)
+RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE dropped integer; rows integer; items integer;
 BEGIN
     WITH picked AS MATERIALIZED (
         SELECT c.ctid AS pos FROM tammarpg.consumer_pack c
         WHERE c.scheduled=ANY('{f,t}'::boolean[]) AND c.group_id=p_group AND c.state='ready'
           AND (p_types IS NULL OR EXISTS(SELECT FROM tammarpg.shared_event e WHERE e.event_id=c.min_event_id
-               AND e.event_type LIKE ANY(p_types) OFFSET 0))
+               AND e.event_type LIKE ANY(p_types)))
         LIMIT p_limit FOR UPDATE OF c SKIP LOCKED
     ), changed AS (
         UPDATE tammarpg.consumer_pack c SET state='discarded' FROM picked p WHERE c.ctid=p.pos
@@ -2865,7 +2916,7 @@ BEGIN
         SELECT d.ctid AS pos FROM tammarpg.consumer_delivery d
         WHERE d.scheduled=ANY('{f,t}'::boolean[]) AND d.group_id=p_group AND d.state='ready'
           AND (p_types IS NULL OR EXISTS(SELECT FROM tammarpg.shared_event e WHERE e.event_id=d.event_id
-               AND e.event_type LIKE ANY(p_types) OFFSET 0))
+               AND e.event_type LIKE ANY(p_types)))
         LIMIT p_limit-rows FOR UPDATE OF d SKIP LOCKED
     ) UPDATE tammarpg.consumer_delivery d SET state='discarded',receipt=NULL
     FROM picked p WHERE d.ctid=p.pos;
@@ -2877,7 +2928,7 @@ BEGIN
         SELECT d.ctid AS pos FROM tammarpg.consumer_delivery d
         WHERE d.group_id=p_group AND d.state='dead'
           AND (p_types IS NULL OR EXISTS(SELECT FROM tammarpg.shared_event e WHERE e.event_id=d.event_id
-               AND e.event_type LIKE ANY(p_types) OFFSET 0))
+               AND e.event_type LIKE ANY(p_types)))
         LIMIT p_limit-rows FOR UPDATE OF d SKIP LOCKED
     ) UPDATE tammarpg.consumer_delivery d SET state='discarded',receipt=NULL
     FROM picked p WHERE d.ctid=p.pos;
@@ -2888,7 +2939,7 @@ $$;
 
 -- Filters as LIKE patterns (NULL for all), matching _consumer_route_keys: 'a.b' is that
 -- type, 'a.b.*' any type under 'a.b.'. '_' is the only LIKE metacharacter filters allow.
-CREATE OR REPLACE FUNCTION tammarpg._drop_types(p_types text[]) RETURNS text[]
+CREATE FUNCTION tammarpg._drop_types(p_types text[]) RETURNS text[]
 LANGUAGE sql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
     SELECT CASE WHEN p_types IS NULL OR '*'=ANY(f) THEN NULL
                 ELSE ARRAY(SELECT replace(CASE WHEN right(k,2)='.*' THEN left(k,-1) ELSE k END,'_','\_')
@@ -2897,7 +2948,7 @@ LANGUAGE sql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
 $$;
 
 -- p_types uses consumer filter syntax. A NULL name drops for every group on the lane.
-CREATE OR REPLACE FUNCTION tammarpg.drop_events(p_lane bigint,p_name text DEFAULT NULL,p_types text[] DEFAULT NULL,
+CREATE FUNCTION tammarpg.drop_events(p_lane bigint,p_name text DEFAULT NULL,p_types text[] DEFAULT NULL,
     p_limit integer DEFAULT 5000) RETURNS integer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE kinds text[]:=tammarpg._drop_types(p_types); gid bigint; n integer:=0;
@@ -2920,7 +2971,7 @@ $$;
 
 -- Every topic at or below p_prefix ('' for all). Resume from next_group, which
 -- is NULL once the whole tree was scanned in this call.
-CREATE OR REPLACE FUNCTION tammarpg.drop_topic_events(p_prefix text,p_name text DEFAULT NULL,p_types text[] DEFAULT NULL,
+CREATE FUNCTION tammarpg.drop_topic_events(p_prefix text,p_name text DEFAULT NULL,p_types text[] DEFAULT NULL,
     p_limit integer DEFAULT 5000,p_after bigint DEFAULT 0) RETURNS TABLE(dropped integer,next_group bigint)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE kinds text[]:=tammarpg._drop_types(p_types); gid bigint;
@@ -2946,7 +2997,7 @@ $$;
 
 -- Bounded calls; returns true once the group is gone. The first call stops filter routing.
 -- A call finding less than a full batch locks the lane, waits for held rows and discards the rest.
-CREATE OR REPLACE FUNCTION tammarpg.drop_consumer_group(p_lane bigint,p_name text,p_limit integer DEFAULT 5000)
+CREATE FUNCTION tammarpg.drop_consumer_group(p_lane bigint,p_name text,p_limit integer DEFAULT 5000)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE g tammarpg.consumer_group%ROWTYPE; n integer;
 BEGIN

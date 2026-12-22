@@ -175,9 +175,9 @@ BEGIN
             INSERT INTO tammarpg.shared_event(event_id,lane_id,event_type,pack_id,created_at,scheduled_at,expires_at,payload,signature)
             SELECT id,p_lane,first_kind,packs[(ord+63)/64],created,first_at,coalesce(first_at,created)+p_ttl,body,coalesce(sig,sha256(body))
             FROM unnest(p_ids,p_payloads,p_signatures) WITH ORDINALITY a(id,body,sig,ord) ORDER BY id
-            ON CONFLICT(event_id) DO NOTHING RETURNING event_id,pack_id,octet_length(payload) AS size
+            ON CONFLICT(event_id) DO NOTHING RETURNING event_id,pack_id
         ), parts AS MATERIALIZED (
-            SELECT i.pack_id,count(*)::integer AS items,sum(i.size) AS size,array_agg(i.event_id ORDER BY i.event_id) AS ids,
+            SELECT i.pack_id,count(*)::integer AS items,array_agg(i.event_id ORDER BY i.event_id) AS ids,
                    64*(array_position(packs,i.pack_id)-1) AS skipped FROM ins i GROUP BY i.pack_id
         ), members AS (
             -- Keep the published order unless part of the 64 already existed.
@@ -185,9 +185,10 @@ BEGIN
             SELECT p.pack_id,CASE WHEN p.items=least(64,n-p.skipped)
                 THEN p_ids[array_lower(p_ids,1)+p.skipped:array_lower(p_ids,1)+p.skipped+63] ELSE p.ids END FROM parts p
         ), routed AS (
-            INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id,batchable)
-            SELECT p.pack_id,g.group_id,p.items,first_at IS NOT NULL,coalesce(first_at,created),
-                   coalesce(first_at,created)+p_ttl,p.ids[1],p.items=64 AND p.size<=1048576
+            -- Packs become ready a microsecond apart, so claims take them in the published order.
+            INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id)
+            SELECT p.pack_id,g.group_id,p.items,first_at IS NOT NULL,
+                   coalesce(first_at,created)+p.skipped/64*interval '1 microsecond',coalesce(first_at,created)+p_ttl,p.ids[1]
             FROM tammarpg.consumer_group g CROSS JOIN parts p
             WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind))
                 OR g.group_name=ANY(p_required)) ORDER BY p.pack_id RETURNING 1

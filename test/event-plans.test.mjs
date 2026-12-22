@@ -62,6 +62,26 @@ after(async () => {
   await root.end()
 })
 
+test('ready lanes are looked up by key after many lanes appear', { skip }, async () => {
+  for (let i = 0; i < 8; i++) await publish(await lane({ turns: '' }), ids(1))
+  await db.query('VACUUM ANALYZE tammarpg.lane,tammarpg.consumer_group,tammarpg.consumer_delivery,tammarpg.consumer_pack')
+  const old = await connect(database)
+  const pages = {}
+  const read = async () => {
+    for (const call of ['ready_event_lanes', 'ready_event_turns']) {
+      const [plan] = await rows(`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT * FROM tammarpg.${call}('turns')`, [], old)
+      pages[call] = plan['QUERY PLAN'][0].Plan['Shared Hit Blocks']
+    }
+  }
+  await read()
+  await old.query('BEGIN')
+  await old.query('INSERT INTO tammarpg.lane(lane_id) SELECT i FROM generate_series(10001,15000) i')
+  await old.query("SELECT count(tammarpg.create_consumer_group(i,'other')) FROM generate_series(10001,15000) i")
+  await read()
+  await old.query('ROLLBACK')
+  for (const [call, count] of Object.entries(pages)) assert.ok(count < 500, `${call}: ${count} pages`)
+})
+
 test('plans cached on nearly empty tables read as little of a backlog as new ones', { skip }, async () => {
   // Automatic statistics would replan the old session and hide the problem.
   const tables = ['lane', 'consumer_group', 'consumer_budget', 'consumer_delivery', 'consumer_pack', 'shared_event',
@@ -197,13 +217,16 @@ test('one event publishes with the answers of a batch', { skip }, async () => {
   assert.equal(await ack(id, 'named', [got]), 0)
 })
 
-test('a plain batch is claimed 64 events at a time without splitting it', { skip }, async () => {
-  const id = await lane({ small: '', large: '' })
-  const list = ids(1000)
+test('a plain batch is claimed in 64-event packs or whole, in the published order', { skip }, async () => {
+  const id = await lane({ small: '', large: '', capped: "p_capacity=>700,p_window=>'1 hour'" })
+  const list = ids(1000), names = items => items.map(item => item.event_id)
   assert.ok((await publish(id, list)).every(Boolean))
+  // Earlier releases read batchable as "a full frame", and one of their claims may still be running.
   assert.deepEqual((await rows(`SELECT count(*)::integer AS n,item_count,batchable FROM tammarpg.consumer_pack c
     JOIN tammarpg.consumer_group g USING(group_id) WHERE g.lane_id=$1 AND g.group_name='small' GROUP BY 2,3 ORDER BY 2`, [id])).map(row => ({ ...row })),
-  [{ n: 1, item_count: 40, batchable: false }, { n: 15, item_count: 64, batchable: true }])
+  [{ n: 1, item_count: 40, batchable: false }, { n: 15, item_count: 64, batchable: false }])
+  // Where a pack lies in the table must not decide its turn.
+  await db.query("WITH d AS (DELETE FROM tammarpg.consumer_pack WHERE state='ready' RETURNING *) INSERT INTO tammarpg.consumer_pack SELECT * FROM d ORDER BY pack_id*7919%1000")
 
   const seen = []
   for (;;) {
@@ -213,17 +236,52 @@ test('a plain batch is claimed 64 events at a time without splitting it', { skip
     assert.equal(await ack(id, 'small', items), items.length)
     seen.push(...items)
   }
-  const first = await claim(id, 'large', 1000), last = await claim(id, 'large', 1000)
-  assert.deepEqual([first.length, last.length], [960, 40])
-  assert.deepEqual([...first, ...last].map(item => item.event_id), list)
-  for (const item of [...seen, ...first, ...last]) assert.equal(item.payload.toString(), item.event_id)
-  assert.equal(await ack(id, 'large', first), 960)
-  assert.equal(await ack(id, 'large', last), 40)
-  assert.equal(new Set(seen.map(item => item.event_id)).size, 1000)
-  assert.equal(await value('SELECT count(*)::integer FROM tammarpg.consumer_delivery d JOIN tammarpg.consumer_group g USING(group_id) WHERE g.lane_id=$1', [id]), 0)
+  const whole = await claim(id, 'large', 1000)
+  for (const items of [seen, whole]) {
+    assert.deepEqual(names(items), list)
+    for (const item of items) assert.equal(item.payload.toString(), item.event_id)
+  }
+  assert.equal(await ack(id, 'large', whole), 1000)
+  const split = () => value('SELECT count(*)::integer FROM tammarpg.consumer_delivery d JOIN tammarpg.consumer_group g USING(group_id) WHERE g.lane_id=$1', [id])
+  assert.equal(await split(), 0)
+  // A rate limit takes whole packs too and splits only the one it ends in.
+  const some = await claim(id, 'capped', 1000)
+  assert.deepEqual(names(some), list.slice(0, 700))
+  assert.equal(await split(), 64)
+  assert.equal(await ack(id, 'capped', some), 700)
+  await db.query("SELECT tammarpg.set_consumer_rate($1,'capped',2000,'1 hour')", [id])
+  assert.deepEqual([...names(await claim(id, 'capped', 1000)), ...names(await claim(id, 'capped', 1000))].sort(), list.slice(700).sort())
   // A replay with some new events keeps its flags in the caller's order.
   const more = [...ids(30), ...list.slice(100, 200), ...ids(30)]
   assert.deepEqual(await publish(id, more), more.map((_, i) => i < 30 || i >= 130))
+})
+
+test('small claims use up a pack before the next, and a claim locks only what it returns', { skip }, async () => {
+  const id = await lane({ small: '', shared: '' }), list = ids(384)
+  await publish(id, list)
+  const names = items => items.map(item => item.event_id)
+  const packs = []
+  for (let i = 0; i < 384; i += 24) {
+    const items = await claim(id, 'small', 24)
+    assert.equal(await ack(id, 'small', items), 24)
+    packs.push(...names(items).map(name => list.indexOf(name) >> 6).sort())
+  }
+  assert.deepEqual(packs, list.map((_, i) => i >> 6))
+  await db.query('BEGIN')
+  assert.deepEqual(names(await claim(id, 'shared', 150)), list.slice(0, 128))
+  const other = await connect(database)
+  assert.deepEqual((await rows("SELECT * FROM tammarpg.consume_events_wire($1,'shared',1000)", [id], other)).map(item => item.event_id), list.slice(128))
+  await db.query('ROLLBACK')
+})
+
+test('a shared rate limit is spent across packs by one claim', { skip }, async () => {
+  await db.query("SELECT tammarpg.set_quota('shared',3600,150)")
+  const id = await lane({ work: '' }, ['shared']), list = ids(300)
+  await publish(id, list)
+  const items = await claim(id, 'work', 1000)
+  assert.deepEqual(items.map(item => item.event_id), list.slice(0, 150))
+  assert.equal(await value("SELECT used::integer FROM tammarpg.quota WHERE quota_key='shared'"), 150)
+  assert.equal(await ack(id, 'work', items), 150)
 })
 
 test('one claim returns whole frames or plain events, never both', { skip }, async () => {
@@ -280,4 +338,48 @@ test('leftover packs are removed without pg_cron even when no slice is idle', { 
   await finish()
   assert.ok(await value('SELECT tammarpg.maintain_events()') > 0)
   assert.equal(await present(pack), false)
+})
+
+test('a claim walks past the entries of finished events once', { skip }, async () => {
+  const id = await lane(), now = Date.now()
+  await db.query('ALTER TABLE tammarpg.consumer_delivery SET (autovacuum_enabled=off)')
+  // Every event has its own time, as when they are published one by one.
+  const put = (count, from) => value(encoded, [id, ids(count), Array.from({ length: count }, (_, i) => `t${i % 2}`), Array(count).fill('x'),
+    Array.from({ length: count }, (_, i) => new Date(from + i)), Array(count).fill(sha256('x')), null])
+  const [first, second] = [await connect(database), await connect(database)]
+  const sql = 'SELECT * FROM tammarpg.consume_events_wire($1,$2,$3,true)', limits = [1, 8]
+  async function measure() {
+    const pages = {}
+    for (const limit of limits) {
+      for (let i = 0; i < 2; i++) {
+        // The oldest events are held by another claim, so this one has to look further.
+        await first.query('BEGIN')
+        await second.query('BEGIN')
+        await rows(sql, [id, 'work', limit], first)
+        const [plan] = await rows('EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ' + sql, [id, 'work', limit], second)
+        await first.query('ROLLBACK')
+        await second.query('ROLLBACK')
+        const top = plan['QUERY PLAN'][0].Plan
+        pages[limit] = Math.min(pages[limit] ?? Infinity, top['Shared Hit Blocks'] + top['Shared Read Blocks'])
+      }
+    }
+    return pages
+  }
+  for (let i = 0; i < 20; i++) await put(1000, now - 60_000 + i * 1000)
+  for (;;) {
+    const items = await rows(sql, [id, 'work', 1000])
+    if (!items.length) break
+    await ack(id, 'work', items)
+  }
+  await put(500, now - 10_000)
+  const dead = await measure()
+  const [walk] = await rows(`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT d.visible_at FROM tammarpg.consumer_delivery d
+    WHERE d.group_id=(SELECT group_id FROM tammarpg.consumer_group WHERE lane_id=$1) AND d.state='ready' AND d.scheduled ORDER BY d.visible_at LIMIT 1`, [id])
+  const past = walk['QUERY PLAN'][0].Plan['Shared Hit Blocks']
+  await db.query('VACUUM tammarpg.consumer_delivery')
+  const clean = await measure()
+  assert.ok(past > 40, `${past} pages of finished entries`)
+  for (const limit of limits) {
+    assert.ok(dead[limit] - clean[limit] < 1.5 * past, `limit ${limit}: ${clean[limit]} pages after vacuum, ${dead[limit]} before, ${past} to walk once`)
+  }
 })

@@ -2,15 +2,15 @@
 -- p_limit rows (a pack holds up to 1000 events) and returns events dropped; repeat until 0.
 
 -- SKIP LOCKED leaves rows a worker holds. p_types holds LIKE patterns from _drop_types.
-CREATE OR REPLACE FUNCTION tammarpg._drop_group_events(p_group bigint,p_types text[],p_limit integer)
-RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET enable_seqscan=off AS $$
+CREATE FUNCTION tammarpg._drop_group_events(p_group bigint,p_types text[],p_limit integer)
+RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE dropped integer; rows integer; items integer;
 BEGIN
     WITH picked AS MATERIALIZED (
         SELECT c.ctid AS pos FROM tammarpg.consumer_pack c
         WHERE c.scheduled=ANY('{f,t}'::boolean[]) AND c.group_id=p_group AND c.state='ready'
           AND (p_types IS NULL OR EXISTS(SELECT FROM tammarpg.shared_event e WHERE e.event_id=c.min_event_id
-               AND e.event_type LIKE ANY(p_types) OFFSET 0))
+               AND e.event_type LIKE ANY(p_types)))
         LIMIT p_limit FOR UPDATE OF c SKIP LOCKED
     ), changed AS (
         UPDATE tammarpg.consumer_pack c SET state='discarded' FROM picked p WHERE c.ctid=p.pos
@@ -22,7 +22,7 @@ BEGIN
         SELECT d.ctid AS pos FROM tammarpg.consumer_delivery d
         WHERE d.scheduled=ANY('{f,t}'::boolean[]) AND d.group_id=p_group AND d.state='ready'
           AND (p_types IS NULL OR EXISTS(SELECT FROM tammarpg.shared_event e WHERE e.event_id=d.event_id
-               AND e.event_type LIKE ANY(p_types) OFFSET 0))
+               AND e.event_type LIKE ANY(p_types)))
         LIMIT p_limit-rows FOR UPDATE OF d SKIP LOCKED
     ) UPDATE tammarpg.consumer_delivery d SET state='discarded',receipt=NULL
     FROM picked p WHERE d.ctid=p.pos;
@@ -34,7 +34,7 @@ BEGIN
         SELECT d.ctid AS pos FROM tammarpg.consumer_delivery d
         WHERE d.group_id=p_group AND d.state='dead'
           AND (p_types IS NULL OR EXISTS(SELECT FROM tammarpg.shared_event e WHERE e.event_id=d.event_id
-               AND e.event_type LIKE ANY(p_types) OFFSET 0))
+               AND e.event_type LIKE ANY(p_types)))
         LIMIT p_limit-rows FOR UPDATE OF d SKIP LOCKED
     ) UPDATE tammarpg.consumer_delivery d SET state='discarded',receipt=NULL
     FROM picked p WHERE d.ctid=p.pos;
@@ -45,7 +45,7 @@ $$;
 
 -- Filters as LIKE patterns (NULL for all), matching _consumer_route_keys: 'a.b' is that
 -- type, 'a.b.*' any type under 'a.b.'. '_' is the only LIKE metacharacter filters allow.
-CREATE OR REPLACE FUNCTION tammarpg._drop_types(p_types text[]) RETURNS text[]
+CREATE FUNCTION tammarpg._drop_types(p_types text[]) RETURNS text[]
 LANGUAGE sql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
     SELECT CASE WHEN p_types IS NULL OR '*'=ANY(f) THEN NULL
                 ELSE ARRAY(SELECT replace(CASE WHEN right(k,2)='.*' THEN left(k,-1) ELSE k END,'_','\_')
@@ -54,7 +54,7 @@ LANGUAGE sql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
 $$;
 
 -- p_types uses consumer filter syntax. A NULL name drops for every group on the lane.
-CREATE OR REPLACE FUNCTION tammarpg.drop_events(p_lane bigint,p_name text DEFAULT NULL,p_types text[] DEFAULT NULL,
+CREATE FUNCTION tammarpg.drop_events(p_lane bigint,p_name text DEFAULT NULL,p_types text[] DEFAULT NULL,
     p_limit integer DEFAULT 5000) RETURNS integer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE kinds text[]:=tammarpg._drop_types(p_types); gid bigint; n integer:=0;
@@ -77,7 +77,7 @@ $$;
 
 -- Every topic at or below p_prefix ('' for all). Resume from next_group, which
 -- is NULL once the whole tree was scanned in this call.
-CREATE OR REPLACE FUNCTION tammarpg.drop_topic_events(p_prefix text,p_name text DEFAULT NULL,p_types text[] DEFAULT NULL,
+CREATE FUNCTION tammarpg.drop_topic_events(p_prefix text,p_name text DEFAULT NULL,p_types text[] DEFAULT NULL,
     p_limit integer DEFAULT 5000,p_after bigint DEFAULT 0) RETURNS TABLE(dropped integer,next_group bigint)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE kinds text[]:=tammarpg._drop_types(p_types); gid bigint;
@@ -103,7 +103,7 @@ $$;
 
 -- Bounded calls; returns true once the group is gone. The first call stops filter routing.
 -- A call finding less than a full batch locks the lane, waits for held rows and discards the rest.
-CREATE OR REPLACE FUNCTION tammarpg.drop_consumer_group(p_lane bigint,p_name text,p_limit integer DEFAULT 5000)
+CREATE FUNCTION tammarpg.drop_consumer_group(p_lane bigint,p_name text,p_limit integer DEFAULT 5000)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE g tammarpg.consumer_group%ROWTYPE; n integer;
 BEGIN
