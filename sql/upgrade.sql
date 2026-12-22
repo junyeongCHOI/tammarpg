@@ -7,6 +7,8 @@ BEGIN;
 SET LOCAL search_path = pg_catalog, pg_temp;
 SET LOCAL TIME ZONE 'UTC';
 ALTER TABLE tammarpg.shared_event SET (toast_tuple_target=8160);
+CREATE TABLE IF NOT EXISTS tammarpg.kept_body (max_bytes integer NOT NULL CHECK (max_bytes>0));
+REVOKE ALL ON tammarpg.kept_body FROM PUBLIC;
 \if :full_install
   \ir batches/jobs.sql
   ALTER FUNCTION tammarpg.solo_turn SET enable_seqscan=off;

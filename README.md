@@ -180,11 +180,13 @@ It runs in one transaction and keeps queued work and grants. Clients can keep pu
 
 Use time-ordered IDs such as `uuidv7()` for event and job IDs. A random UUIDv4 lands on a random index page, and the first change to a page after each checkpoint writes the whole 8 KiB page to WAL. With one million IDs in history, random IDs wrote about 6.3 KB of WAL per event and UUIDv7 IDs about 2.6 KB. Setting `wal_compression = zstd` and spacing checkpoints further apart (`checkpoint_timeout`, `max_wal_size`) shrinks the remaining page images.
 
+When an event finishes, maintenance clears its body, which rewrites the row. After the owner runs `SELECT tammarpg.keep_event_bodies(1024)`, bodies of up to 1,024 bytes stay until the ID is deleted. With 100-byte bodies and 640 events per cleanup, this cut the WAL for closing an event from about 480 to 130 bytes. With one event per cleanup it saved nothing. The bodies take up space for those 24 hours, so use it only when they are small. `0` restores the default.
+
 Maintenance does not remove the following rows:
 
 - Dead letters keep their payloads. Consumer groups can redrive or discard them. Failed queue jobs have no discard call.
 - A paused consumer group still receives new events. Events without a TTL stay until the group consumes them, as do events kept for a required consumer that has not registered. `dropEvents` and `dropConsumerGroup` remove them.
-- With `history_hours=0`, every completed ID is kept.
+- With `history_hours=0`, every completed ID is kept, along with any body `keep_event_bodies` left in place.
 
 `cron/register.sql` keeps successful pg_cron runs for one hour and other outcomes for seven days. To stop recording runs, set `cron.log_run = off`.
 

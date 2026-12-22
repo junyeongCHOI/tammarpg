@@ -1287,6 +1287,9 @@ CREATE TABLE tammarpg.closed_frame (
 );
 CREATE INDEX closed_frame_deadline ON tammarpg.closed_frame(closed_at);
 REVOKE ALL ON tammarpg.closed_frame FROM PUBLIC;
+-- Set by keep_event_bodies. Without a row, every body is cleared as its event closes.
+CREATE TABLE tammarpg.kept_body (max_bytes integer NOT NULL CHECK (max_bytes>0));
+REVOKE ALL ON tammarpg.kept_body FROM PUBLIC;
 
 CREATE TABLE tammarpg.consumer_pack (
     pack_id bigint NOT NULL,
@@ -2705,6 +2708,19 @@ END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._sweep_orphan_consumer_packs(integer) FROM PUBLIC;
 
+-- Run as the owner. Bodies up to p_bytes stay until their IDs are purged, which closes 2..64 events with
+-- one row instead of rewriting each. 0, the default, clears every body as its event closes.
+CREATE OR REPLACE FUNCTION tammarpg.keep_event_bodies(p_bytes integer) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    IF p_bytes IS NULL OR p_bytes<0 THEN RAISE invalid_parameter_value; END IF;
+    LOCK TABLE tammarpg.kept_body IN SHARE ROW EXCLUSIVE MODE;
+    DELETE FROM tammarpg.kept_body;
+    INSERT INTO tammarpg.kept_body SELECT p_bytes WHERE p_bytes>0;
+END
+$$;
+REVOKE ALL ON FUNCTION tammarpg.keep_event_bodies(integer) FROM PUBLIC;
+
 -- Unresolved dead letters still pin the original.
 CREATE OR REPLACE FUNCTION tammarpg._maintain_consumer_events(p_limit integer,p_hours integer)
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET TimeZone='UTC' SET enable_seqscan=off AS $$
@@ -2714,6 +2730,7 @@ DECLARE
     whole_packs boolean;
     n integer:=0;
     m integer;
+    keep integer;
 BEGIN
     IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 50000 OR p_hours IS NULL OR
        (p_hours<>0 AND p_hours NOT BETWEEN 24 AND 876000) OR
@@ -2793,6 +2810,28 @@ BEGIN
     END IF;
     n:=n+m+coalesce(cardinality(ids),0);
     ids:=ids||packed_ids||expired_ids;
+    IF cardinality(ids)>1 THEN SELECT k.max_bytes INTO keep FROM tammarpg.kept_body k; END IF;
+    IF keep IS NOT NULL THEN
+        -- Larger, framed and lone events go on to the statement below.
+        WITH closed AS MATERIALIZED (
+            SELECT r.event_id,CASE WHEN r.small AND (r.i<r.n OR r.n%64<>1) THEN (r.i-1)/64 END AS part
+            FROM (
+                SELECT s.event_id,s.small,row_number() OVER w AS i,count(*) OVER w AS n FROM (
+                    SELECT e.event_id,e.frame_index IS NULL AND octet_length(e.payload)<=keep AS small
+                    FROM tammarpg.shared_event e WHERE e.event_id=ANY(ids) AND e.closed_at IS NULL AND NOT EXISTS
+                      (SELECT FROM tammarpg.consumer_delivery d WHERE d.event_id=e.event_id OFFSET 0)
+                      AND (intact_packs IS NULL OR e.pack_id IS NULL OR e.pack_id<>ALL(intact_packs))
+                      AND (whole_packs OR e.pack_id IS NULL OR NOT EXISTS(SELECT FROM tammarpg.consumer_pack c
+                          WHERE c.pack_id=e.pack_id OFFSET 0))
+                ) s WINDOW w AS (PARTITION BY s.small)
+            ) r
+        ), kept AS (
+            INSERT INTO tammarpg.closed_frame(frame_id,closed_at,event_ids)
+            SELECT nextval('tammarpg.consumer_pack_id'),t,array_agg(event_id) FROM closed
+            WHERE part IS NOT NULL GROUP BY part
+        )
+        SELECT array_agg(event_id) FILTER (WHERE part IS NULL) INTO ids FROM closed;
+    END IF;
     IF ids IS NOT NULL THEN
         -- Concurrent splits may leave shared IDs until the final event closes.
         WITH closed AS (

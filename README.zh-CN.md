@@ -180,11 +180,13 @@ psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/upgrade.sql
 
 事件和任务 ID 请使用 `uuidv7()` 这类按时间递增的 ID。随机的 UUIDv4 会落在索引的任意页上，而检查点之后首次修改的页会把整页 8 KiB 写入 WAL。在历史中保留 100 万个 ID 时，随机 ID 每个事件约写入 6.3 KB WAL，UUIDv7 约为 2.6 KB。开启 `wal_compression = zstd` 并拉长检查点间隔（`checkpoint_timeout`、`max_wal_size`）可以进一步减少剩余的整页镜像。
 
+事件处理完成后，维护任务会清除其正文，这需要重写整行。由所有者执行 `SELECT tammarpg.keep_event_bodies(1024)` 后，不超过 1,024 字节的正文会一直保留到 ID 被删除。正文为 100 字节、每次清理 640 个事件时，这一步的 WAL 从每个事件约 480 字节降到 130 字节。每次只清理一个事件时没有减少。保留的正文会占用 24 小时的存储空间，因此只适合较小的正文。传入 `0` 可恢复默认行为。
+
 以下数据不会被维护任务删除：
 
 - 失败事件会连同正文一起保留。消费者组的失败事件可以重新投递或丢弃，但队列任务的失败没有丢弃函数。
 - 已暂停的消费者组仍会收到新事件。没有 TTL 的事件会一直保留到该组处理为止，为尚未注册的必需消费者保留的事件也是如此。可用 `dropEvents` 和 `dropConsumerGroup` 删除。
-- 当 `history_hours=0` 时，所有已完成的 ID 都会保留。
+- 当 `history_hours=0` 时，所有已完成的 ID 都会保留，`keep_event_bodies` 留下的正文也一并保留。
 
 `cron/register.sql` 会将成功的 pg_cron 运行记录保留 1 小时，其他结果保留 7 天。如果不需要运行记录，请设置 `cron.log_run = off`。
 
