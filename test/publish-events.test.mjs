@@ -68,11 +68,11 @@ const cases = {
     event(''), event(all), event(magic), event(Buffer.alloc(5000, all)), event('a,"b" \\ {NULL} 한글'),
     event('named null', { type: 'test.null' }), event('null', { type: 'null' }),
     event('later', { scheduledAt: later }), event('now', { scheduledAt: null })] }),
-  'a pack': () => ({ call: events(100) }),
+  'more than one pack': () => ({ call: events(100) }),
   'a scheduled pack with a lifetime': () => ({ ttl: 1000, call: events(8, { scheduledAt: later }) }),
-  'a pack in which some are already published': () => {
-    const call = events(20)
-    return { first: [call[3], call[19]], call }
+  'packs in which some or all are already published': () => {
+    const call = events(130)
+    return { first: [call[3], ...call.slice(64, 128)], call }
   },
   'rows in which some are already published': () => {
     const call = [...events(3), event('later', { scheduledAt: later })]

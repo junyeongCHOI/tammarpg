@@ -74,8 +74,8 @@ export class EventQueue {
   /**
    * Publishes 1..1000 events in one statement, all or none, and returns publishEvent's result for each in
    * order. Every event must name the same required consumers. Eight or more, all of one type and time, are
-   * stored as one pack, which a read with a smaller limit splits into rows. That costs more than reading
-   * events published singly, so publish no more per call than consumers read at once.
+   * stored in packs of up to 64. A read with a limit below a pack's size splits it into rows, which costs
+   * more than reading events published singly, so read with a limit of 64 or more.
    */
   async publishEvents(lane: LaneId, events: readonly EventToPublish[], ttlMs?: number): Promise<boolean[]> {
     if (!Array.isArray(events)) throw new TypeError('Expected an array of events');
