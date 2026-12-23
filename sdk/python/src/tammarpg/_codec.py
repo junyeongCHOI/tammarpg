@@ -32,7 +32,6 @@ class Codec:
                for n in (threshold_bytes, min_savings_bytes, max_bytes)):
             raise ValueError("invalid compression size")
         self.raw = mode == "raw"
-        self._passthrough = mode in ("raw", "decode")
         self.shared = mode == "pack" and compress
         self.threshold = threshold_bytes
         self.savings = min_savings_bytes
@@ -53,11 +52,11 @@ class Codec:
 
     def can_store_raw(self, body: bytes) -> bool:
         self.check(body)
-        return self._passthrough or (len(body) < self.threshold and not body.startswith(MAGIC))
+        return self.raw or ((self._writer is None or len(body) < self.threshold) and not body.startswith(MAGIC))
 
     def encode(self, body: bytes) -> bytes:
         self.check(body)
-        if self._passthrough:
+        if self.raw:
             return body
         if self._writer is not None and len(body) >= self.threshold:
             packed = self._writer.compress(body)
@@ -111,7 +110,7 @@ class Codec:
             raise ValueError("expected text without NUL")
         body = text.encode()
         self.check(body)
-        if self._passthrough:
+        if self.raw:
             return text
         if self._writer is not None and len(body) >= self.threshold:
             wire = self.encode(body)

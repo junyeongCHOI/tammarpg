@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use tokio_postgres::Row;
 
-use crate::wire::{Decoder, FRAME_COUNT, ticket};
+use crate::wire::{Decoder, FRAME_COUNT, Frame, ticket};
 use crate::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +24,7 @@ impl Queue {
         Ok(self.consume_events(lane, group, 1, options).await?.pop())
     }
 
+    /// Fails each event whose payload cannot be decoded and returns the others, so none may be left.
     pub async fn consume_events(
         &self,
         lane: LaneId,
@@ -31,6 +32,34 @@ impl Queue {
         limit: i32,
         options: ConsumeOptions<'_>,
     ) -> Result<Vec<Delivery>> {
+        Ok(self.claim(lane, group, limit, options).await?.events)
+    }
+
+    pub(crate) async fn claim(
+        &self,
+        lane: LaneId,
+        group: &str,
+        limit: i32,
+        options: ConsumeOptions<'_>,
+    ) -> Result<Claimed> {
+        let claim = self.claim_rows(lane, group, limit, options).await?;
+        for (reason, receipts) in &claim.rejected {
+            if let Err(error) = self.fail_events(lane, group, receipts, reason).await
+                && claim.events.is_empty()
+            {
+                return Err(error);
+            } // Otherwise their leases end on their own; do not lose the events that can be handled.
+        }
+        Ok(claim)
+    }
+
+    async fn claim_rows(
+        &self,
+        lane: LaneId,
+        group: &str,
+        limit: i32,
+        options: ConsumeOptions<'_>,
+    ) -> Result<Claimed> {
         check_name(group, 128)?;
         check_limit(limit, 1000)?;
         let _slot = if limit == 1 {
@@ -183,6 +212,10 @@ impl Queue {
         rows.iter()
             .zip(payloads)
             .map(|(row, payload)| {
+                let (payload, payload_error) = match payload {
+                    Ok(payload) => (payload, None),
+                    Err(reason) => (Bytes::new(), Some(reason)),
+                };
                 Ok(DeadLetter {
                     id: row.try_get(0)?,
                     event_type: row.try_get(1)?,
@@ -193,6 +226,7 @@ impl Queue {
                     worker: row.try_get(6)?,
                     scheduled_at: row.try_get(7)?,
                     expires_at: row.try_get(8)?,
+                    payload_error,
                 })
             })
             .collect()
@@ -286,18 +320,49 @@ impl Queue {
     }
 }
 
-fn whole_frames(rows: &[Row], mut decoder: Decoder) -> Result<Vec<Delivery>> {
+pub(crate) struct Claimed {
+    pub(crate) events: Vec<Delivery>,
+    /// Events claimed, including the rejected ones.
+    pub(crate) count: usize,
+    /// The claim began with a pack.
+    pub(crate) pack: bool,
+    /// Receipts of the events whose payload cannot be decoded, by reason.
+    rejected: BTreeMap<String, Vec<Uuid>>,
+}
+
+fn undecodable(error: impl std::fmt::Display) -> String {
+    let reason: String = error.to_string().chars().take(512).collect();
+    format!("Payload cannot be decoded: {}", reason.replace('\0', ""))
+}
+
+fn whole_frames(rows: &[Row], mut decoder: Decoder) -> Result<Claimed> {
     let mut delivered = Vec::with_capacity(rows.len() * FRAME_COUNT);
+    let mut rejected = BTreeMap::<String, Vec<Uuid>>::new();
+    let mut count = 0;
     for row in rows {
         let ids: Vec<Uuid> = row.try_get(11)?;
-        let frame = decoder.frame(row.try_get(10)?)?;
-        if ids.len() != frame.len() {
-            return Err(Error::Wire("whole frame membership mismatch"));
-        }
         let receipt: Uuid = row.try_get(3)?;
         if receipt.as_u128() & 0xfff != 1 || receipt.as_bytes()[6] >> 4 != 8 {
             return Err(Error::Wire("invalid whole frame receipt"));
         }
+        count += ids.len();
+        let frame = decoder.frame(row.try_get(10)?).and_then(|frame| {
+            if ids.len() == frame.len() {
+                Ok(frame)
+            } else {
+                Err(Error::Wire("whole frame membership mismatch"))
+            }
+        });
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(error) => {
+                rejected
+                    .entry(undecodable(error))
+                    .or_default()
+                    .extend((0..ids.len()).map(|index| ticket(receipt, index)));
+                continue;
+            }
+        };
         let kind: &str = row.try_get(1)?;
         let attempt = row.try_get(4)?;
         let scheduled_at = row.try_get(5)?;
@@ -316,26 +381,40 @@ fn whole_frames(rows: &[Row], mut decoder: Decoder) -> Result<Vec<Delivery>> {
             });
         }
     }
-    Ok(delivered)
+    Ok(Claimed {
+        events: delivered,
+        count,
+        pack: true,
+        rejected,
+    })
 }
 
-fn individual_rows(rows: &[Row], decoder: Decoder) -> Result<Vec<Delivery>> {
-    let payloads = payloads(rows, 8, decoder)?;
-    rows.iter()
-        .zip(payloads)
-        .map(|(row, payload)| {
-            Ok(Delivery {
+/// One bad body costs only its own event, or its own frame.
+fn individual_rows(rows: &[Row], decoder: Decoder) -> Result<Claimed> {
+    let mut claim = Claimed {
+        events: Vec::with_capacity(rows.len()),
+        count: rows.len(),
+        pack: false,
+        rejected: BTreeMap::new(),
+    };
+    for (i, (row, payload)) in rows.iter().zip(payloads(rows, 8, decoder)?).enumerate() {
+        let receipt: Uuid = row.try_get(3)?;
+        claim.pack |= i == 0 && receipt.get_version_num() == 8;
+        match payload {
+            Ok(payload) => claim.events.push(Delivery {
                 id: row.try_get(0)?,
                 event_type: row.try_get(1)?,
                 payload,
-                receipt: row.try_get(3)?,
+                receipt,
                 attempt: row.try_get(4)?,
                 scheduled_at: row.try_get(5)?,
                 expires_at: row.try_get(6)?,
                 ack_due_at: row.try_get(7)?,
-            })
-        })
-        .collect()
+            }),
+            Err(reason) => claim.rejected.entry(reason).or_default().push(receipt),
+        }
+    }
+    Ok(claim)
 }
 
 #[derive(Default)]
@@ -343,39 +422,65 @@ struct Members<'a> {
     wire: Option<&'a [u8]>,
     rows: Vec<(usize, usize)>,
     seen: u64,
+    invalid: Option<&'static str>,
 }
 
-fn payloads(rows: &[Row], offset: usize, mut decoder: Decoder) -> Result<Vec<Bytes>> {
+impl Members<'_> {
+    fn decode(&self, decoder: &mut Decoder) -> Result<Frame> {
+        if let Some(reason) = self.invalid {
+            return Err(Error::Wire(reason));
+        }
+        let frame = decoder.frame(self.wire.ok_or(Error::Wire("missing frame data"))?)?;
+        if self.rows.iter().any(|&(_, index)| index >= frame.len()) {
+            return Err(Error::Wire("frame member index out of bounds"));
+        }
+        Ok(frame)
+    }
+}
+
+/// The payload of each row, or why it cannot be decoded.
+fn payloads(
+    rows: &[Row],
+    offset: usize,
+    mut decoder: Decoder,
+) -> Result<Vec<std::result::Result<Bytes, String>>> {
     let mut frames = HashMap::<i64, Members<'_>>::new();
     let mut output = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
         let Some(id) = row.try_get::<_, Option<i64>>(offset)? else {
-            output.push(decoder.payload(row.try_get(2)?)?);
+            output.push(decoder.payload(row.try_get(2)?).map_err(undecodable));
             continue;
         };
         let index = row.try_get::<_, i32>(offset + 1)? as usize;
         let members = frames.entry(id).or_default();
-        if index >= FRAME_COUNT || members.seen & (1 << index) != 0 {
-            return Err(Error::Wire("invalid or duplicate frame member index"));
+        let bit = 1 << (index % FRAME_COUNT);
+        if index >= FRAME_COUNT || members.seen & bit != 0 {
+            members.invalid = Some("invalid or duplicate frame member index");
         }
-        members.seen |= 1 << index;
+        members.seen |= bit;
         members.rows.push((i, index));
         if let Some(wire) = row.try_get::<_, Option<&[u8]>>(offset + 2)?
             && members.wire.replace(wire).is_some()
         {
-            return Err(Error::Wire("duplicate frame data"));
+            members.invalid = Some("duplicate frame data");
         }
-        output.push(Bytes::new());
+        output.push(Ok(Bytes::new()));
     }
     // Decode each frame once. Partial reads copy only claimed members.
     for members in frames.into_values() {
-        let frame = decoder.frame(members.wire.ok_or(Error::Wire("missing frame data"))?)?;
-        let complete = members.rows.len() == frame.len();
-        for (i, index) in members.rows {
-            if index >= frame.len() {
-                return Err(Error::Wire("frame member index out of bounds"));
+        match members.decode(&mut decoder) {
+            Ok(frame) => {
+                let complete = members.rows.len() == frame.len();
+                for (i, index) in members.rows {
+                    output[i] = Ok(frame.member(index, complete));
+                }
             }
-            output[i] = frame.member(index, complete);
+            Err(error) => {
+                let reason = undecodable(error);
+                for (i, _) in members.rows {
+                    output[i] = Err(reason.clone());
+                }
+            }
         }
     }
     Ok(output)

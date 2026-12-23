@@ -63,6 +63,8 @@ class DeadLetter:
     worker: str | None
     scheduled_at: datetime | None
     expires_at: datetime | None
+    # Set, with an empty payload, when the stored payload cannot be decoded.
+    payload_error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

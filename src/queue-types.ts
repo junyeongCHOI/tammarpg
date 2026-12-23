@@ -65,7 +65,9 @@ export interface QueueOptions extends Omit<pg.PoolConfig, 'onConnect' | 'Client'
   /** Total queued and in-flight producer bytes. Defaults to autoBatch.maxPendingBytes or 64 MiB. */
   maxPendingBytes?: number;
   /** Default 'pack' for matching events. True compresses each body independently.
-   * 'decode' only reads compressed data. False disables the codec in both directions. */
+   * 'decode' reads compressed data but never compresses. False disables the codec in both directions,
+   * so use it only if every other producer and consumer does too: a payload that starts with the reserved
+   * prefix is then not escaped, and a consumer with the codec rejects or alters it. */
   compression?: boolean | (CompressionOptions & { mode?: 'individual' | 'pack' }) | 'decode' | 'pack';
   /** Optional producer-only PostgreSQL pipeline. Each operation has its own Sync. */
   pipelineDepth?: number;

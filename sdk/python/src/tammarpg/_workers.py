@@ -32,19 +32,18 @@ async def process_events(
     """claimed learns the size of the claim before any handler runs, and whether the lane may hold more."""
     if not callable(handler):
         raise TypeError("handler must be callable")
-    events = await queue.consume_events(lane, group, limit, scheduled=scheduled, worker=worker)
-    count = len(events)
+    events, count, first, _ = await queue._claim(lane, group, limit, scheduled, worker)
     if claimed:
         # A pack is claimed whole, so a short one says nothing about the lane. Short single events usually
         # drain it; if a pack was behind them, the next scan finds it.
-        claimed(count, count == limit or count > 0 and events[0].receipt.version == 8)
-    if not count:
-        return 0
+        claimed(count, count == limit or first is not None and first.version == 8)
+    if not events:
+        return count
 
     tickets: list[UUID | None] = [event.receipt for event in events]
     rejected: dict[str, list[UUID]] = {}
     errors: list[Exception] = []
-    indices = iter(range(count))
+    indices = iter(range(len(events)))
 
     async def work() -> None:
         for i in indices:
@@ -62,10 +61,10 @@ async def process_events(
                 error.__cause__ = cause
                 errors.append(error)
 
-    if concurrency == 1 or count == 1:
+    if concurrency == 1 or len(events) == 1:
         await work()
     else:
-        await _run(work, min(count, concurrency))
+        await _run(work, min(len(events), concurrency))
     events.clear()
 
     successes = [ticket for ticket in tickets if ticket is not None]

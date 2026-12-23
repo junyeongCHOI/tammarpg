@@ -63,6 +63,8 @@ export interface DeliveredEvent extends EventBody {
 }
 
 export interface DeadLetter extends EventBody {
+  /** Set, with an empty payload, when the stored payload cannot be decoded. */
+  readonly payloadError?: string;
   readonly reason: string;
   readonly failedAt: Date;
   readonly worker: string | null;
@@ -79,8 +81,13 @@ export function deliveredEvent([
 
 export function deadLetter([
   eventId, type, payload, attempt, reason, failedAt, worker, scheduledAt, expiresAt,
-]: DeadLetterRow): DeadLetter {
-  return { eventId, type, payload, attempt, reason, failedAt, worker, scheduledAt, expiresAt };
+]: DeadLetterRow, error?: unknown): DeadLetter {
+  const letter = { eventId, type, payload, attempt, reason, failedAt, worker, scheduledAt, expiresAt };
+  return error === undefined ? letter : { ...letter, payload: Buffer.alloc(0), payloadError: undecodable(error) };
+}
+
+export function undecodable(error: unknown): string {
+  return 'Payload cannot be decoded: ' + String((error as Error)?.message ?? error).slice(0, 512);
 }
 
 export function consumerName(value: string): string {

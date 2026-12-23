@@ -21,7 +21,7 @@ All five SDKs connect directly to PostgreSQL 15+. Node.js, Bun and Python batch 
 Use PostgreSQL 15 or later and Node.js 22.15+ on the 22.x line, or 23.8+. Run this once in a Node.js project as the database owner. Set `PGHOST`, `PGPORT` and `PGUSER` for the writer. A lane is a numbered queue. The following commands create lane 42.
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.7.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.8.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -166,7 +166,21 @@ psql -X -v publisher=app_publisher -v worker=app_worker -f node_modules/tammarpg
 psql -X -f node_modules/tammarpg/sql/cron/register.sql
 ```
 
-Without pg_cron, schedule `CALL tammarpg.cron_groups()` every second and `CALL tammarpg.cron_maintenance(1,6,24,0)` every minute. Use separate autocommit sessions. These jobs handle timeouts, release payloads and prune history. Unresolved dead letters retain their payloads.
+Without pg_cron, schedule `CALL tammarpg.cron_groups()` every second and `CALL tammarpg.cron_maintenance(1,6,24,0)` every minute. Use separate autocommit sessions. These jobs handle timeouts, release payloads and prune history. Unresolved dead letters retain their payloads. An event whose payload cannot be decoded follows its group's retry policy, and `deadLetters` lists it with `payloadError` set.
+
+### TLS
+
+If the connection crosses a network you do not control, encrypt it and verify the server's certificate. Without these settings a driver may connect in plain text or accept any certificate. To make the server refuse plain connections, use `hostssl` entries in `pg_hba.conf`.
+
+| Driver | Setting |
+| --- | --- |
+| `pg` | `sslmode=verify-full` in the connection string, or `ssl: true` in the options |
+| `Bun.sql` | `sslmode=verify-full` in the URL. `tls: true` encrypts but accepts any certificate |
+| pgx | `sslmode=verify-full` in the connection string or `PGSSLMODE=verify-full` |
+| asyncpg | `Queue.connect(dsn, ssl=ssl.create_default_context())` |
+| `tokio-postgres` | `sslmode=require` in the connection string and [a TLS connector](sdk/rust/README.md#tls) |
+
+If a private CA signed the certificate, also pass its root certificate.
 
 ### Upgrade from 1.5.1 or later
 

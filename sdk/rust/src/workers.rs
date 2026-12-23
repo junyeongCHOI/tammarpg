@@ -10,6 +10,7 @@ use futures_util::{StreamExt, stream};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Instant;
 
+use crate::receive::Claimed;
 use crate::scaling::{FOREVER, Idle, Wake};
 use crate::sleep::{QUIET, Signal, Sleeper};
 use crate::*;
@@ -100,17 +101,16 @@ impl Queue {
         if self.scope.stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        let events = self
-            .consume_events(lane, group, options.limit, options.consume)
-            .await?;
-        let count = events.len();
-        claimed(
+        let Claimed {
+            events,
             count,
-            events.first().is_some_and(|event| {
-                count == options.limit as usize || event.receipt.get_version_num() == 8
-            }),
-        );
-        let mut successes = Vec::with_capacity(count);
+            pack,
+            ..
+        } = self
+            .claim(lane, group, options.limit, options.consume)
+            .await?;
+        claimed(count, pack || count == options.limit as usize);
+        let mut successes = Vec::with_capacity(events.len());
         let mut failures = BTreeMap::<String, Vec<Uuid>>::new();
         let mut handlers = Vec::new();
         let mut record = |event_id, receipt, result: std::result::Result<(), E>| match result {

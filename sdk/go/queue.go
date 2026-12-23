@@ -125,6 +125,8 @@ type DeadLetter struct {
 	Reason    string
 	FailedAt  time.Time
 	Worker    *string
+	// PayloadError is set, and Payload nil, when the stored payload cannot be decoded.
+	PayloadError error
 }
 
 // Options configures a Queue. A nil AutoBatch sends each single call directly.

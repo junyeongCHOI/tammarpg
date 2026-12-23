@@ -1,5 +1,5 @@
 import { HEADER, bodyDigests, bodyRange, byteaArray, eventTimestamps, textArray, timestamp, unpackBodies, uuidArray } from './arrays.js';
-import { frameReceiptSuffixes, type DeliveredEvent, type DeliveryRow } from './events.js';
+import { deliveredEvent, frameReceiptSuffixes, undecodable, type DeliveredEvent, type DeliveryRow } from './events.js';
 import type { Batch, BatchResult } from './auto-batch.js';
 import { FrameCodec, frameParameter, type CompressedFrame, PayloadCodec, type CompressionOptions } from './codec.js';
 
@@ -7,6 +7,16 @@ import { FrameCodec, frameParameter, type CompressedFrame, PayloadCodec, type Co
 export type FrameRow = [null, string, null, string, number, Date | null, Date | null, Date,
   string, null, Buffer, string];
 export type EventRow = DeliveryRow | FrameRow;
+
+export interface Claim {
+  readonly events: DeliveredEvent[];
+  /** Events claimed, including the rejected ones. */
+  readonly count: number;
+  /** Receipt of the first event claimed. */
+  readonly first?: string;
+  /** Receipts of the events whose payload cannot be decoded, by reason. */
+  readonly rejected?: Map<string, string[]>;
+}
 
 const FRAME_LIMIT = 16 * 1024 * 1024;
 const BULK_SCRATCH_LIMIT = 64 * 1024;
@@ -29,6 +39,13 @@ export function compactFrame(wire: Buffer, removed: bigint): Buffer | null {
   const raw = byteaArray(bodies);
   const next = codec.encode(raw);
   return next !== raw && next.length < wire.length ? next : null;
+}
+
+function reject(rejected: Map<string, string[]>, error: unknown, receipts: string[]): void {
+  const reason = undecodable(error);
+  const same = rejected.get(reason);
+  if (same) same.push(...receipts);
+  else rejected.set(reason, receipts);
 }
 
 export class EventFrames {
@@ -179,16 +196,38 @@ export class EventFrames {
     return bodies;
   }
 
-  deliveries(rows: FrameRow[]): DeliveredEvent[] {
+  claim(rows: EventRow[]): Claim {
+    return rows[0]?.[11] != null ? this.wholeFrames(rows as FrameRow[]) : this.singleRows(rows as DeliveryRow[]);
+  }
+
+  /** One bad body costs only its own event, or its own frame. */
+  singleRows(rows: DeliveryRow[]): Claim {
+    const errors = this.decode(rows, 8);
+    const count = rows.length, first = rows[0]?.[3];
+    if (!errors) return { events: rows.map(deliveredEvent), count, first };
+    const rejected = new Map<string, string[]>();
+    for (const [row, error] of errors) reject(rejected, error, [row[3] as string]);
+    return { events: rows.filter(row => !errors.has(row)).map(deliveredEvent), count, first, rejected };
+  }
+
+  private wholeFrames(rows: FrameRow[]): Claim {
     // More than one row is returned only for complete 64-member frames.
     const events = new Array<DeliveredEvent>(rows.length * 64);
-    let count = 0;
+    let count = 0, claimed = 0;
+    let rejected: Map<string, string[]> | undefined;
     for (const row of rows) {
       const [, type, , first, attempt, scheduled, expires, due, , , data, members] = row;
-      const bodies = this.read(data);
       const ids = members.split(',');
-      if (ids.length !== bodies.length) throw new Error('Frame membership mismatch');
       const prefix = first.slice(0, 33);
+      claimed += ids.length;
+      let bodies: Buffer[];
+      try {
+        bodies = this.read(data);
+        if (ids.length !== bodies.length) throw new Error('Frame membership mismatch');
+      } catch (error) {
+        reject(rejected ??= new Map(), error, ids.map((_, i) => prefix + frameReceiptSuffixes[i]));
+        continue;
+      }
       for (let i = 0; i < ids.length; i++) {
         // Dates are mutable; copy them per event.
         events[count++] = {
@@ -199,23 +238,27 @@ export class EventFrames {
       }
     }
     events.length = count;
-    return events;
+    return { events, count: claimed, first: rows[0][3], rejected };
   }
 
-  // Partial claims copy selected bodies to avoid retaining undelivered siblings.
-  decode(rows: unknown[][], offset: number): void {
+  /**
+   * Replaces each row's payload and returns the rows where that failed, if any.
+   * Partial claims copy selected bodies to avoid retaining undelivered siblings.
+   */
+  decode(rows: unknown[][], offset: number): Map<unknown[], unknown> | undefined {
     if (!rows.length) return;
+    let errors: Map<unknown[], unknown> | undefined;
     const first = rows[0][offset];
-    if (rows.length === 1 && first == null) {
-      rows[0][2] = this.codec.decode(rows[0][2] as Buffer);
-      return;
-    }
     if (first != null && rows[0][offset + 2] != null &&
         rows.every((r, i) => r[offset] === first && r[offset + 1] === i && (!i || r[offset + 2] == null))) {
-      const bodies = this.read(rows[0][offset + 2], rows.length);
-      if (rows.length > bodies.length) throw new Error('Missing frame member');
-      for (let i = 0; i < rows.length; i++) {
-        rows[i][2] = rows.length === bodies.length ? bodies[i] : Buffer.from(bodies[i]);
+      try {
+        const bodies = this.read(rows[0][offset + 2], rows.length);
+        if (rows.length > bodies.length) throw new Error('Missing frame member');
+        for (let i = 0; i < rows.length; i++) {
+          rows[i][2] = rows.length === bodies.length ? bodies[i] : Buffer.from(bodies[i]);
+        }
+      } catch (error) {
+        return new Map(rows.map(row => [row, error]));
       }
       return;
     }
@@ -223,7 +266,11 @@ export class EventFrames {
     for (const row of rows) {
       const id = row[offset];
       if (id == null) {
-        row[2] = this.codec.decode(row[2] as Buffer);
+        try {
+          row[2] = this.codec.decode(row[2] as Buffer);
+        } catch (error) {
+          (errors ??= new Map()).set(row, error);
+        }
         continue;
       }
       frames ??= new Map();
@@ -233,24 +280,28 @@ export class EventFrames {
         frames.set(id, frame);
       }
       frame.members.push(row);
-      if (row[offset + 2] != null) {
-        if (frame.wire != null) throw new Error('Duplicate shared frame');
-        frame.wire = row[offset + 2];
-      }
+      // Null marks a repeated frame, which read() refuses.
+      if (row[offset + 2] != null) frame.wire = frame.wire === undefined ? row[offset + 2] : null;
     }
-    if (!frames) return;
+    if (!frames) return errors;
     for (const {wire, members} of frames.values()) {
-      const bodies = this.read(wire, members.length);
-      const seen = new Uint8Array(bodies.length);
-      for (const row of members) {
-        const index = row[offset + 1];
-        if (typeof index !== 'number' || !Number.isInteger(index) || !bodies[index]) {
-          throw new Error('Missing frame member');
+      try {
+        const bodies = this.read(wire, members.length);
+        const seen = new Uint8Array(bodies.length);
+        for (const row of members) {
+          const index = row[offset + 1];
+          if (typeof index !== 'number' || !Number.isInteger(index) || !bodies[index]) {
+            throw new Error('Missing frame member');
+          }
+          if (seen[index]) throw new Error('Duplicate frame member');
+          seen[index] = 1;
+          row[2] = members.length === bodies.length ? bodies[index] : Buffer.from(bodies[index]);
         }
-        if (seen[index]) throw new Error('Duplicate frame member');
-        seen[index] = 1;
-        row[2] = members.length === bodies.length ? bodies[index] : Buffer.from(bodies[index]);
+      } catch (error) {
+        errors ??= new Map();
+        for (const row of members) errors.set(row, error);
       }
     }
+    return errors;
   }
 }

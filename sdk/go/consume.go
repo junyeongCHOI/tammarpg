@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"time"
 
@@ -64,41 +65,78 @@ func (q *Queue) ConsumeEvent(ctx context.Context, lane int64, group string, opti
 	return &events[0], nil
 }
 
-// ConsumeEvents claims up to max deliveries and decompresses their payloads.
+// ConsumeEvents claims up to max deliveries and decompresses their payloads. It
+// fails each event whose payload cannot be decoded and returns the others, so
+// none may be left.
 func (q *Queue) ConsumeEvents(ctx context.Context, lane int64, group string, max int, options ClaimOptions) ([]DeliveredEvent, error) {
+	claim, err := q.claim(ctx, lane, group, max, options)
+	if err == nil {
+		err = q.reject(ctx, lane, group, claim)
+	}
+	return claim.events, err
+}
+
+type eventClaim struct {
+	events []DeliveredEvent
+	count  int  // events claimed, including the rejected ones
+	pack   bool // the claim began with a pack
+	// Receipts of the events whose payload cannot be decoded, by reason.
+	rejected map[string][]UUID
+}
+
+func (c *eventClaim) refuse(receipt UUID, err error) {
+	if c.rejected == nil {
+		c.rejected = make(map[string][]UUID)
+	}
+	reason := handlerReason(fmt.Errorf("Payload cannot be decoded: %w", err))
+	c.rejected[reason] = append(c.rejected[reason], receipt)
+}
+
+func (q *Queue) reject(ctx context.Context, lane int64, group string, claim eventClaim) error {
+	for reason, receipts := range claim.rejected {
+		// Without this call their leases end on their own, so do not lose the events that can be handled.
+		if _, err := q.FailEvents(ctx, lane, group, receipts, reason); err != nil && len(claim.events) == 0 {
+			return err
+		}
+	}
+	return nil
+}
+
+func (q *Queue) claim(ctx context.Context, lane int64, group string, max int, options ClaimOptions) (eventClaim, error) {
 	if err := limit(max); err != nil {
-		return nil, err
+		return eventClaim{}, err
 	}
 	if max == 1 {
 		gate, err := q.singles.acquire(ctx, lane, group)
 		if err != nil {
-			return nil, err
+			return eventClaim{}, err
 		}
 		defer q.singles.release(gate)
 	}
 	worker := pgtype.Text{String: options.Worker, Valid: options.Worker != ""}
 	if worker.Valid {
 		if err := checkConsumerName(options.Worker); err != nil {
-			return nil, err
+			return eventClaim{}, err
 		}
 	}
 	if q.codec.mode == Raw {
 		return q.consumeEvents(ctx, "SELECT * FROM tammarpg.consume_events($1,$2,$3,$4,$5)", lane, group, max, options.Scheduled, worker)
 	}
 	if !q.legacyReader.Load() {
-		events, err := q.consumeEvents(ctx, "SELECT * FROM tammarpg.consume_event_frames($1,$2,$3,$4,$5)", lane, group, max, options.Scheduled, worker)
+		claim, err := q.consumeEvents(ctx, "SELECT * FROM tammarpg.consume_event_frames($1,$2,$3,$4,$5)", lane, group, max, options.Scheduled, worker)
 		if code := sqlState(err); code != "42883" && code != "42501" {
-			return events, err
+			return claim, err
 		}
 		q.legacyReader.Store(true)
 	}
 	return q.consumeEvents(ctx, "SELECT w.*,NULL::uuid[] FROM tammarpg.consume_events_wire($1,$2,$3,$4,$5) w", lane, group, max, options.Scheduled, worker)
 }
 
-func (q *Queue) consumeEvents(ctx context.Context, sql string, lane int64, group string, max int, scheduled bool, worker pgtype.Text) ([]DeliveredEvent, error) {
+func (q *Queue) consumeEvents(ctx context.Context, sql string, lane int64, group string, max int, scheduled bool, worker pgtype.Text) (eventClaim, error) {
+	var claim eventClaim
 	rows, err := q.pool.Query(ctx, sql, lane, group, max, scheduled, worker)
 	if err != nil {
-		return nil, err
+		return claim, err
 	}
 	defer rows.Close()
 	var events []DeliveredEvent
@@ -116,8 +154,12 @@ func (q *Queue) consumeEvents(ctx context.Context, sql string, lane int64, group
 	}
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
-			return nil, err
+			return eventClaim{}, err
 		}
+		if claim.count == 0 {
+			claim.pack = item.Receipt[6]>>4 == 8
+		}
+		claim.count += len(members)
 		if events == nil {
 			events = make([]DeliveredEvent, 0, min(max, frameMembers))
 		} else if len(events) == frameMembers && max > frameMembers {
@@ -125,11 +167,15 @@ func (q *Queue) consumeEvents(ctx context.Context, sql string, lane int64, group
 		}
 		if len(members) != 0 {
 			var frame frameBodies
-			if err := q.codec.decodeFrame(packed, &frame); err != nil {
-				return nil, err
+			err := q.codec.decodeFrame(packed, &frame)
+			if err == nil && frame.count != len(members) {
+				err = errFrame
 			}
-			if frame.count != len(members) {
-				return nil, errFrame
+			if err != nil {
+				for i := range members {
+					claim.refuse(frameReceipt(item.Receipt, i), err)
+				}
+				continue
 			}
 			scheduled := copyTimes(item.ScheduledAt, len(members))
 			expires := copyTimes(item.ExpiresAt, len(members))
@@ -149,28 +195,44 @@ func (q *Queue) consumeEvents(ctx context.Context, sql string, lane int64, group
 			continue
 		}
 		if !id.Valid {
-			return nil, errors.New("missing delivery event ID")
+			return eventClaim{}, errors.New("missing delivery event ID")
 		}
+		claim.count++
 		item.ID = id.Bytes
 		if frameID.Valid {
-			if err := frames.add(frameID.Int64, index, packed, len(events)); err != nil {
-				return nil, err
-			}
-		} else {
-			item.Payload, err = q.codec.Decode(item.Payload)
-			if err != nil {
-				return nil, err
-			}
+			frames.add(frameID.Int64, index, packed, len(events))
+		} else if item.Payload, err = q.codec.Decode(item.Payload); err != nil {
+			claim.refuse(item.Receipt, err)
+			continue
 		}
 		events = append(events, item)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return eventClaim{}, err
 	}
-	if err := frames.fill(q.codec, func(i int, payload []byte) { events[i].Payload = payload }); err != nil {
-		return nil, err
+	var broken []bool
+	frames.fill(q.codec, func(i int, payload []byte, err error) {
+		if err != nil {
+			if broken == nil {
+				broken = make([]bool, len(events))
+			}
+			broken[i] = true
+			claim.refuse(events[i].Receipt, err)
+		}
+		events[i].Payload = payload
+	})
+	if broken != nil {
+		kept := events[:0]
+		for i, event := range events {
+			if !broken[i] {
+				kept = append(kept, event)
+			}
+		}
+		clear(events[len(kept):])
+		events = kept
 	}
-	return events, nil
+	claim.events = events
+	return claim, nil
 }
 
 func copyTimes(t *time.Time, count int) []time.Time {
@@ -201,14 +263,12 @@ type receivedFrame struct {
 	wire    []byte
 	members []receivedMember
 	seen    uint64
+	broken  bool // a repeated or invalid member
 }
 
 type receivedFrames map[int64]*receivedFrame
 
-func (frames *receivedFrames) add(id int64, index pgtype.Int4, wire []byte, row int) error {
-	if !index.Valid || index.Int32 < 0 || index.Int32 >= frameMembers {
-		return errFrame
-	}
+func (frames *receivedFrames) add(id int64, index pgtype.Int4, wire []byte, row int) {
 	if *frames == nil {
 		*frames = make(receivedFrames)
 	}
@@ -217,36 +277,37 @@ func (frames *receivedFrames) add(id int64, index pgtype.Int4, wire []byte, row 
 		frame = &receivedFrame{}
 		(*frames)[id] = frame
 	}
-	bit := uint64(1) << index.Int32
-	if frame.seen&bit != 0 || wire != nil && frame.wire != nil {
-		return errFrame
+	bit := uint64(1) << (uint32(index.Int32) % frameMembers)
+	if !index.Valid || index.Int32 < 0 || index.Int32 >= frameMembers || frame.seen&bit != 0 || wire != nil && frame.wire != nil {
+		frame.broken = true
 	}
 	frame.seen |= bit
 	frame.members = append(frame.members, receivedMember{row: row, index: int(index.Int32)})
 	if wire != nil {
 		frame.wire = wire
 	}
-	return nil
 }
 
-func (frames receivedFrames) fill(codec *PayloadCodec, set func(int, []byte)) error {
+// fill sets the payload of every member, or the error that its whole frame shares.
+func (frames receivedFrames) fill(codec *PayloadCodec, set func(int, []byte, error)) {
 	for _, received := range frames {
 		var frame frameBodies
-		if err := codec.decodeFrame(received.wire, &frame); err != nil {
-			return err
+		err := codec.decodeFrame(received.wire, &frame)
+		if err == nil && (received.broken || bits.Len64(received.seen) > frame.count) {
+			err = errFrame
 		}
 		for _, member := range received.members {
-			if member.index >= frame.count {
-				return errFrame
+			if err != nil {
+				set(member.row, nil, err)
+				continue
 			}
 			body := frame.bodies[member.index]
 			if len(received.members) != frame.count {
 				body = bytes.Clone(body)
 			}
-			set(member.row, body)
+			set(member.row, body, nil)
 		}
 	}
-	return nil
 }
 
 func (q *Queue) AckEvent(ctx context.Context, lane int64, group string, receipt UUID) (bool, error) {
@@ -359,23 +420,18 @@ func (q *Queue) DeadLetters(ctx context.Context, lane int64, group string, max i
 			letters = make([]DeadLetter, 0, min(max, frameMembers))
 		}
 		if frameID.Valid {
-			if err := frames.add(frameID.Int64, index, packed, len(letters)); err != nil {
-				return nil, err
-			}
-		} else {
-			item.Payload, err = q.codec.Decode(item.Payload)
-			if err != nil {
-				return nil, err
-			}
+			frames.add(frameID.Int64, index, packed, len(letters))
+		} else if item.Payload, item.PayloadError = q.codec.Decode(item.Payload); item.PayloadError != nil {
+			item.Payload = nil
 		}
 		letters = append(letters, item)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if err := frames.fill(q.codec, func(i int, payload []byte) { letters[i].Payload = payload }); err != nil {
-		return nil, err
-	}
+	frames.fill(q.codec, func(i int, payload []byte, err error) {
+		letters[i].Payload, letters[i].PayloadError = payload, err
+	})
 	return letters, nil
 }
 

@@ -3,7 +3,7 @@ import re
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
 from hashlib import sha256
-from typing import Any, Self, cast
+from typing import Any, NamedTuple, Self, cast
 from weakref import WeakSet, WeakValueDictionary
 from uuid import UUID
 
@@ -75,6 +75,19 @@ def _frame_starts(receipts: tuple[UUID, ...]) -> list[UUID] | None:
         seen.add(base)
         starts.append(first)
     return starts
+
+
+class _Claim(NamedTuple):
+    events: list[DeliveredEvent]
+    # Events claimed, including the rejected ones, and the receipt of the first.
+    count: int
+    first: UUID | None
+    # Receipts of the events whose payload cannot be decoded, by reason.
+    rejected: dict[str, list[UUID]]
+
+
+def _undecodable(error: Exception) -> str:
+    return f"Payload cannot be decoded: {str(error)[:512]}"
 
 
 class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
@@ -506,68 +519,103 @@ class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
                 "SELECT tammarpg.publish_encoded_events($1,$2,$3,$4,$5,$6,$7,$8::text[])", *args, digests, required)
         return flags if mask else sum(flags)
 
-    def _payloads(self, rows: list[asyncpg.Record], offset: int) -> list[bytes]:
+    def _payloads(self, rows: list[asyncpg.Record], offset: int) -> tuple[list[bytes], dict[int, str]]:
+        """Payload per row, and why by row index where one cannot be decoded."""
         payloads = [b""] * len(rows)
-        frames: dict[int, bytes] = {}
+        errors: dict[int, str] = {}
+        frames: dict[int, bytes | None] = {}
         selections: dict[int, list[tuple[int, int]]] = {}
         for i, row in enumerate(rows):
             frame_id, member, wire = row[offset], row[offset + 1], row[offset + 2]
             if frame_id is None:
-                payloads[i] = self._codec.decode(row[2])
+                try:
+                    payloads[i] = self._codec.decode(row[2])
+                except Exception as error:
+                    errors[i] = _undecodable(error)
             else:
                 selections.setdefault(frame_id, []).append((i, member))
                 if wire is not None:
-                    if frame_id in frames:
-                        raise ValueError("duplicate shared frame")
-                    frames[frame_id] = wire
+                    frames[frame_id] = None if frame_id in frames else wire
         for frame_id, selected in selections.items():
-            if frame_id not in frames:
-                raise ValueError("missing shared frame")
-            bodies = self._codec.unpack(frames.pop(frame_id))
-            seen = set()
-            for i, member in selected:
-                if not isinstance(member, int) or not 0 <= member < len(bodies) or member in seen:
-                    raise ValueError("invalid shared frame member index")
-                seen.add(member)
-                payloads[i] = bytes(bodies[member])
-        return payloads
+            try:
+                wire = frames.pop(frame_id, None)
+                if wire is None:
+                    raise ValueError("missing or duplicate shared frame")
+                bodies = self._codec.unpack(wire)
+                seen = set()
+                for i, member in selected:
+                    if not isinstance(member, int) or not 0 <= member < len(bodies) or member in seen:
+                        raise ValueError("invalid shared frame member index")
+                    seen.add(member)
+                    payloads[i] = bytes(bodies[member])
+            except Exception as error:
+                reason = _undecodable(error)
+                for i, _ in selected:
+                    payloads[i] = b""
+                    errors[i] = reason
+        return payloads, errors
 
-    def _deliveries(self, rows: list[asyncpg.Record]) -> list[DeliveredEvent]:
+    def _deliveries(self, rows: list[asyncpg.Record]) -> _Claim:
+        """One bad body costs only its own event, or its own frame."""
         if not rows:
-            return []
+            return _Claim([], 0, None, {})
+        rejected: dict[str, list[UUID]] = {}
         if len(rows[0]) == 12 and rows[0][11] is not None:
             events: list[DeliveredEvent] = []
+            count = 0
             for row in rows:
                 _, kind, _, first, attempt, scheduled, expires, due, _, _, wire, ids = row
-                bodies = self._codec.unpack(wire)
-                if len(ids) != len(bodies):
-                    raise ValueError("shared frame membership mismatch")
                 base = first.int & ~0xFFF
+                count += len(ids)
+                try:
+                    bodies = self._codec.unpack(wire)
+                    if len(ids) != len(bodies):
+                        raise ValueError("shared frame membership mismatch")
+                except Exception as error:
+                    rejected.setdefault(_undecodable(error), []).extend(
+                        UUID(int=base + i) for i in range(1, len(ids) + 1))
+                    continue
                 events.extend(
                     DeliveredEvent(event_id, kind, bytes(body), UUID(int=base + i), attempt,
                                    scheduled, expires, due)
                     for i, (event_id, body) in enumerate(zip(ids, bodies), 1)
                 )
-            return events
-        return [
+            return _Claim(events, count, rows[0][3], rejected)
+        payloads, errors = self._payloads(rows, 8)
+        for i, reason in errors.items():
+            rejected.setdefault(reason, []).append(rows[i][3])
+        return _Claim([
             DeliveredEvent(row[0], row[1], body, row[3], row[4], row[5], row[6], row[7])
-            for row, body in zip(rows, self._payloads(rows, 8))
-        ]
+            for i, (row, body) in enumerate(zip(rows, payloads)) if i not in errors
+        ], len(rows), rows[0][3], rejected)
 
     async def consume_events(
         self, lane: int, group: str, limit: int = 1, *,
         scheduled: bool = False, worker: str | None = None,
     ) -> list[DeliveredEvent]:
+        """Fails each event whose payload cannot be decoded and returns the others, so none may be left."""
+        return (await self._claim(lane, group, limit, scheduled, worker)).events
+
+    async def _claim(self, lane: int, group: str, limit: int, scheduled: bool, worker: str | None) -> _Claim:
         args = (lane, group, _limit(limit), scheduled, worker)
         if limit == 1:
             async with self._gate((lane, group)):
-                return await self._consume(args)
-        return await self._consume(args)
+                claim = await self._consume(args)
+        else:
+            claim = await self._consume(args)
+        try:
+            for reason, receipts in claim.rejected.items():
+                await self.fail_events(lane, group, receipts, reason)
+        except Exception:
+            # Their leases end on their own; do not lose the events that can be handled.
+            if not claim.events:
+                raise
+        return claim
 
-    async def _consume(self, args: tuple[Any, ...]) -> list[DeliveredEvent]:
+    async def _consume(self, args: tuple[Any, ...]) -> _Claim:
         if self._codec.raw:
             rows = await self._pool.fetch("SELECT * FROM tammarpg.consume_events($1,$2,$3,$4,$5)", *args)
-            return [DeliveredEvent(*row) for row in rows]
+            return _Claim([DeliveredEvent(*row) for row in rows], len(rows), rows[0][3] if rows else None, {})
         if self._compact:
             try:
                 rows = await self._pool.fetch("SELECT * FROM tammarpg.consume_event_frames($1,$2,$3,$4,$5)", *args)
@@ -629,9 +677,10 @@ class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
         rows = await self._pool.fetch(
             "SELECT * FROM tammarpg.consumer_dead_letters_wire($1,$2,$3)", lane, group, _limit(limit),
         )
+        payloads, errors = self._payloads(rows, 9)
         return [
-            DeadLetter(row[0], row[1], body, row[3], row[4], row[5], row[6], row[7], row[8])
-            for row, body in zip(rows, self._payloads(rows, 9))
+            DeadLetter(row[0], row[1], body, row[3], row[4], row[5], row[6], row[7], row[8], errors.get(i))
+            for i, (row, body) in enumerate(zip(rows, payloads))
         ]
 
     async def redrive_events(self, lane: int, group: str, event_ids: Sequence[UUID]) -> int:

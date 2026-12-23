@@ -7,13 +7,13 @@ with `psql -X -v ON_ERROR_STOP=1 -f sql/install.sql`.
 
 ```toml
 [dependencies]
-tammarpg = { git = "https://github.com/junyeongCHOI/tammarpg.git", tag = "v1.7.0" }
+tammarpg = { git = "https://github.com/junyeongCHOI/tammarpg.git", tag = "v1.8.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 Run this example as the schema owner. Set `DATABASE_URL` to the PostgreSQL
-connection string. For deployments that require TLS, pass a TLS connector to
-`postgres::connect`.
+connection string. `NoTls` connects in plain text, so use it only on a network
+you trust. Otherwise see [TLS](#tls).
 
 ```rust,no_run
 use tammarpg::{uuid7, ConsumerGroupOptions, Event, ProcessOptions, Queue};
@@ -55,6 +55,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   Code written this way keeps compiling when `Event` gains a field, as it gained
   `required` in 1.5. Read scheduled events with `ConsumeOptions { scheduled: true,
   ..Default::default() }`. A time to live starts at the scheduled time.
+- A claim fails each event whose payload cannot be decoded and returns the
+  others, so `consume_events` may return none. The failed event follows the retry
+  policy, and `dead_letters` lists it with `payload_error` set.
 - `run_event_workers` polls ready lanes. Pass a `CancellationToken` to stop
   polling and settle active batches. Use `dead_letters`, `redrive_events` and
   `discard_events` for recovery. `max_retries: UNLIMITED_RETRIES` never gives up.
@@ -67,6 +70,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Use `create_group` and `attach_group` to share a rate limit across lanes. Run
   the [maintenance jobs](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md#operations)
   for timeouts and cleanup.
+
+## TLS
+
+Add `native-tls = "0.2"` and `postgres-native-tls = "0.5"`, and set
+`sslmode=require` in the connection string. With the default, `prefer`, the
+client falls back to plain text if the server does not offer TLS. The connector
+verifies the certificate and host name.
+
+```rust,ignore
+let tls = postgres_native_tls::MakeTlsConnector::new(native_tls::TlsConnector::new()?);
+let (client, connection) = postgres::connect(&url, tls).await?;
+```
 
 ## Topics and required consumers
 

@@ -169,6 +169,8 @@ pub struct DeadLetter {
     pub worker: Option<String>,
     pub scheduled_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
+    /// Set, with an empty payload, when the stored payload cannot be decoded.
+    pub payload_error: Option<String>,
 }
 
 #[derive(Debug)]

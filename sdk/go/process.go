@@ -53,13 +53,17 @@ func (options *ProcessOptions) defaults() error {
 // lane may hold more. A pack is claimed whole, so a short one says nothing. Short
 // single events usually drain it; if a pack was behind them, the next scan finds it.
 func (q *Queue) process(claimCtx, ctx context.Context, lane int64, group string, handle Handler, options ProcessOptions, claimed func(count int, more bool)) (int, error) {
-	events, err := q.ConsumeEvents(claimCtx, lane, group, options.Limit, options.ClaimOptions)
-	n := len(events)
+	claim, err := q.claim(claimCtx, lane, group, options.Limit, options.ClaimOptions)
 	if claimed != nil {
-		claimed(n, n > 0 && (n == options.Limit || events[0].Receipt[6]>>4 == 8))
+		claimed(claim.count, claim.pack || claim.count == options.Limit)
 	}
+	if err == nil {
+		err = q.reject(ctx, lane, group, claim)
+	}
+	events := claim.events
+	n := len(events)
 	if n == 0 || err != nil {
-		return 0, err
+		return claim.count, err
 	}
 	results := make([]error, n)
 	workers := min(n, options.Concurrency)
@@ -110,7 +114,7 @@ func (q *Queue) process(claimCtx, ctx context.Context, lane int64, group string,
 			errs = append(errs, err)
 		}
 	}
-	return n, errors.Join(errs...)
+	return claim.count, errors.Join(errs...)
 }
 
 func handlerReason(err error) string {

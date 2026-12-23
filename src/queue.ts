@@ -1,4 +1,4 @@
-import { compactFrame, EventFrames, type EventRow, type FrameRow } from './frames.js';
+import { compactFrame, EventFrames, type Claim, type EventRow } from './frames.js';
 import { AutoBatcher, validateMask, type Batch, type BatchResult, type PublicationBudget } from './auto-batch.js';
 import { PayloadCodec } from './codec.js';
 import { laneParam, readLane } from './lane.js';
@@ -22,7 +22,7 @@ import type { CancelResult, ConsumeEventOptions, ConsumerGroupOptions, DeadLette
 
 import { GroupAdmin } from './group-admin.js';
 import { TopicAdmin, type DropEventsOptions, type TopicLane, type TopicPage } from './topics.js';
-import { processEventBatch } from './event-processing.js';
+import { processEventBatch, rejectUndecodable } from './event-processing.js';
 import { checkPoll, DEFAULT_ACK_INTERVAL, DEFAULT_ACK_TIMEOUT_MS, duration, pairs, shardKey, ttl } from './queue-params.js';
 import type { Message, OneTurn, ProcessEventsOptions, QueueOptions, ScheduledTurn, ScheduledWaitOptions,
   ShardBlock, ShardOptions, Ticket, Turn } from './queue-types.js';
@@ -52,14 +52,13 @@ function message([eventId, receipt, payload, expiresAt, ackDueAt]: MessageRow, c
 export class Queue {
   readonly #fastSingle: boolean;
   readonly #auto?: AutoBatcher;
-  readonly #encoder?: PayloadCodec;
+  readonly #codec?: PayloadCodec;
   readonly #frames?: EventFrames;
   #bulkBodies?: Buffer;
   #legacyReader = false;
   #legacyAcker = false;
   #legacyTurns = false;
   readonly #pack: boolean;
-  readonly #decoder?: PayloadCodec;
   readonly #pool: pg.Pool;
   readonly #listener: EventListener;
   readonly #pipeline?: Pipeline;
@@ -106,9 +105,8 @@ export class Queue {
     this.#pack = compression === 'pack' || mode === 'pack';
     if (compression !== false) {
       const settings = compression === true || compression === 'decode' || compression === 'pack' ? {} : compression;
-      this.#decoder = new PayloadCodec(settings);
-      this.#frames = new EventFrames(this.#decoder, settings);
-      if (compression !== 'decode') this.#encoder = this.#decoder;
+      this.#codec = new PayloadCodec(settings, compression !== 'decode');
+      this.#frames = new EventFrames(this.#codec, settings);
     }
     if (autoBatch) {
       this.#auto = new AutoBatcher(batchOptions, b => this.commitBatch(b), this.#pack,
@@ -207,7 +205,7 @@ export class Queue {
     const ids = uuidArray(b.ids);
     switch (b.kind) {
       case 'event':
-        if (this.#encoder) return this.#frames!.publish(b, ids, this.#pack,
+        if (this.#codec && !this.#codec.keepsAll(b.bodies)) return this.#frames!.publish(b, ids, this.#pack,
           (name, text, args) => this.scalar<boolean[]>(name, text, args));
         return b.required
           ? this.scalar('tammarpg_publish_events_mask_required',
@@ -245,13 +243,13 @@ export class Queue {
 
   private bodies(values: readonly Buffer[]): Buffer {
     if (values.length < 1 || values.length > 1000) throw new RangeError('Expected 1..1000 bodies');
-    const codec = this.#encoder;
+    const codec = this.#codec;
     return byteaArray(codec ? values.map(value => codec.encode(value)) : values);
   }
 
   /** Lazy: decodes only the bodies a receiver touches. */
   private decoded<T extends Block>(block: T): T {
-    const codec = this.#decoder;
+    const codec = this.#codec;
     if (!codec) return block;
     const raw = block.body;
     const cache = new Array<Buffer>(block.count);
@@ -299,7 +297,7 @@ export class Queue {
       ackBlock: (block) => this.ackBlock(block),
       ackItem: (block, index) => this.ackItem(block, index),
       failItem: (block, index, error) => this.failItem(block, index, error),
-      decode: this.#decoder ? value => this.#decoder!.decode(value) : undefined,
+      decode: this.#codec ? value => this.#codec!.decode(value) : undefined,
       attach: () => {
         if (this.#closing) throw new Error('Queue closed');
         this.#bufferedLanes.add(buffered);
@@ -427,12 +425,12 @@ export class Queue {
     // Not async: return the batcher's promise to avoid an extra promise per call.
     try {
       const { eventId, type, payload, scheduledAt = null } = event;
-      if (this.#encoder) this.#encoder.checkSize(payload);
+      if (this.#codec) this.#codec.checkSize(payload);
       else if (!Buffer.isBuffer(payload)) throw new TypeError('Expected a Buffer payload');
       const required = requiredConsumers(event.required);
       if (this.#auto) return this.#auto.push('event', lane, eventId, payload, scheduledAt, ttl(ttlMs), eventType(type), required);
       if (this.#closing) throw new Error('Queue closed');
-      if (this.#encoder && !this.#encoder.canStoreRaw(payload)) {
+      if (this.#codec && !this.#codec.canStoreRaw(payload)) {
         return this.publishEvents(lane, [event], ttlMs).then(count => count === 1);
       }
       const name = required ? 'tammarpg_publish_event_required' : 'tammarpg_publish_event';
@@ -460,11 +458,11 @@ export class Queue {
     let bytes = 0;
     let spare: Buffer | undefined;
     try {
-      const batch = eventBatch(lane, events, ttl(ttlMs), this.#encoder, (items, size) => {
+      const batch = eventBatch(lane, events, ttl(ttlMs), this.#codec, (items, size) => {
         this.admit(items, size);
         count = items;
         bytes = size;
-        if (this.#encoder && items > 1) {
+        if (this.#codec && items > 1) {
           spare = this.#bulkBodies;
           this.#bulkBodies = undefined;
         }
@@ -472,7 +470,7 @@ export class Queue {
       });
       const args = [batch.lane, uuidArray(batch.ids), textArray(batch.types!), batch.bodies,
         batch.dates ? eventTimestamps(batch.dates) : null, batch.ttl];
-      const sent = !this.#encoder
+      const sent = !this.#codec || this.#codec.keepsAll(batch.bodies)
         ? (batch.required
           ? this.scalar<number>('tammarpg_publish_events_required',
             'SELECT tammarpg.publish_events($1,$2::uuid[],$3::text[],$4::bytea[],$5::timestamptz[],$6,$7::text[])',
@@ -626,24 +624,29 @@ export class Queue {
   }
 
   async consumeEvent(lane: LaneId, group: string, options: ConsumeEventOptions = {}): Promise<DeliveredEvent | null> {
-    const rows = await this.deliveryRows(lane, group, 1, options) as DeliveryRow[];
-    this.#frames?.decode(rows, 8);
-    return rows.length ? deliveredEvent(rows[0]) : null;
+    return (await this.claim(lane, group, 1, options)).events[0] ?? null;
   }
 
+  /** Fails each event whose payload cannot be decoded and returns the others, so none may be left. */
   async consumeEvents(lane: LaneId, group: string, limit: number,
                       options: ConsumeEventOptions = {}): Promise<DeliveredEvent[]> {
+    return (await this.claim(lane, group, limit, options)).events;
+  }
+
+  private async claim(lane: LaneId, group: string, limit: number, options: ConsumeEventOptions): Promise<Claim> {
     const rows = await this.deliveryRows(lane, group, limit, options);
-    if (rows[0]?.[11] != null) return this.#frames!.deliveries(rows as FrameRow[]);
-    this.#frames?.decode(rows, 8);
-    return (rows as DeliveryRow[]).map(deliveredEvent);
+    if (!this.#frames) return { events: (rows as DeliveryRow[]).map(deliveredEvent), count: rows.length, first: rows[0]?.[3] };
+    const claim = this.#frames.claim(rows);
+    await rejectUndecodable(this, lane, group, claim);
+    return claim;
   }
 
   /** Run one batch. A failed ACK never reruns a handler. */
   async processEvents(lane: LaneId, group: string, handler: (event: DeliveredEvent) => void | PromiseLike<void>,
                       options: ProcessEventsOptions = {}): Promise<number> {
     if (this.#closing) throw new Error('Queue closed');
-    return this.track(processEventBatch(this, lane, group, handler, options));
+    const claim = (limit: number) => this.claim(lane, group, limit, options);
+    return this.track(processEventBatch(this, claim, lane, group, handler, options));
   }
 
   private async track(processing: Promise<number>): Promise<number> {
@@ -697,8 +700,8 @@ export class Queue {
   async deadLetters(lane: LaneId, group: string, limit = 100): Promise<DeadLetter[]> {
     const rows = await this.rows<DeadLetterRow>(this.#frames ? 'tammarpg_consumer_dead_letters_wire' : 'tammarpg_consumer_dead_letters',
       this.#frames ? 'SELECT * FROM tammarpg.consumer_dead_letters_wire($1,$2,$3)' : 'SELECT * FROM tammarpg.consumer_dead_letters($1,$2,$3)', [laneParam(lane), consumerName(group), eventLimit(limit)]);
-    this.#frames?.decode(rows, 9);
-    return rows.map(deadLetter);
+    const errors = this.#frames?.decode(rows, 9);
+    return rows.map(row => deadLetter(row, errors?.get(row)));
   }
 
   /** Redrives only this group's unexpired dead letter. */
@@ -758,10 +761,10 @@ export class Queue {
   /** Null `at` means immediate; both modes share the S1 UUID ledger. */
   async putOne(lane: LaneId, id: string, body: Buffer, at: Date | null = null, ttlMs?: number): Promise<boolean> {
     if (!Buffer.isBuffer(body)) throw new TypeError('Expected a Buffer payload');
-    if (this.#auto) return this.#auto.push('s1', lane, id, this.#encoder?.encode(body) ?? body, at, ttl(ttlMs));
+    if (this.#auto) return this.#auto.push('s1', lane, id, this.#codec?.encode(body) ?? body, at, ttl(ttlMs));
     const name = 'tammarpg_s1_put', text = 'SELECT tammarpg.s1_put($1,$2,$3,$4,$5)';
     return this.write(1, body.length + 42 + (at ? 12 : 0), () => {
-      const encoded = this.#encoder?.encode(body) ?? body;
+      const encoded = this.#codec?.encode(body) ?? body;
       const values = [laneParam(lane), id, encoded, at === null ? null : timestamp(at), ttl(ttlMs)];
       // Pool checkout may wait. The pipeline snapshots only deferred writes.
       if (this.#pipeline) {
@@ -786,7 +789,7 @@ export class Queue {
     const row = rows[0];
     const acknowledged = row[0];
     if (row[1] === null) return { acknowledged, message: null };
-    const next = { eventId: row[1], receipt: row[2], payload: this.#decoder ? this.#decoder.decode(row[3]) : row[3], scheduledAt: row[4], expiresAt: row[5], ackDueAt: row[6] };
+    const next = { eventId: row[1], receipt: row[2], payload: this.#codec ? this.#codec.decode(row[3]) : row[3], scheduledAt: row[4], expiresAt: row[5], ackDueAt: row[6] };
     const hint = row[7];
     if (hint !== null) this.#hints.set(next, hint);
     return { acknowledged, message: next };
@@ -802,18 +805,18 @@ export class Queue {
 
   async enqueue(lane: LaneId, eventId: string, payload: string, ttlMs?: number): Promise<boolean> {
     if (typeof payload !== 'string') throw new TypeError('Expected a string payload');
-    if (this.#auto) return this.#auto.push('text', lane, eventId, this.#encoder?.encodeText(payload) ?? payload, null, ttl(ttlMs));
+    if (this.#auto) return this.#auto.push('text', lane, eventId, this.#codec?.encodeText(payload) ?? payload, null, ttl(ttlMs));
     return this.write(1, Buffer.byteLength(payload) + 31, () => this.scalar<boolean>(
       this.#fastSingle ? 'tammarpg_solo_put' : 'tammarpg_enqueue_once',
       this.#fastSingle ? 'SELECT tammarpg.solo_put($1,$2,$3,$4)' : 'SELECT tammarpg.enqueue_once($1,$2,$3,$4)',
-      [laneParam(lane), eventId, this.#encoder?.encodeText(payload) ?? payload, ttl(ttlMs)]));
+      [laneParam(lane), eventId, this.#codec?.encodeText(payload) ?? payload, ttl(ttlMs)]));
   }
 
   async consume(lane: LaneId, timeoutMs = DEFAULT_ACK_TIMEOUT_MS): Promise<Message | null> {
     if (this.#fastSingle) return (await this.turn(lane, null, timeoutMs)).message;
     const rows = await this.rows<MessageRow>('tammarpg_consume_once', 'SELECT * FROM tammarpg.consume_once($1,$2,1)',
       [laneParam(lane), duration(timeoutMs)]);
-    return rows.length ? message(rows[0], this.#decoder) : null;
+    return rows.length ? message(rows[0], this.#codec) : null;
   }
 
   async ack(eventId: string, receipt: string): Promise<boolean> {
@@ -837,7 +840,7 @@ export class Queue {
     const [acknowledged, eventId, receipt, payload, expiresAt, ackDueAt] = row;
     return {
       acknowledged,
-      message: eventId === null ? null : message([eventId, receipt, payload, expiresAt, ackDueAt], this.#decoder),
+      message: eventId === null ? null : message([eventId, receipt, payload, expiresAt, ackDueAt], this.#codec),
     };
   }
 
@@ -852,7 +855,7 @@ export class Queue {
         [laneParam(lane),shard,previous?.eventId ?? null,previous?.receipt ?? null,duration(timeoutMs),
           previous ? this.#hints.get(previous) ?? null : null]);
     if (eventId === null) return { acknowledged, message:null };
-    const next = message([eventId, receipt, payload, expiresAt, ackDueAt], this.#decoder);
+    const next = message([eventId, receipt, payload, expiresAt, ackDueAt], this.#codec);
     this.#hints.set(next,hint);
     return { acknowledged, message:next };
   }
@@ -893,13 +896,13 @@ export class Queue {
     }
     return this.write(eventIds.length, bytes, () =>
       this.scalar<number>('tammarpg_enqueue_once_batch', 'SELECT tammarpg.enqueue_once_batch($1,$2::uuid[],$3::text[],$4)',
-        [laneParam(lane), uuidArray(eventIds), textArray(this.#encoder ? payloads.map(p => this.#encoder!.encodeText(p)) : payloads), ttl(ttlMs)]));
+        [laneParam(lane), uuidArray(eventIds), textArray(this.#codec ? payloads.map(p => this.#codec!.encodeText(p)) : payloads), ttl(ttlMs)]));
   }
 
   async consumeBatch(lane: LaneId, limit: number, timeoutMs = DEFAULT_ACK_TIMEOUT_MS): Promise<Message[]> {
     const rows = await this.rows<MessageRow>('tammarpg_consume_once_batch',
       'SELECT * FROM tammarpg.consume_once($1,$2,$3)', [laneParam(lane), duration(timeoutMs), limit]);
-    return rows.map(row => message(row, this.#decoder));
+    return rows.map(row => message(row, this.#codec));
   }
 
   async ackBatch(eventIds: readonly string[], receipts: readonly string[]): Promise<number> {
@@ -925,9 +928,9 @@ export class Queue {
   /** TTL starts at the absolute scheduled instant. Snapshot inputs before any pool wait. */
   async sendAt(lane: LaneId, id: string, body: Buffer, at: Date, ttlMs?: number): Promise<boolean> {
     if (!Buffer.isBuffer(body)) throw new TypeError('Expected a Buffer payload');
-    if (this.#auto) return this.#auto.push('scheduled', lane, id, this.#encoder?.encode(body) ?? body, at, ttl(ttlMs));
+    if (this.#auto) return this.#auto.push('scheduled', lane, id, this.#codec?.encode(body) ?? body, at, ttl(ttlMs));
     return this.write(1, body.length + 54, () => {
-      const encoded = this.#encoder?.encode(body) ?? body;
+      const encoded = this.#codec?.encode(body) ?? body;
       const snapshot = encoded === body ? Buffer.from(body) : encoded;
       return this.scalar<boolean>(this.#fastSingle ? 'tammarpg_solo_send_at' : 'tammarpg_send_at',
         this.#fastSingle ? 'SELECT tammarpg.solo_send_at($1,$2,$3,$4,$5)'

@@ -21,7 +21,7 @@ tammarpg は Node.js、Bun、Go、Python、Rust で使える PostgreSQL ジョ�
 PostgreSQL 15 以上と Node.js が必要です。Node.js は 22 系なら 22.15 以上、それ以外は 23.8 以上に対応しています。書き込み先の `PGHOST`、`PGPORT`、`PGUSER` を設定し、Node.js プロジェクト内でデータベース所有者として一度だけ実行します。レーン（lane）は番号で識別するキューです。以下のコマンドで 42 番のキューを作成します。
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.7.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.8.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -166,7 +166,21 @@ psql -X -v publisher=app_publisher -v worker=app_worker -f node_modules/tammarpg
 psql -X -f node_modules/tammarpg/sql/cron/register.sql
 ```
 
-pg_cron を使わない場合は、自動コミットを有効にした個別の接続で `CALL tammarpg.cron_groups()` を毎秒、`CALL tammarpg.cron_maintenance(1,6,24,0)` を毎分実行します。完了期限を過ぎたイベントを処理し、不要な本文と古い ID を削除します。未解決の失敗については本文を保持します。
+pg_cron を使わない場合は、自動コミットを有効にした個別の接続で `CALL tammarpg.cron_groups()` を毎秒、`CALL tammarpg.cron_maintenance(1,6,24,0)` を毎分実行します。完了期限を過ぎたイベントを処理し、不要な本文と古い ID を削除します。未解決の失敗については本文を保持します。本文をデコードできないイベントはグループの再試行ポリシーに従って処理され、`deadLetters` の一覧に `payloadError` 付きで表示されます。
+
+### TLS
+
+自分で管理していないネットワークを経由する場合は、接続を暗号化し、サーバー証明書も検証してください。この設定がないと、ドライバーが平文で接続したり、どの証明書でも受け入れたりすることがあります。サーバー側で平文接続を拒否するには、`pg_hba.conf` で `hostssl` を使います。
+
+| ドライバー | 設定 |
+| --- | --- |
+| `pg` | 接続文字列に `sslmode=verify-full`、またはオプションに `ssl: true` |
+| `Bun.sql` | URL に `sslmode=verify-full`。`tls: true` は暗号化のみで、証明書を検証しない |
+| pgx | 接続文字列に `sslmode=verify-full`、または `PGSSLMODE=verify-full` |
+| asyncpg | `Queue.connect(dsn, ssl=ssl.create_default_context())` |
+| `tokio-postgres` | 接続文字列に `sslmode=require` を指定し、[TLS コネクター](sdk/rust/README.md#tls)を渡す |
+
+プライベート CA が署名した証明書の場合は、ルート証明書も指定してください。
 
 ### 1.5.1 以降からのアップグレード
 

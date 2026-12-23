@@ -16,6 +16,7 @@ export interface CompressionOptions {
 // Big-endian envelope: magic[8] version[1] kind[1] size[4] body CRC32[4]; CRC covers header and body.
 const MAGIC_HIGH = 0x89545047;
 const MAGIC_LOW = 0x0d0a1a0a;
+const MAGIC = Buffer.from('895450470d0a1a0a', 'hex');
 const VERSION = 1;
 const ESCAPED = 0;
 const ZSTD = 1;
@@ -76,7 +77,8 @@ export class PayloadCodec {
   protected readonly compress: Record<number, number>;
   private readonly decompress: Record<number, number>;
 
-  constructor(options: CompressionOptions = {}) {
+  /** Without `compress`, only bodies that start with the reserved prefix change. */
+  constructor(options: CompressionOptions = {}, compress = true) {
     if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
       throw new Error('Compression requires native Zstandard support in node:zlib');
     }
@@ -84,7 +86,7 @@ export class PayloadCodec {
       throw new TypeError('Expected compression options');
     }
     const { level = 1, thresholdBytes = 512, minSavingsBytes = 32, maxBytes = 16 * 1024 * 1024 } = options;
-    this.threshold = bounded('thresholdBytes', thresholdBytes, 0, MAX_BYTES);
+    this.threshold = compress ? bounded('thresholdBytes', thresholdBytes, 0, MAX_BYTES) : Infinity;
     this.savings = bounded('minSavingsBytes', minSavingsBytes, 0, MAX_BYTES);
     this.max = bounded('maxBytes', maxBytes, 1, MAX_BYTES);
     this.compress = {
@@ -137,6 +139,11 @@ export class PayloadCodec {
   /** Marked bodies need escaping even below the threshold. */
   canStoreRaw(input: Buffer): boolean {
     return input.length < this.threshold && !marked(input);
+  }
+
+  /** Whether encode would change no body in this bytea[]. One native search costs less than visiting each body. */
+  keepsAll(bodies: Buffer): boolean {
+    return this.threshold === Infinity && !bodies.includes(MAGIC);
   }
 
   encode(input: Buffer): Buffer {

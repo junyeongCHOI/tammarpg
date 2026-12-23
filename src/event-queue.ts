@@ -1,9 +1,10 @@
 import { hashInto } from '#sha256';
 import { uuidParam } from './arrays.js';
 import { PayloadCodec } from './codec.js';
-import { consumerArgs, consumerName, deadLetter, deliveredEvent, eventLimit, eventType, eventUuids, failureReason,
+import { consumerArgs, consumerName, deadLetter, eventLimit, eventType, eventUuids, failureReason,
   requiredConsumers, type CancelResult, type ConsumeEventOptions, type ConsumerGroupOptions, type DeadLetter, type DeadLetterRow,
   type DeliveredEvent, type DeliveryRow, type EventToPublish } from './events.js';
+import { rejectUndecodable } from './event-processing.js';
 import { EventFrames } from './frames.js';
 import { laneParam, type LaneId } from './lane.js';
 import { ttl } from './queue-params.js';
@@ -23,7 +24,10 @@ export interface NextEvents {
   readonly events: DeliveredEvent[];
   /** Fewer than the receipts passed means some lease ended; nothing is claimed then. */
   readonly acked: number;
-  /** With no events, the shorter eventWaitMs of the two modes. Null otherwise, or when nothing will come due by itself. */
+  /**
+   * With no events, the shorter eventWaitMs of the two modes, or 0 if every claimed payload was undecodable.
+   * Null otherwise, or when nothing will come due by itself.
+   */
   readonly waitMs: number | null;
 }
 
@@ -116,14 +120,22 @@ export class EventQueue {
     return keys.map(key => fresh.delete(key));
   }
 
-  /** Run this outside the handler's transaction so that a rollback still counts the attempt. */
+  /**
+   * Run this outside the handler's transaction so that a rollback still counts the attempt. Fails each event
+   * whose payload cannot be decoded and returns the others, so none may be left.
+   */
   async consumeEvents(lane: LaneId, group: string, limit: number,
                       { scheduled = false, worker }: ConsumeEventOptions = {}): Promise<DeliveredEvent[]> {
     const rows = await this.rows<DeliveryRow>(
       'SELECT * FROM tammarpg.consume_events_wire($1::bigint,$2::text,$3::integer,$4::boolean,$5::text)',
       [laneParam(lane), consumerName(group), eventLimit(limit), scheduled, worker === undefined ? null : consumerName(worker)]);
-    frames.decode(rows, 8);
-    return rows.map(deliveredEvent);
+    return this.decoded(lane, group, rows);
+  }
+
+  private async decoded(lane: LaneId, group: string, rows: DeliveryRow[]): Promise<DeliveredEvent[]> {
+    const claim = frames.singleRows(rows);
+    await rejectUndecodable(this, lane, group, claim);
+    return claim.events;
   }
 
   /**
@@ -154,8 +166,8 @@ export class EventQueue {
         receipts ?? null]);
     const [, , , , , , , , , , , acked, waitMs] = rows[0];
     if (rows[0][0] === null) return { events: [], acked, waitMs };
-    frames.decode(rows as unknown as DeliveryRow[], 8);
-    return { events: rows.map(row => deliveredEvent(row as unknown as DeliveryRow)), acked, waitMs: null };
+    const events = await this.decoded(lane, group, rows as unknown as DeliveryRow[]);
+    return { events, acked, waitMs: events.length ? null : 0 };
   }
 
   /** False means the lease ended and another attempt may run: roll back the handler's changes. */
@@ -182,8 +194,8 @@ export class EventQueue {
     const rows = await this.rows<DeadLetterRow>(
       'SELECT * FROM tammarpg.consumer_dead_letters_wire($1::bigint,$2::text,$3::integer)',
       [laneParam(lane), consumerName(group), eventLimit(limit)]);
-    frames.decode(rows, 9);
-    return rows.map(deadLetter);
+    const errors = frames.decode(rows, 9);
+    return rows.map(row => deadLetter(row, errors?.get(row)));
   }
 
   async redriveEvents(lane: LaneId, group: string, eventIds: readonly string[]): Promise<number> {

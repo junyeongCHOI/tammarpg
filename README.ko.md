@@ -21,7 +21,7 @@ tammarpg는 Node.js, Bun, Go, Python, Rust에서 쓰는 PostgreSQL 작업 큐입
 PostgreSQL 15 이상과 Node.js가 필요합니다. Node.js는 22.x에서 22.15 이상, 그 외에는 23.8 이상을 지원합니다. Node.js 프로젝트에서 쓰기용 DB에 맞게 `PGHOST`, `PGPORT`, `PGUSER`를 설정하고 DB 소유자 계정으로 한 번만 실행하세요. 레인(lane)은 번호로 구분하는 큐입니다. 아래 명령은 42번 큐를 만듭니다.
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.7.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.8.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -166,7 +166,21 @@ psql -X -v publisher=app_publisher -v worker=app_worker -f node_modules/tammarpg
 psql -X -f node_modules/tammarpg/sql/cron/register.sql
 ```
 
-pg_cron을 쓰지 않으면 자동 커밋이 켜진 별도 연결에서 `CALL tammarpg.cron_groups()`를 매초, `CALL tammarpg.cron_maintenance(1,6,24,0)`를 매분 실행하세요. 완료 기한이 지난 건을 처리하고 본문과 오래된 ID를 정리합니다. 아직 해결하지 않은 실패 건은 본문을 보관합니다.
+pg_cron을 쓰지 않으면 자동 커밋이 켜진 별도 연결에서 `CALL tammarpg.cron_groups()`를 매초, `CALL tammarpg.cron_maintenance(1,6,24,0)`를 매분 실행하세요. 완료 기한이 지난 건을 처리하고 본문과 오래된 ID를 정리합니다. 아직 해결하지 않은 실패 건은 본문을 보관합니다. 본문을 해독할 수 없는 이벤트는 그룹의 재시도 정책에 따라 처리하며, `deadLetters` 목록에 `payloadError`와 함께 나옵니다.
+
+### TLS
+
+직접 관리하지 않는 네트워크를 거쳐 연결한다면 연결을 암호화하고 서버 인증서도 검증하세요. 이 설정이 없으면 드라이버가 평문으로 연결하거나 아무 인증서나 받아들일 수 있습니다. 서버에서 평문 연결을 거부하려면 `pg_hba.conf`에 `hostssl` 항목을 쓰세요.
+
+| 드라이버 | 설정 |
+| --- | --- |
+| `pg` | 연결 문자열에 `sslmode=verify-full`, 또는 옵션에 `ssl: true` |
+| `Bun.sql` | URL에 `sslmode=verify-full`. `tls: true`는 암호화만 하고 인증서는 검증하지 않음 |
+| pgx | 연결 문자열에 `sslmode=verify-full`, 또는 `PGSSLMODE=verify-full` |
+| asyncpg | `Queue.connect(dsn, ssl=ssl.create_default_context())` |
+| `tokio-postgres` | 연결 문자열에 `sslmode=require`를 쓰고 [TLS 커넥터](sdk/rust/README.md#tls) 전달 |
+
+사설 CA가 서명한 인증서라면 루트 인증서도 함께 지정하세요.
 
 ### 1.5.1 이상에서 업그레이드
 

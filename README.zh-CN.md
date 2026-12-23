@@ -21,7 +21,7 @@ tammarpg 是适用于 Node.js、Bun、Go、Python 和 Rust 的 PostgreSQL 任务
 需要 PostgreSQL 15 或更高版本。Node.js 22.x 需使用 22.15 以上版本，其他版本需为 23.8 或更高。设置 `PGHOST`、`PGPORT` 和 `PGUSER`，确保连接到可写实例。在 Node.js 项目中以数据库所有者身份执行以下命令一次。通道（lane）是用编号区分的队列。以下命令会创建编号为 42 的队列。
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.7.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.8.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -166,7 +166,21 @@ psql -X -v publisher=app_publisher -v worker=app_worker -f node_modules/tammarpg
 psql -X -f node_modules/tammarpg/sql/cron/register.sql
 ```
 
-如果不使用 pg_cron，请分别通过开启自动提交的独立连接，每秒执行一次 `CALL tammarpg.cron_groups()`，每分钟执行一次 `CALL tammarpg.cron_maintenance(1,6,24,0)`。这些任务会处理确认超时的事件，清理无用的正文和旧 ID。尚未解决的失败事件会保留正文。
+如果不使用 pg_cron，请分别通过开启自动提交的独立连接，每秒执行一次 `CALL tammarpg.cron_groups()`，每分钟执行一次 `CALL tammarpg.cron_maintenance(1,6,24,0)`。这些任务会处理确认超时的事件，清理无用的正文和旧 ID。尚未解决的失败事件会保留正文。正文无法解码的事件按消费者组的重试策略处理，并在 `deadLetters` 的结果中带有 `payloadError`。
+
+### TLS
+
+如果连接经过不受你控制的网络，请加密连接并验证服务器证书。没有这些设置时，驱动可能使用明文连接，或接受任意证书。要让服务器拒绝明文连接，请在 `pg_hba.conf` 中使用 `hostssl` 条目。
+
+| 驱动 | 设置 |
+| --- | --- |
+| `pg` | 连接字符串中使用 `sslmode=verify-full`，或在选项中设置 `ssl: true` |
+| `Bun.sql` | URL 中使用 `sslmode=verify-full`。`tls: true` 只加密，不验证证书 |
+| pgx | 连接字符串中使用 `sslmode=verify-full`，或设置 `PGSSLMODE=verify-full` |
+| asyncpg | `Queue.connect(dsn, ssl=ssl.create_default_context())` |
+| `tokio-postgres` | 连接字符串中使用 `sslmode=require`，并传入 [TLS 连接器](sdk/rust/README.md#tls) |
+
+如果证书由私有 CA 签发，还需指定其根证书。
 
 ### 从 1.5.1 或更高版本升级
 

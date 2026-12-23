@@ -4,7 +4,7 @@ Run background jobs with `asyncio` and `asyncpg` on Python 3.11+ and PostgreSQL 
 The Python client shares consumer groups with the [other tammarpg SDKs](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md).
 
 ```sh
-python -m pip install "git+https://github.com/junyeongCHOI/tammarpg.git@v1.7.0#subdirectory=sdk/python"
+python -m pip install "git+https://github.com/junyeongCHOI/tammarpg.git@v1.8.0#subdirectory=sdk/python"
 ```
 
 From a local checkout, install the client and initialize a fresh database as its owner.
@@ -161,9 +161,13 @@ individually before `process` raises an `ExceptionGroup`. Use
   millisecond window. `flush()` sends pending calls early. Full buffers raise
   `BufferError`. Use `auto_batch=False, fast_single=True` for single-message SQL.
 - `compression="pack"` shares Zstandard frames across compatible events.
-  Choose `True` for individual compression, `"decode"` for read-only decoding or
-  `False` for raw bytes. Pass a `PayloadCodec` for custom thresholds and limits.
-  Keep settings consistent across retries.
+  Choose `True` for individual compression, `"decode"` to read compressed data
+  but never write it, or `False` for raw bytes. Use `False` only if every other
+  producer and consumer also bypasses the codec. Pass a `PayloadCodec` for custom
+  thresholds and limits. Keep settings consistent across retries.
+- A claim fails each event whose payload cannot be decoded and returns the
+  others, so `consume_events` may return none. The failed event follows the retry
+  policy, and `dead_letters` lists it with `payload_error` set.
 - For pipelined writes, install `python -m pip install './sdk/python[pipeline]'`
   and use `Queue.connect(dsn, pipeline_depth=8, pipeline_connections=1)`.
   Each write commits independently. One pool slot must remain for reads.
