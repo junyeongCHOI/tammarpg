@@ -7,7 +7,7 @@ with `psql -X -v ON_ERROR_STOP=1 -f sql/install.sql`.
 
 ```toml
 [dependencies]
-tammarpg = { git = "https://github.com/junyeongCHOI/tammarpg.git", tag = "v1.6.0" }
+tammarpg = { git = "https://github.com/junyeongCHOI/tammarpg.git", tag = "v1.6.1" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

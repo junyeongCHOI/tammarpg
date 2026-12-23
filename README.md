@@ -21,7 +21,7 @@ All five SDKs connect directly to PostgreSQL 15+. Node.js, Bun and Python batch 
 Use PostgreSQL 15 or later and Node.js 22.15+ on the 22.x line, or 23.8+. Run this once in a Node.js project as the database owner. Set `PGHOST`, `PGPORT` and `PGUSER` for the writer. A lane is a numbered queue. The following commands create lane 42.
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.6.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.6.1
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -152,7 +152,7 @@ async function run() {   // also call it after a publish commits
 - **No polling** — `eventWaitMs` returns the milliseconds until a read can return an event, counting schedules, retries, expired leases and rate limits. It covers immediate events unless its third argument is `true`, so read and time scheduled events separately. `null` means nothing will come due by itself. A lease with no retries left does not count; check `deadLetters` for it. Wake sleeping workers after you publish, redrive, register a required group, resume or raise a limit. `failEvent` brings a retry forward, so the worker that calls it must reset its own timer. An event locked by another open transaction counts as ready, so wait at least 100 ms after an empty read and longer after each one that follows.
 - **One statement per step** — `nextEvents(lane, group, limit, { receipts })` acknowledges `receipts`, claims immediate and scheduled events, oldest due first, and returns `waitMs` when there are none. Under a rate limit it leaves the claim to the next call, so an acknowledgement never waits for it. If you call it with `receipts` inside your transaction, that commit also starts the next leases. If the transaction rolls back, drop the events it returned.
 - **Aborted transactions** — Publishing throws, which aborts your transaction, when no group on the lane accepts the event type or when the ID already has other contents. Stop a group's workers before `dropConsumerGroup`, because it can deadlock with a transaction that acknowledges and then publishes.
-- **Install from a migration** — `sql/install-events.sql` holds only the event tables and functions and needs no psql. Run it as the owner in one transaction, create lanes and groups, then run `SELECT tammarpg.grant_events('app_role')`. The role can then publish, consume, create groups, redrive and discard on every lane. For an existing 1.5.1 install, [upgrade](#upgrade-from-151) instead and then run the same grant.
+- **Install from a migration** — `sql/install-events.sql` holds only the event tables and functions and needs no psql. Run it as the owner in one transaction, create lanes and groups, then run `SELECT tammarpg.grant_events('app_role')`. The role can then publish, consume, create groups, redrive and discard on every lane. For an existing install of 1.5.1 or later, [upgrade](#upgrade-from-151-or-later) instead and then run the same grant.
 - **Maintenance** — An events-only install needs no pg_cron or per-second job, because expired leases return to the queue on the next read that finds nothing ready, or in `maintain()`. Call `maintain()` periodically, for example once a day, to delete finished events and IDs completed more than 24 hours ago. It never deletes dead letters.
 
 ## Operations
@@ -166,7 +166,7 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 
 Without pg_cron, schedule `CALL tammarpg.cron_groups()` every second and `CALL tammarpg.cron_maintenance(1,6,24,0)` every minute. Use separate autocommit sessions. These jobs handle timeouts, release payloads and prune history. Unresolved dead letters retain their payloads.
 
-### Upgrade from 1.5.1
+### Upgrade from 1.5.1 or later
 
 Run this once on the writer as the schema owner. It requires psql.
 

@@ -21,7 +21,7 @@ tammarpg 是适用于 Node.js、Bun、Go、Python 和 Rust 的 PostgreSQL 任务
 需要 PostgreSQL 15 或更高版本。Node.js 22.x 需使用 22.15 以上版本，其他版本需为 23.8 或更高。设置 `PGHOST`、`PGPORT` 和 `PGUSER`，确保连接到可写实例。在 Node.js 项目中以数据库所有者身份执行以下命令一次。通道（lane）是用编号区分的队列。以下命令会创建编号为 42 的队列。
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.6.0
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.6.1
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -152,7 +152,7 @@ async function run() {   // 发布提交后也要调用
 - **无需轮询** — `eventWaitMs` 返回距离可以取到事件的毫秒数，已计入预约、重试、确认超时和限速。第三个参数不为 `true` 时只针对即时事件，因此预约事件要单独读取，也要单独查询等待时间。`null` 表示没有会自行到期的事件。重试次数已用完的事件即使确认超时也不计入，请用 `deadLetters` 查看。发布、重新投递（`redriveEvents`）、注册必需消费组、恢复或提高限速之后，请唤醒休眠的工作进程。`failEvent` 会提前重试时间，因此调用它的工作进程需要重新设置定时器。被其他未结束事务锁定的事件也算作可读取，因此读取为空后请至少等待 100 毫秒，持续为空时逐次延长间隔。
 - **每步一条语句** — `nextEvents(lane, group, limit, { receipts })` 先确认 `receipts`，再读取即时事件和预约事件，到期早的一类优先；没有可读取的事件时返回 `waitMs`。如果设有限速，读取会留到下一次调用，确认不会因限速而等待。在事务中传入 `receipts` 时，下一批事件的确认时限也随这次提交开始。如果事务回滚，请丢弃它返回的事件，不要处理。
 - **事务中止** — 如果通道上没有消费组接收该事件类型，或同一 ID 已用于其他内容，发布会抛出异常并中止事务。`dropConsumerGroup` 可能与先确认再发布的事务发生死锁，请先停止该组的工作进程再调用。
-- **通过迁移安装** — `sql/install-events.sql` 只包含事件所需的表和函数，不依赖 psql。请由所有者在一个事务中执行，创建通道和消费组后，用 `SELECT tammarpg.grant_events('app_role')` 授权。该角色可以在所有通道上发布、消费、创建消费组、重新投递和丢弃事件。如果已安装 1.5.1，请改为[升级](#从-151-升级)，然后以同样方式授权。
+- **通过迁移安装** — `sql/install-events.sql` 只包含事件所需的表和函数，不依赖 psql。请由所有者在一个事务中执行，创建通道和消费组后，用 `SELECT tammarpg.grant_events('app_role')` 授权。该角色可以在所有通道上发布、消费、创建消费组、重新投递和丢弃事件。如果已安装 1.5.1 或更高版本，请改为[升级](#从-151-或更高版本升级)，然后以同样方式授权。
 - **维护** — 确认超时的事件会在没有待处理事件的读取或 `maintain()` 中回收，因此仅含事件的安装不需要 pg_cron，也不需要每秒任务。定期（例如每天一次）调用 `maintain()`，即可删除已完成的事件以及完成超过 24 小时的 ID。失败事件不会被删除。
 
 ## 运维
@@ -166,7 +166,7 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 
 如果不使用 pg_cron，请分别通过开启自动提交的独立连接，每秒执行一次 `CALL tammarpg.cron_groups()`，每分钟执行一次 `CALL tammarpg.cron_maintenance(1,6,24,0)`。这些任务会处理确认超时的事件，清理无用的正文和旧 ID。尚未解决的失败事件会保留正文。
 
-### 从 1.5.1 升级
+### 从 1.5.1 或更高版本升级
 
 由数据库模式所有者在写入实例上执行一次，需要 psql。
 
