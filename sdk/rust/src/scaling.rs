@@ -16,6 +16,7 @@ use tokio::{
 };
 
 const SHARDS: usize = 16;
+pub(crate) const FOREVER: Duration = Duration::from_secs(365 * 86400);
 
 pub fn worker_shards(id: usize, workers: usize) -> Result<Vec<usize>> {
     if workers > SHARDS || id >= workers {
@@ -334,6 +335,11 @@ where
         Idle::Slots(max) => (&unused, *max),
         Idle::Shared(wake, _) => (*wake, options.idle),
     };
+    // Slots that share a source all know when to look again.
+    let longest = match &idle {
+        Idle::Slots(max) => *max,
+        Idle::Shared(..) => FOREVER,
+    };
     if slots > 256
         || controller.options.max > slots
         || max_idle < options.idle
@@ -368,7 +374,7 @@ where
                 *at = now;
             }
         }
-        let mut next = now + max_idle;
+        let mut next = now + longest;
         for _ in 0..slots {
             if pending.len() >= controller.concurrency() || stop.is_cancelled() {
                 break;

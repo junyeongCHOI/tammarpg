@@ -21,7 +21,7 @@ All five SDKs connect directly to PostgreSQL 15+. Node.js, Bun and Python batch 
 Use PostgreSQL 15 or later and Node.js 22.15+ on the 22.x line, or 23.8+. Run this once in a Node.js project as the database owner. Set `PGHOST`, `PGPORT` and `PGUSER` for the writer. A lane is a numbered queue. The following commands create lane 42.
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.6.1
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.7.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -78,7 +78,8 @@ try {
 ```
 
 - **Scheduling** — Set `scheduledAt` to a JavaScript `Date` and run a separate pool with `scheduled: true`. The last argument to `publishEvent` is the lifetime in milliseconds. For scheduled events it starts at the scheduled time.
-- **Retries** — A successful handler acknowledges the event. A failure or a missing acknowledgment after 15 minutes uses the group's retry policy. The default is zero retries. Inspect exhausted deliveries with `deadLetters`. Handler errors stop the pool after in-flight work finishes and reject its promise.
+- **Retries** — A successful handler acknowledges the event. A failure or a missing acknowledgment after 15 minutes uses the group's retry policy. The default is zero retries. `maxRetries` takes 0–100, or `null` to retry until the event succeeds or its lifetime ends. Inspect exhausted deliveries with `deadLetters`. Handler errors stop the pool after in-flight work finishes and reject its promise.
+- **Cancel one event** — `cancelEvent(lane, eventId)` withdraws an event that waits for its first attempt, its scheduled time or a retry, and returns `'cancelled'`. If any group's worker holds it, nothing changes and the result is `'processing'`. `'not_waiting'` means finished, expired, a dead letter or unknown. A group name as the third argument cancels it for that group only. The ID stays used, so publishing it again does nothing.
 - **Rate limits** — Choose any group key, such as `shared`. Keys are case-sensitive and must be 1–256 UTF-8 bytes, with no control characters or leading or trailing whitespace. Use `createGroup('shared', 500)` and `attachGroup(42, 'shared')` to share 500 claims per second across attached queues. `pauseGroup` stops new claims while publishing continues. `resumeGroup` restarts them.
 
 ## Topics and required consumers
@@ -106,6 +107,7 @@ await queue.publishEvent(lane, {
 - **Pause, resume and drop** — `pauseTopic(prefix, group?)` stops claims for one consumer or all of them while publishing continues. Holds from `pauseTopic`, `pauseConsumerGroup` and a pending registration are separate, so resuming one never lifts another. `dropEvents(lane, { group, types })` and `dropTopicEvents(prefix, ...)` discard queued and dead-lettered events but not those a worker holds. `dropConsumerGroup(lane, group)` removes a group and its backlog. Stop naming the group in `required` first, or the next publish reserves the name again.
 - **Fair turns** — `runEventWorkers` rotates across ready lanes and gives each lane `burst × weight` batches per turn. `setTopicWeight(prefix, null)` removes a weight, and `setLaneWeight` sets one on a numbered lane. Publish independent streams to separate topics so a burst on one does not delay the others.
 - **Idle workers** — A worker pool with nothing to do looks for events every 25 ms, about 2,200 queries a minute. With `maxIdleMs: 1000`, each empty look doubles the delay up to one second, about 60 queries a minute, and the first event after a quiet spell can wait that long. Go calls it `MaxIdleWait`, Python `max_idle_delay` and Rust `Queue::with_max_idle`.
+- **Sleeping workers** — With `sleep: true`, a pool that finds nothing for 250 ms stops sending queries. It wakes at the next scheduled time, retry or lease end, or when PostgreSQL notifies it of a publish, redrive, resume or limit change. The queue opens one connection outside its pool to listen on. That connection must reach PostgreSQL directly or through a session-mode pooler, because `LISTEN` does not work in transaction mode. Go calls it `WorkerOptions.Sleep`, Python `sleep=True` and Rust `Queue::with_sleep`.
 
 ## Use your application's connections
 
@@ -152,7 +154,7 @@ async function run() {   // also call it after a publish commits
 - **No polling** — `eventWaitMs` returns the milliseconds until a read can return an event, counting schedules, retries, expired leases and rate limits. It covers immediate events unless its third argument is `true`, so read and time scheduled events separately. `null` means nothing will come due by itself. A lease with no retries left does not count; check `deadLetters` for it. Wake sleeping workers after you publish, redrive, register a required group, resume or raise a limit. `failEvent` brings a retry forward, so the worker that calls it must reset its own timer. An event locked by another open transaction counts as ready, so wait at least 100 ms after an empty read and longer after each one that follows.
 - **One statement per step** — `nextEvents(lane, group, limit, { receipts })` acknowledges `receipts`, claims immediate and scheduled events, oldest due first, and returns `waitMs` when there are none. Under a rate limit it leaves the claim to the next call, so an acknowledgement never waits for it. If you call it with `receipts` inside your transaction, that commit also starts the next leases. If the transaction rolls back, drop the events it returned.
 - **Aborted transactions** — Publishing throws, which aborts your transaction, when no group on the lane accepts the event type or when the ID already has other contents. Stop a group's workers before `dropConsumerGroup`, because it can deadlock with a transaction that acknowledges and then publishes.
-- **Install from a migration** — `sql/install-events.sql` holds only the event tables and functions and needs no psql. Run it as the owner in one transaction, create lanes and groups, then run `SELECT tammarpg.grant_events('app_role')`. The role can then publish, consume, create groups, redrive and discard on every lane. For an existing install of 1.5.1 or later, [upgrade](#upgrade-from-151-or-later) instead and then run the same grant.
+- **Install from a migration** — `sql/install-events.sql` holds only the event tables and functions and needs no psql. Run it as the owner in one transaction, create lanes and groups, then run `SELECT tammarpg.grant_events('app_role')`. The role can then publish, consume, create groups, redrive, discard and cancel on every lane. For an existing install of 1.5.1 or later, [upgrade](#upgrade-from-151-or-later) instead and then run the same grant.
 - **Maintenance** — An events-only install needs no pg_cron or per-second job, because expired leases return to the queue on the next read that finds nothing ready, or in `maintain()`. Call `maintain()` periodically, for example once a day, to delete finished events and IDs completed more than 24 hours ago. It never deletes dead letters.
 
 ## Operations
@@ -174,7 +176,7 @@ Run this once on the writer as the schema owner. It requires psql.
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/upgrade.sql
 ```
 
-It runs in one transaction and keeps queued work and grants. Clients can keep publishing and consuming.
+It runs in one transaction and keeps queued work and grants. Clients can keep publishing and consuming. To let existing roles call functions added since, such as `cancelEvent` and `sleep`, run the grant again.
 
 ### WAL and storage
 
@@ -194,7 +196,7 @@ On Aurora Serverless, pass `auroraWriterLoad(...)` as the pool's `readLoad` call
 
 ### Low-cost operation
 
-A serverless database, such as Aurora with a minimum of 0 ACUs, pauses only when no connection is open. Time workers with [`eventWaitMs`](#use-your-applications-connections) instead of `runEventWorkers` or pg_cron, and make sure the driver closes idle connections.
+A serverless database, such as Aurora with a minimum of 0 ACUs, pauses only when no connection is open. Time workers with [`eventWaitMs`](#use-your-applications-connections) instead of `runEventWorkers`, which holds a connection even with `sleep: true`, or pg_cron, and make sure the driver closes idle connections.
 
 | Driver | Closes idle connections |
 | --- | --- |

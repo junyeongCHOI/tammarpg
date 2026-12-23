@@ -344,80 +344,6 @@ BEGIN
 END
 $$;
 
--- One consumer name and policy on every topic its patterns match, now or later.
--- Idempotent; returns the number of topics newly subscribed.
-CREATE FUNCTION tammarpg.create_subscription(p_name text,p_patterns text[],p_filters text[] DEFAULT ARRAY['*'],
-    p_ack_timeout interval DEFAULT '15 minutes',p_max_retries integer DEFAULT 0,
-    p_retry_delay interval DEFAULT '1 second',p_retry_max interval DEFAULT '5 minutes',
-    p_required boolean DEFAULT false,p_capacity bigint DEFAULT NULL,p_window interval DEFAULT '1 second')
-RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-DECLARE
-    secs integer:=tammarpg._group_seconds(p_window,p_capacity);
-    kinds text[]:=tammarpg._consumer_filters(p_filters);
-    pats text[]; res text[]; pres text[];
-    old tammarpg.subscription%ROWTYPE;
-    ids bigint[]:=ARRAY[]::bigint[];
-    part bigint[];
-    n integer;
-    m integer;
-BEGIN
-    PERFORM tammarpg._check_consumer(p_name,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required);
-    IF p_patterns IS NULL OR array_ndims(p_patterns)<>1 OR cardinality(p_patterns) NOT BETWEEN 1 AND 64 THEN
-        RAISE EXCEPTION 'expected 1..64 topic patterns' USING ERRCODE='22023';
-    END IF;
-    pats:=ARRAY(SELECT DISTINCT p COLLATE "C" FROM unnest(p_patterns) p ORDER BY 1);
-    SELECT array_agg(c.regex ORDER BY p.ord),array_agg(c.prefix ORDER BY p.ord) INTO res,pres
-    FROM unnest(pats) WITH ORDINALITY p(pattern,ord) CROSS JOIN LATERAL tammarpg._topic_pattern(p.pattern) c;
-    PERFORM pg_advisory_xact_lock(1634828657,11);
-    SELECT * INTO old FROM tammarpg.subscription WHERE group_name=p_name;
-    IF FOUND THEN
-        IF (old.patterns,old.filters,old.ack_timeout,old.max_retries,old.retry_delay,old.retry_max,old.required,
-            old.capacity,old.window_seconds) IS DISTINCT FROM
-           (pats,kinds,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,p_capacity,secs) THEN
-            RAISE EXCEPTION 'subscription % already has another definition',p_name USING ERRCODE='22023';
-        END IF;
-        RETURN 0;
-    END IF;
-    INSERT INTO tammarpg.subscription VALUES(p_name,pats,res,pres,kinds,p_ack_timeout,p_max_retries,
-        p_retry_delay,p_retry_max,p_required,p_capacity,secs);
-    -- A literal LIKE prefix gives each pattern an index range scan.
-    FOR i IN 1..cardinality(res) LOOP
-        EXECUTE format('SELECT array_agg(lane_id) FROM tammarpg.topic WHERE path LIKE %L AND path ~ %L',
-            replace(replace(replace(pres[i],'\','\\'),'%','\%'),'_','\_')||'%',res[i]) INTO part;
-        ids:=ids||coalesce(part,ARRAY[]::bigint[]);
-    END LOOP;
-    ids:=ARRAY(SELECT DISTINCT x FROM unnest(ids) x ORDER BY 1);
-    IF cardinality(ids)=0 THEN RETURN 0; END IF;
-    -- Fence publishers exactly as create_consumer_group does.
-    PERFORM FROM tammarpg.lane WHERE lane_id=ANY(ids) ORDER BY lane_id FOR UPDATE;
-    IF EXISTS(SELECT FROM tammarpg.consumer_group g WHERE g.lane_id=ANY(ids) AND g.group_name=p_name
-        AND NOT g.provisional AND (g.filters,g.ack_timeout,g.max_retries,g.retry_delay,g.retry_max,g.required,
-            g.capacity,g.window_seconds) IS DISTINCT FROM
-           (kinds,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,p_capacity,secs)) THEN
-        RAISE EXCEPTION 'consumer group % already has another policy on a matching topic',p_name USING ERRCODE='22023';
-    END IF;
-    UPDATE tammarpg.consumer_group SET filters=kinds,ack_timeout=p_ack_timeout,max_retries=p_max_retries,
-        retry_delay=p_retry_delay,retry_max=p_retry_max,required=p_required,capacity=p_capacity,
-        window_seconds=secs,provisional=false,paused=user_paused OR topic_paused
-    WHERE lane_id=ANY(ids) AND group_name=p_name AND provisional;
-    GET DIAGNOSTICS m=ROW_COUNT;
-    WITH ins AS (
-        INSERT INTO tammarpg.consumer_group(group_id,lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
-            retry_max,required,capacity,window_seconds,topic_paused,paused)
-        SELECT tammarpg._group_slot(p_name)|nextval('tammarpg.consumer_group_id'),t.lane_id,p_name,kinds,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,
-            p_capacity,secs,h,h FROM tammarpg.topic t
-        CROSS JOIN LATERAL (SELECT EXISTS(SELECT FROM tammarpg.topic_rule r
-            WHERE r.prefix=ANY(tammarpg._topic_prefixes(t.path))
-              AND (r.paused @> ARRAY['*'] OR r.paused @> ARRAY[p_name])) AS h) x
-        WHERE t.lane_id=ANY(ids) ORDER BY t.lane_id
-        ON CONFLICT (lane_id,group_name) DO NOTHING RETURNING group_id
-    ), budgets AS (
-        INSERT INTO tammarpg.consumer_budget(group_id) SELECT group_id FROM ins RETURNING 1
-    ) SELECT count(*) INTO n FROM budgets;
-    RETURN n+m;
-END
-$$;
-
 -- Existing consumer groups stay. drop_consumer_group removes them per lane.
 CREATE FUNCTION tammarpg.drop_subscription(p_name text) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
@@ -435,5 +361,4 @@ REVOKE ALL ON FUNCTION tammarpg._topic_path(text,boolean),tammarpg._topic_key(te
     tammarpg.set_topic_limit(text,bigint,interval,integer),tammarpg.clear_topic_limit(text),
     tammarpg.pause_topic(text,text),tammarpg.resume_topic(text,text),
     tammarpg.set_topic_weight(text,integer),tammarpg.set_lane_weight(bigint,integer),
-    tammarpg.create_subscription(text,text[],text[],interval,integer,interval,interval,boolean,bigint,interval),
     tammarpg.drop_subscription(text) FROM PUBLIC;

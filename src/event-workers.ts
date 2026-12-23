@@ -3,7 +3,7 @@ import type { Queue } from './queue.js';
 import type { DeliveredEvent } from './events.js';
 import type { LaneId } from './lane.js';
 import { onClaim, type ClaimOptions } from './event-processing.js';
-import { runPool, type WorkerPoolOptions } from './workers.js';
+import { runPool, type PoolControl, type WorkerPoolOptions } from './workers.js';
 
 export interface EventLanePage {
   readonly lanes: LaneId[];
@@ -18,6 +18,11 @@ export interface EventWorkerOptions extends WorkerPoolOptions, ProcessEventsOpti
   pageSize?: number;
   /** Reuse a busy lane for this many batches, times its weight, before rotating. */
   burst?: number;
+  /**
+   * Stop querying after a quarter second without events, until the next scheduled time or a notification from
+   * PostgreSQL. Needs a session that can LISTEN, so not one behind a transaction-mode pooler. Default false.
+   */
+  sleep?: boolean;
 }
 
 interface Turn {
@@ -37,17 +42,20 @@ interface LaneLoad {
 }
 // A claim stuck longer than this no longer keeps other slots off its lane.
 const STUCK_MS = 1000;
+const QUIET_MS = 250;
 
-/** Timed-out deliveries become retries or dead letters only when maintenance runs. */
+/** Timed-out deliveries become retries or dead letters when maintenance runs or a worker goes to sleep. */
 export async function runEventWorkers(
-  queue: Pick<Queue, 'readyEventLanes' | 'processEvents'>,
+  queue: Pick<Queue, 'readyEventLanes' | 'processEvents'> & Partial<Pick<Queue, 'eventSleeper'>>,
   group: string,
   handle: (event: DeliveredEvent, lane: LaneId) => void | PromiseLike<void>,
   options: EventWorkerOptions = {},
 ): Promise<void> {
-  const { pageSize = 128, burst = 8, scheduled = false, max = 16, idleMs = 25, maxIdleMs = idleMs } = options;
+  const { pageSize = 128, burst = 8, scheduled = false, max = 16, idleMs = 25, maxIdleMs = idleMs, sleep = false } = options;
   if (typeof handle !== 'function') throw new TypeError('Expected an event handler');
   if (!Number.isInteger(burst) || burst < 1 || burst > 1024) throw new RangeError('Expected burst of 1..1024');
+  if (typeof sleep !== 'boolean') throw new TypeError('Expected boolean sleep');
+  if (sleep && !queue.eventSleeper) throw new TypeError('This queue cannot sleep');
   let page: EventLanePage = { lanes: [], next: null };
   // Indexes into page.lanes: each open lane once, then the slots that may share one.
   let turns: number[] = [];
@@ -59,8 +67,44 @@ export async function runEventWorkers(
   let loading: Promise<void> | undefined;
   const loads = new Map<LaneId, LaneLoad>();
   const active: (Turn | undefined)[] = [];
+  let control: PoolControl | undefined;
+  // When the current stretch without events began, and the delay before looking again if a sleep is refused.
+  let quiet = 0, retry = 0;
+  let asleep = false, dozing = false, failure: { error: unknown } | undefined;
+  const sleeper = sleep ? queue.eventSleeper!(group, scheduled, () => {
+    quiet = retry = 0;
+    rouse(0);
+  }) : undefined;
+
+  function rouse(until: number) {
+    idleUntil = until;
+    control?.wake();
+  }
+
+  async function doze() {
+    asleep = dozing = true;
+    idleUntil = Infinity;
+    try {
+      const until = await sleeper!.enter();
+      // Woken while still settling down.
+      if (!asleep) return sleeper!.leave();
+      // Work it cannot claim, such as rows locked by others, must not make it spin.
+      if (until) retry = 0;
+      rouse(until || performance.now() + retry);
+      if (!until) retry = Math.min(QUIET_MS, Math.max(idleMs, retry * 2));
+    } catch (error) {
+      failure = { error };
+      rouse(0);
+    } finally {
+      dozing = false;
+    }
+  }
 
   async function scan(stopped: () => boolean) {
+    if (asleep) {
+      asleep = false;
+      sleeper!.leave();
+    }
     let whole = false, again: boolean;
     do {
       const first = page.next === null;
@@ -98,6 +142,8 @@ export async function runEventWorkers(
   function pause() {
     idleUntil = scanned + idle;
     idle = Math.min(maxIdleMs, idle * 2);
+    quiet ||= scanned;
+    if (sleeper && !dozing && scanned - quiet >= QUIET_MS) void doze();
   }
 
   /** Whether the last pass listed lanes, but no claim found an event there: all expired or locked by others. */
@@ -132,6 +178,7 @@ export async function runEventWorkers(
         cursor = open = 0;
         pause();
       }
+      if (failure) throw failure.error;
       if (performance.now() < idleUntil) return;
       // Coalesce concurrent scans; peers may take every turn meanwhile.
       loading ??= scan(stopped).finally(() => { loading = undefined; });
@@ -140,7 +187,8 @@ export async function runEventWorkers(
     }
   }
 
-  return runPool(async (slot, pool) => {
+  const running = runPool(async (slot, pool) => {
+    control = pool;
     let turn = active[slot];
     if (turn) turn = { ...turn, load: begin(turn.lane) };
     else if (!(turn = await take(pool.stopped))) return 0;
@@ -158,6 +206,7 @@ export async function runEventWorkers(
       } else {
         progress = true;
         idle = idleMs;
+        quiet = retry = 0;
         if (singlePage && load.width < max) load.width++;
         if (rest) {
           idleUntil = 0;
@@ -180,6 +229,8 @@ export async function runEventWorkers(
     }
   }, options, max, () => {
     const left = idleUntil - performance.now();
-    return left > 0 ? left : idleMs;
+    // The pool marks busy slots with Infinity.
+    return left > 0 ? Math.min(left, 2147483647) : idleMs;
   });
+  return sleeper ? running.finally(() => sleeper.close()) : running;
 }

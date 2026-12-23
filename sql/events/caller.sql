@@ -141,7 +141,7 @@ BEGIN
     EXECUTE format('GRANT EXECUTE ON FUNCTION tammarpg.create_consumer_group,tammarpg.publish_encoded_events,
         tammarpg.consume_events_wire,tammarpg.next_events,tammarpg.event_wait_ms,tammarpg.ack_events,
         tammarpg.fail_events,tammarpg.consumer_dead_letters_wire,tammarpg.redrive_events,
-        tammarpg.discard_events,tammarpg.maintain_events TO %s',p_role);
+        tammarpg.discard_events,tammarpg.cancel_event,tammarpg.maintain_events TO %s',p_role);
 END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._event_wait(bigint,text,boolean),tammarpg.event_wait_ms(bigint,text,boolean),

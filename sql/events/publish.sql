@@ -37,6 +37,7 @@ DECLARE
     allowed boolean;
     routed bigint;
     named bigint;
+    sleepers bigint;
 BEGIN
     IF p_lane IS NULL OR p_id IS NULL OR p_type IS NULL OR octet_length(p_type)>128
        OR p_type COLLATE "C" !~ '^[a-zA-Z0-9_-]+([.][a-zA-Z0-9_-]+)*$'
@@ -61,9 +62,18 @@ BEGIN
         RETURN false;
     END IF;
     IF coalesce(cardinality(p_required),0)=0 THEN
-        INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
-        SELECT p_id,g.group_id,p_at IS NOT NULL,due,expiry
-        FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(p_type));
+        -- See _asleep. Its expression would cost more than this second statement.
+        sleepers:=pg_sequence_last_value('tammarpg.event_sleepers'::regclass);
+        IF sleepers<>0 THEN
+            INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
+            SELECT p_id,g.group_id,p_at IS NOT NULL,CASE WHEN NOT g.paused AND sleepers&tammarpg._sleep_bit(g.group_id,p_at IS NOT NULL)<>0
+                THEN tammarpg._wake_event(g.group_name,p_at IS NOT NULL,due) ELSE due END,expiry
+            FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(p_type));
+        ELSE
+            INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
+            SELECT p_id,g.group_id,p_at IS NOT NULL,due,expiry
+            FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(p_type));
+        END IF;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'no subscriber for event type %',p_type USING ERRCODE='22023';
         END IF;
@@ -71,18 +81,21 @@ BEGIN
     END IF;
     -- Only names never seen on this lane take the provisioning branch.
     WITH routes AS MATERIALIZED (
-        SELECT g.group_id,g.group_name=ANY(p_required) AS named FROM tammarpg.consumer_group g
+        SELECT g.group_id,g.group_name,g.paused,g.group_name=ANY(p_required) AS named FROM tammarpg.consumer_group g
         WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(p_type))
             OR g.group_name=ANY(p_required))
     ), ins AS (
         INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
-        SELECT p_id,r.group_id,p_at IS NOT NULL,due,expiry FROM routes r
+        SELECT p_id,r.group_id,p_at IS NOT NULL,CASE WHEN NOT r.paused AND tammarpg._asleep(r.group_id,p_at IS NOT NULL)
+            THEN tammarpg._wake_event(r.group_name,p_at IS NOT NULL,due) ELSE due END,expiry FROM routes r
     ) SELECT count(*),count(*) FILTER (WHERE r.named) INTO routed,named FROM routes r;
     -- Provisioning validates the names, including more than 64 that all exist.
     IF named<>cardinality(p_required) OR named>64 THEN
         PERFORM tammarpg._provision_consumers(p_lane,p_required);
         INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
-        SELECT p_id,g.group_id,p_at IS NOT NULL,due,expiry FROM tammarpg.consumer_group g
+        SELECT p_id,g.group_id,p_at IS NOT NULL,CASE WHEN NOT g.paused AND tammarpg._asleep(g.group_id,p_at IS NOT NULL)
+            THEN tammarpg._wake_event(g.group_name,p_at IS NOT NULL,due) ELSE due END,expiry
+        FROM tammarpg.consumer_group g
         WHERE g.lane_id=p_lane AND g.group_name=ANY(p_required)
         ON CONFLICT (event_id,group_id) DO NOTHING;
     END IF;
@@ -105,9 +118,11 @@ DECLARE
     fresh uuid[];
     first_at timestamptz:=p_at[array_lower(p_at,1)];
     first_kind text:=p_types[array_lower(p_types,1)];
+    due timestamptz:=coalesce(first_at,created);
     first_id uuid;
     first_body bytea;
     digest bytea;
+    sleepers bigint;
 BEGIN
     IF n=1 THEN
         -- One event needs no array queries. Same checks, routes and errors as below.
@@ -151,10 +166,19 @@ BEGIN
             VALUES (first_id,p_lane,first_kind,created,first_at,coalesce(first_at,created)+p_ttl,first_body,digest)
             ON CONFLICT (event_id) DO NOTHING;
         IF FOUND THEN
-            INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
-            SELECT first_id,g.group_id,first_at IS NOT NULL,coalesce(first_at,created),coalesce(first_at,created)+p_ttl
-            FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind))
-                OR g.group_name=ANY(p_required));
+            sleepers:=pg_sequence_last_value('tammarpg.event_sleepers'::regclass);
+            IF sleepers<>0 THEN
+                INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
+                SELECT first_id,g.group_id,first_at IS NOT NULL,CASE WHEN NOT g.paused AND sleepers&tammarpg._sleep_bit(g.group_id,first_at IS NOT NULL)<>0
+                    THEN tammarpg._wake_event(g.group_name,first_at IS NOT NULL,due) ELSE due END,due+p_ttl
+                FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind))
+                    OR g.group_name=ANY(p_required));
+            ELSE
+                INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
+                SELECT first_id,g.group_id,first_at IS NOT NULL,due,due+p_ttl
+                FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind))
+                    OR g.group_name=ANY(p_required));
+            END IF;
             IF NOT FOUND THEN PERFORM tammarpg._raise_unrouted_consumer_batch(); END IF;
             inserted:=1;
         ELSIF EXISTS(SELECT FROM tammarpg.shared_event e WHERE e.event_id=first_id AND e.lane_id=p_lane
@@ -188,7 +212,9 @@ BEGIN
             -- Packs become ready a microsecond apart, so claims take them in the published order.
             INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id)
             SELECT p.pack_id,g.group_id,p.items,first_at IS NOT NULL,
-                   coalesce(first_at,created)+p.skipped/64*interval '1 microsecond',coalesce(first_at,created)+p_ttl,p.ids[1]
+                   CASE WHEN NOT g.paused AND tammarpg._asleep(g.group_id,first_at IS NOT NULL)
+                       THEN tammarpg._wake_event(g.group_name,first_at IS NOT NULL,due) ELSE due END
+                       +p.skipped/64*interval '1 microsecond',due+p_ttl,p.ids[1]
             FROM tammarpg.consumer_group g CROSS JOIN parts p
             WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind))
                 OR g.group_name=ANY(p_required)) ORDER BY p.pack_id RETURNING 1
@@ -209,11 +235,14 @@ BEGIN
         ), routed AS (
             INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
             SELECT e.event_id,coalesce(g.group_id,tammarpg._raise_unrouted_consumer_batch()),
-                   e.scheduled_at IS NOT NULL,coalesce(e.scheduled_at,created),e.expires_at
+                   e.scheduled_at IS NOT NULL,CASE WHEN CASE WHEN e.scheduled_at IS NULL THEN g.asleep ELSE g.asleep_late END
+                       THEN tammarpg._wake_event(g.group_name,e.scheduled_at IS NOT NULL,coalesce(e.scheduled_at,created))
+                       ELSE coalesce(e.scheduled_at,created) END,e.expires_at
             FROM ins e JOIN (
-                SELECT t.event_type,g.group_id
+                SELECT t.event_type,g.*
                 FROM types t LEFT JOIN LATERAL (
-                    SELECT c.group_id FROM tammarpg.consumer_group c WHERE c.lane_id=p_lane
+                    SELECT c.group_id,c.group_name,NOT c.paused AND tammarpg._asleep(c.group_id,false) AS asleep,
+                           NOT c.paused AND tammarpg._asleep(c.group_id,true) AS asleep_late FROM tammarpg.consumer_group c WHERE c.lane_id=p_lane
                       AND (c.filters&&t.keys OR c.group_name=ANY(p_required))
                     OFFSET 0
                 ) g ON true
@@ -367,7 +396,8 @@ BEGIN
             INSERT INTO tammarpg.shared_pack(pack_id,event_ids,frame_type) VALUES(pack,p_ids,p_type)
         )
         INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id,batchable)
-        SELECT pack,g.group_id,n,p_at IS NOT NULL,due,expiry,
+        SELECT pack,g.group_id,n,p_at IS NOT NULL,CASE WHEN NOT g.paused AND tammarpg._asleep(g.group_id,p_at IS NOT NULL)
+            THEN tammarpg._wake_event(g.group_name,p_at IS NOT NULL,due) ELSE due END,expiry,
                (SELECT id FROM unnest(p_ids) id ORDER BY id LIMIT 1),
                n=64 AND substr(p_frame,11,4)<=int4send(1048576)
         FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(p_type))
@@ -387,7 +417,8 @@ BEGIN
             SELECT packs[i],p_ids[lo:hi],p_type FROM boundaries
         )
         INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id,batchable)
-        SELECT packs[b.i],g.group_id,b.hi-b.lo+1,p_at IS NOT NULL,due,expiry,b.first_id,b.batchable
+        SELECT packs[b.i],g.group_id,b.hi-b.lo+1,p_at IS NOT NULL,CASE WHEN NOT g.paused AND tammarpg._asleep(g.group_id,p_at IS NOT NULL)
+            THEN tammarpg._wake_event(g.group_name,p_at IS NOT NULL,due) ELSE due END,expiry,b.first_id,b.batchable
         FROM tammarpg.consumer_group g CROSS JOIN boundaries b
         WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(p_type))
             OR g.group_name=ANY(p_required));

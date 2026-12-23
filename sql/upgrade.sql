@@ -27,8 +27,22 @@ REVOKE ALL ON tammarpg.kept_body FROM PUBLIC;
 \if :messages
   \ir messages/delivery.sql
 \endif
+\ir events/idle.sql
+\ir core/group_state.sql
 \ir events/publish.sql
 \ir events/consume.sql
 \ir events/recovery.sql
 \ir events/caller.sql
+\ir events/policy.sql
+-- Unlimited retries are stored as 2147483647. Last, because it blocks claims until COMMIT.
+DO $$
+BEGIN
+    IF pg_get_constraintdef((SELECT oid FROM pg_constraint WHERE conrelid='tammarpg.consumer_group'::regclass
+        AND conname='consumer_group_max_retries_check')) NOT LIKE '%2147483647%' THEN
+        ALTER TABLE tammarpg.consumer_group DROP CONSTRAINT consumer_group_max_retries_check,
+            ADD CONSTRAINT consumer_group_max_retries_check
+            CHECK (max_retries BETWEEN 0 AND 100 OR max_retries=2147483647);
+    END IF;
+END
+$$;
 COMMIT;

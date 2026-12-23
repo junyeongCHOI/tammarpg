@@ -13,14 +13,25 @@ import (
 // to "*". An empty slice disables matching new events. Nil retry timings use
 // one second and five minutes respectively.
 type ConsumerGroupOptions struct {
-	Filters       []string
-	AckTimeout    time.Duration
+	Filters    []string
+	AckTimeout time.Duration
+	// MaxRetries is 0..100 or UnlimitedRetries.
 	MaxRetries    int
 	RetryDelay    *time.Duration
 	RetryMax      *time.Duration
 	Required      bool
 	Capacity      *int64
 	WindowSeconds int32
+}
+
+// UnlimitedRetries retries an event until it succeeds, expires or is canceled.
+const UnlimitedRetries = -1
+
+func (options ConsumerGroupOptions) maxRetries() *int {
+	if options.MaxRetries == UnlimitedRetries {
+		return nil
+	}
+	return &options.MaxRetries
 }
 
 // CreateConsumerGroup registers a group, or adopts the provisional group and
@@ -32,7 +43,7 @@ func (q *Queue) CreateConsumerGroup(ctx context.Context, lane int64, group strin
 	filters, ack, delay, ceiling := options.policy()
 	var id int64
 	err := q.pool.QueryRow(ctx, "SELECT tammarpg.create_consumer_group($1,$2,$3,$4,$5,$6,$7,$8,$9,make_interval(secs=>$10::integer))",
-		lane, group, filters, ack, options.MaxRetries, delay, ceiling,
+		lane, group, filters, ack, options.maxRetries(), delay, ceiling,
 		options.Required, options.Capacity, rateWindow(options.WindowSeconds)).Scan(&id)
 	return id, err
 }

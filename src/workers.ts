@@ -304,7 +304,7 @@ export async function runPool(
         void poll(shard, now);
       }
       if (!stopped && inFlight < controller.concurrency && Number.isFinite(wake)) {
-        idleTimer = setTimeout(pump, Math.max(1, Math.ceil(wake - now)));
+        idleTimer = setTimeout(pump, Math.min(2147483647, Math.max(1, Math.ceil(wake - now))));
       }
     }
     signal?.addEventListener('abort', stop, {once:true});

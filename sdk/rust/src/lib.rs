@@ -9,6 +9,7 @@ mod receive;
 mod required;
 mod scaling;
 mod single;
+mod sleep;
 mod text;
 mod topics;
 mod wire;
@@ -27,6 +28,7 @@ pub use buffered::{BufferedLane, BufferedOptions};
 pub use bytes::Bytes;
 pub use chrono::{DateTime, Utc};
 pub use ranges::*;
+pub use receive::CancelResult;
 pub use required::RequiredConsumers;
 pub use scaling::*;
 use sha2::{Digest, Sha256};
@@ -34,8 +36,9 @@ pub use text::*;
 use tokio::sync::OnceCell;
 pub use tokio_postgres as postgres;
 use tokio_postgres::error::SqlState;
+use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres::types::{FromSqlOwned, ToSql};
-use tokio_postgres::{Client, Row, Statement};
+use tokio_postgres::{Client, Row, Socket, Statement};
 pub use tokio_util::sync::CancellationToken;
 pub use topics::{DropEventsOptions, TopicLane, TopicPage};
 pub use uuid::Uuid;
@@ -179,7 +182,7 @@ pub struct ReadyLanes {
 
 pub use admin::{
     ConsumerGroupOptions, GroupHibernation, GroupInfo, GroupMaintenance, GroupPhase, GroupState,
-    LanePage, LanePhase,
+    LanePage, LanePhase, UNLIMITED_RETRIES,
 };
 pub use single::{DEFAULT_ACK_TIMEOUT, OneDelivery, OneTicket, OneTurn, shard_for};
 
@@ -197,6 +200,7 @@ pub struct Queue {
     internal_writer: bool,
     topics: Arc<topics::Topics>,
     max_idle: Option<Duration>,
+    listener: Option<sleep::Connect>,
 }
 
 struct Connection {
@@ -247,6 +251,7 @@ impl Queue {
             internal_writer: false,
             topics: Arc::default(),
             max_idle: None,
+            listener: None,
         }
     }
 
@@ -265,6 +270,21 @@ impl Queue {
     /// default the delay is fixed.
     pub fn with_max_idle(mut self, max_idle: Duration) -> Self {
         self.max_idle = Some(max_idle);
+        self
+    }
+
+    /// Lets event workers stop all queries after a quarter second without events, until the next
+    /// scheduled time or a notification from PostgreSQL. Each run then opens one more connection
+    /// with this configuration, which must be able to LISTEN, so not one behind a transaction-mode
+    /// pooler.
+    pub fn with_sleep<T>(mut self, config: postgres::Config, tls: T) -> Self
+    where
+        T: MakeTlsConnect<Socket> + Clone + Send + Sync + 'static,
+        T::Stream: Send,
+        T::TlsConnect: Send,
+        <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+    {
+        self.listener = Some(sleep::connect(config, tls));
         self
     }
 

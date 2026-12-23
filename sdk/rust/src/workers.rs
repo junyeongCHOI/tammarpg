@@ -10,7 +10,8 @@ use futures_util::{StreamExt, stream};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Instant;
 
-use crate::scaling::{Idle, Wake};
+use crate::scaling::{FOREVER, Idle, Wake};
+use crate::sleep::{QUIET, Signal, Sleeper};
 use crate::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -178,7 +179,7 @@ impl Queue {
     {
         check_worker_options(group, options, self.max_idle)?;
         let stop = stop.child_token();
-        let discovery = Discovery::new(options, self.max_idle);
+        let discovery = Discovery::new(options, self.max_idle, self.listener.is_some());
         let work = || async {
             while !stop.is_cancelled() && !self.scope.stop.is_cancelled() {
                 // Registered before the poll, so a wake during it is not lost.
@@ -202,17 +203,37 @@ impl Queue {
         let mut workers = stream::iter(0..options.max_lanes)
             .map(|_| work())
             .buffer_unordered(options.max_lanes);
-        let mut first_error = None;
-        while let Some(result) = workers.next().await {
-            if let Err(error) = result {
-                stop.cancel();
-                first_error.get_or_insert(error);
+        let run = async {
+            let mut first_error = None;
+            while let Some(result) = workers.next().await {
+                if let Err(error) = result {
+                    stop.cancel();
+                    first_error.get_or_insert(error);
+                }
             }
+            first_error.map_or(Ok(()), Err)
+        };
+        self.with_naps(group, &discovery, &stop, run).await
+    }
+
+    /// Runs the workers and, beside them, the session they sleep on.
+    async fn with_naps(
+        &self,
+        group: &str,
+        discovery: &Discovery,
+        stop: &CancellationToken,
+        run: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let Some(connect) = &self.listener else {
+            return run.await;
+        };
+        let sleeper = Sleeper::new(connect, group, discovery.scheduled, &discovery.signal);
+        let nap = discovery.nap(sleeper, stop);
+        tokio::pin!(run, nap);
+        tokio::select! {
+            result = &mut run => { stop.cancel(); result.and(nap.await) }
+            result = &mut nap => { stop.cancel(); run.await.and(result) }
         }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        Ok(())
     }
 
     /// Polls event lanes with the measured concurrency set by the adaptive pool.
@@ -235,7 +256,7 @@ impl Queue {
             ..worker
         };
         check_worker_options(group, options, self.max_idle)?;
-        let discovery = Discovery::new(options, self.max_idle);
+        let discovery = Discovery::new(options, self.max_idle, self.listener.is_some());
         let stop = stop.child_token();
         let idle_wait = || discovery.idle_wait();
         let run = scaling::run_pool(
@@ -252,11 +273,14 @@ impl Queue {
             pool,
             Idle::Shared(&discovery.wake, &idle_wait),
         );
-        tokio::pin!(run);
-        tokio::select! {
-            result = &mut run => result,
-            _ = self.scope.stop.cancelled() => { stop.cancel(); run.await }
-        }
+        let run = async {
+            tokio::pin!(run);
+            tokio::select! {
+                result = &mut run => result,
+                _ = self.scope.stop.cancelled() => { stop.cancel(); run.await }
+            }
+        };
+        self.with_naps(group, &discovery, &stop, run).await
     }
 
     async fn poll_event_lane<F, Fut, E>(
@@ -360,11 +384,15 @@ impl<'a> Claim<'a> {
             progress,
             idle,
             idle_until,
+            nap,
             ..
         } = &mut *state;
         if count > 0 {
             *progress = true;
             *idle = self.discovery.idle;
+            if let Some(nap) = nap {
+                (nap.quiet, nap.retry) = (None, Duration::ZERO);
+            }
         }
         // A lane stays listed while it has a claim in flight.
         if let Some(load) = loads.get_mut(&self.lane) {
@@ -402,6 +430,7 @@ struct Discovery {
     scans: AtomicU64,
     state: Mutex<State>,
     wake: Wake,
+    signal: Arc<Signal>,
     workers: usize,
     page_size: i32,
     scheduled: bool,
@@ -424,11 +453,25 @@ struct State {
     idle: Duration,
     idle_until: Instant,
     loads: HashMap<LaneId, LaneLoad>,
+    nap: Option<Nap>,
+}
+
+/// Decides when the workers of a run sleep.
+struct Nap {
+    asleep: bool,
+    /// Lasts until the sleeper has settled, even if the scan has moved on.
+    busy: bool,
+    /// When claims stopped finding events.
+    quiet: Option<Instant>,
+    /// The delay after a refused sleep.
+    retry: Duration,
+    signal: Arc<Signal>,
 }
 
 impl Discovery {
-    fn new(options: WorkerOptions<'_>, max_idle: Option<Duration>) -> Self {
+    fn new(options: WorkerOptions<'_>, max_idle: Option<Duration>, sleeps: bool) -> Self {
         let now = Instant::now();
+        let signal = Arc::<Signal>::default();
         Self {
             after: AsyncMutex::new(0),
             scans: AtomicU64::new(0),
@@ -444,14 +487,59 @@ impl Discovery {
                 idle: options.idle,
                 idle_until: now,
                 loads: HashMap::new(),
+                nap: sleeps.then(|| Nap {
+                    asleep: false,
+                    busy: false,
+                    quiet: None,
+                    retry: Duration::ZERO,
+                    signal: signal.clone(),
+                }),
             }),
             wake: Wake::default(),
+            signal,
             workers: options.max_lanes,
             page_size: options.page_size,
             scheduled: options.process.consume.scheduled,
             idle: options.idle,
             max_idle: max_idle.unwrap_or(options.idle),
         }
+    }
+
+    async fn nap(&self, mut sleeper: Sleeper<'_>, stop: &CancellationToken) -> Result<()> {
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => return Ok(()),
+                _ = self.signal.requested.notified() => {}
+            }
+            let slept = sleeper.sleep(stop, |slept| self.rise(slept)).await?;
+            self.rise(slept);
+            if let Some(nap) = &mut self.state.lock().unwrap().nap {
+                nap.busy = false;
+            }
+        }
+    }
+
+    fn rise(&self, slept: bool) {
+        let mut state = self.state.lock().unwrap();
+        let State {
+            nap, idle_until, ..
+        } = &mut *state;
+        let Some(nap) = nap.as_mut().filter(|nap| nap.asleep) else {
+            return;
+        };
+        nap.asleep = false;
+        // Work it cannot claim, such as rows locked by others, must not make it spin.
+        *idle_until = Instant::now() + nap.retry;
+        nap.retry = if slept {
+            Duration::ZERO
+        } else {
+            QUIET.min(self.idle.max(nap.retry * 2))
+        };
+        if self.signal.signalled.load(Relaxed) {
+            nap.quiet = None;
+        }
+        drop(state);
+        self.wake.all();
     }
 
     /// The time until the next scan may run.
@@ -600,12 +688,24 @@ impl State {
     fn pause(&mut self, max_idle: Duration) {
         self.idle_until = self.scanned + self.idle;
         self.idle = max_idle.min(self.idle * 2);
+        if let Some(nap) = &mut self.nap {
+            let quiet = *nap.quiet.get_or_insert(self.scanned);
+            if !nap.busy && self.scanned - quiet >= QUIET {
+                (nap.asleep, nap.busy) = (true, true);
+                self.idle_until = self.scanned + FOREVER;
+                nap.signal.request();
+            }
+        }
     }
 
     /// How many more claims each lane can take, read before the query: a claim in flight may be
     /// taking the very events that make its lane look ready.
     fn free(&mut self, now: Instant, first: bool) -> HashMap<LaneId, usize> {
         self.progress &= !first;
+        if let Some(nap) = self.nap.as_mut().filter(|nap| nap.asleep) {
+            nap.asleep = false;
+            nap.signal.rouse();
+        }
         self.loads
             .iter()
             .filter(|(_, load)| now - load.since < STUCK)
@@ -685,7 +785,7 @@ mod tests {
             idle: hour,
             ..Default::default()
         };
-        let discovery = Discovery::new(options, Some(hour * 4));
+        let discovery = Discovery::new(options, Some(hour * 4), false);
         let scan = |lanes: &[LaneId], first, last| {
             let free = discovery.state.lock().unwrap().free(Instant::now(), first);
             let page = ReadyLanes {

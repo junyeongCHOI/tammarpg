@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from ._scaling import LoadReader, Pool, SampleHandler, run_pool
+from ._sleep import FOREVER, QUIET, Sleeper
 from ._types import DeliveredEvent, EventHandler, LanePage, WorkerHandler
 
 if TYPE_CHECKING:
@@ -104,12 +105,16 @@ async def run_event_workers(
     min_workers: int = 1, max_workers: int = 16, initial: int | None = None,
     workers_per_unit: float = 1, target_latency: float = 0.025, interval: float = 1,
     read_load: LoadReader | None = None, on_sample: SampleHandler | None = None,
-    max_idle_delay: float | None = None,
+    max_idle_delay: float | None = None, sleep: bool = False,
 ) -> None:
     """Poll ready lanes and finish in-flight batches when stop is set.
 
     A worker keeps a busy lane for burst batches times the lane's weight. Consecutive empty scans
     double idle_delay up to max_idle_delay, by default idle_delay itself.
+
+    With sleep, a worker without events for a quarter second stops all queries until the next scheduled time
+    or a notification from PostgreSQL. It borrows a pool connection meanwhile, which must be able to LISTEN,
+    so not one behind a transaction-mode pooler.
     """
     if not callable(handler):
         raise TypeError("handler must be callable")
@@ -137,10 +142,19 @@ async def run_event_workers(
     idle, idle_until, scanned = idle_delay, 0.0, 0.0
     loads: dict[int, _LaneLoad] = {}
     loop = asyncio.get_running_loop()
+    sleeper = queue._sleeper(group, scheduled) if sleep else None
+    shared: Pool | None = None
+    dozing: asyncio.Task[None] | None = None
+    asleep = False
+    quiet = retry = 0.0  # When claims stopped finding events, and the delay after a refused sleep.
+    failure: Exception | None = None
 
     async def scan() -> bool:
         """Fetch the next page. False means that no turn is left and the next scan can wait."""
-        nonlocal page, turns, cursor, available, scans, single, progress, scanned
+        nonlocal page, turns, cursor, available, scans, single, progress, scanned, asleep
+        if sleeper and asleep:
+            asleep = False
+            sleeper.leave()
         now = loop.time()
         # A claim in flight may be taking the very events that make its lane look ready.
         free = {lane: load.width - load.claims for lane, load in loads.items() if now - load.since < _STUCK}
@@ -172,9 +186,38 @@ async def run_event_workers(
         return bool(turns) or page.next is not None
 
     def pause() -> None:
-        nonlocal idle, idle_until
+        nonlocal idle, idle_until, quiet, dozing, asleep
         idle_until = scanned + idle
         idle = min(longest, idle * 2)
+        quiet = quiet or scanned
+        if sleeper and dozing is None and scanned - quiet >= QUIET:
+            asleep, idle_until = True, scanned + FOREVER
+            dozing = asyncio.create_task(doze(sleeper))
+
+    async def doze(sleeper: Sleeper) -> None:
+        nonlocal dozing, failure
+        try:
+            await sleeper.sleep()
+        except Exception as error:
+            failure = error
+        dozing = None
+        rise()
+
+    def rise() -> None:
+        nonlocal asleep, idle_until, quiet, retry
+        if not asleep or not sleeper:
+            return
+        asleep = False
+        # Work it cannot claim, such as rows locked by others, must not make it spin.
+        idle_until = loop.time() + retry
+        retry = 0.0 if sleeper.slept else min(QUIET, max(idle_delay, retry * 2))
+        if sleeper.signalled:
+            quiet = 0.0
+        if shared:
+            shared.wake()
+
+    if sleeper:
+        sleeper.awake = rise  # type: ignore[method-assign]
 
     def fruitless(now: float) -> bool:
         """The last pass listed lanes, but no claim found an event there: all expired or locked by others."""
@@ -188,6 +231,8 @@ async def run_event_workers(
             # A scan that ended while this worker waited also answers for it.
             fresh = scans != seen and page.next is None
             while not halt.is_set():
+                if failure:
+                    raise failure
                 now = loop.time()
                 if cursor < available or cursor < len(turns) and now - scanned < idle_delay:
                     return take()
@@ -210,6 +255,8 @@ async def run_event_workers(
         return page.lanes[index], burst * weight if isinstance(weight, int) and weight > 1 else burst
 
     async def poll(slot: int, pool: Pool) -> int:
+        nonlocal shared
+        shared = pool
         turn = active[slot] or await next_lane(pool.halt)
         active[slot] = None
         if turn is None or pool.halt.is_set():
@@ -221,7 +268,7 @@ async def run_event_workers(
         settled = more = False
 
         def settle(count: int, rest: bool) -> None:
-            nonlocal settled, more, idle, idle_until, progress
+            nonlocal settled, more, idle, idle_until, progress, quiet, retry
             if settled:
                 return
             settled, more = True, rest
@@ -231,6 +278,7 @@ async def run_event_workers(
                 del turns[available:]
             else:
                 progress, idle = True, idle_delay
+                quiet = retry = 0.0
                 if single and load.width < max_workers:
                     load.width += 1
             if rest:
@@ -261,9 +309,16 @@ async def run_event_workers(
         left = idle_until - loop.time()
         return left if left > 0 else idle_delay
 
-    await run_pool(
-        poll, max_workers, min_workers=min_workers, max_workers=max_workers, initial=initial,
-        workers_per_unit=workers_per_unit, target_latency=target_latency, interval=interval,
-        idle_delay=idle_delay, stop=stop, read_load=read_load, on_sample=on_sample,
-        max_idle_delay=max_idle_delay, idle_wait=idle_wait,
-    )
+    try:
+        await run_pool(
+            poll, max_workers, min_workers=min_workers, max_workers=max_workers, initial=initial,
+            workers_per_unit=workers_per_unit, target_latency=target_latency, interval=interval,
+            idle_delay=idle_delay, stop=stop, read_load=read_load, on_sample=on_sample,
+            max_idle_delay=max_idle_delay, idle_wait=idle_wait,
+        )
+    finally:
+        if sleeper:
+            queue._sleepers.discard(sleeper)
+            sleeper.close()
+            if dozing:
+                await asyncio.shield(dozing)

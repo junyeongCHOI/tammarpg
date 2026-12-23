@@ -17,9 +17,10 @@ from ._text import TextQueue
 from ._codec import ENVELOPE_OVERHEAD, FRAME_LIMIT, MAGIC, Codec
 from ._names import Required, required_consumers
 from ._single import SingleQueue
+from ._sleep import Sleeper
 from ._topics import TopicQueue
 from ._types import (
-    DeadLetter, DeliveredEvent, Event, EventHandler, GroupHibernation, GroupInfo,
+    CancelResult, DeadLetter, DeliveredEvent, Event, EventHandler, GroupHibernation, GroupInfo,
     GroupMaintenance, GroupState, LanePage, scheduled_utc,
 )
 from ._workers import process_events
@@ -126,6 +127,7 @@ class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
         self._legacy_turns = False
         self._topic_lanes = {}
         self._topic_loads = {}
+        self._sleepers = set()
 
     @classmethod
     async def connect(
@@ -192,6 +194,8 @@ class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
             raise detached_error(error)
 
     async def _close(self) -> BaseException | None:
+        for sleeper in self._sleepers:
+            sleeper.close()
         try:
             try:
                 await self._settle(True)
@@ -204,6 +208,15 @@ class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
         except BaseException as error:
             return detached_error(error)
         return None
+
+    def _sleeper(self, group: str, scheduled: bool) -> Sleeper:
+        if self._pool.get_max_size() < 2:
+            raise ValueError("sleep needs a pool of at least two connections")
+        sleeper = Sleeper(self, group, scheduled)
+        if self._closing is not None:
+            sleeper.close()
+        self._sleepers.add(sleeper)
+        return sleeper
 
     def _gate(self, key: object) -> asyncio.Semaphore:
         gate = self._gates.get(key)
@@ -237,10 +250,11 @@ class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
 
     async def create_consumer_group(
         self, lane: int, group: str, *, filters: Sequence[str] = ("*",),
-        ack_timeout: timedelta = timedelta(minutes=15), max_retries: int = 0,
+        ack_timeout: timedelta = timedelta(minutes=15), max_retries: int | None = 0,
         retry_delay: timedelta = _ONE_SECOND, retry_max: timedelta = timedelta(minutes=5),
         required: bool = False, capacity: int | None = None, window: timedelta = _ONE_SECOND,
     ) -> int:
+        """Register a group. max_retries is 0..100, or None for no limit."""
         return await self._pool.fetchval(
             "SELECT tammarpg.create_consumer_group($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
             lane, group, filters, ack_timeout, max_retries, retry_delay, retry_max, required, capacity, window,
@@ -629,6 +643,15 @@ class Queue(SingleQueue, BlockQueue, TextQueue, TopicQueue):
         ids = tuple(event_ids)
         _limit(len(ids))
         return await self._pool.fetchval("SELECT tammarpg.discard_events($1,$2,$3)", lane, group, ids)
+
+    async def cancel_event(self, lane: int, event_id: UUID, group: str | None = None) -> CancelResult:
+        """Cancel an event that waits for its first attempt, its scheduled time or a retry.
+
+        Without a group, this covers every group that still waits for it. If a worker holds it in any of
+        them, nothing changes and the result is "processing". "not_waiting" means finished, expired, a dead
+        letter or unknown. The ID stays published.
+        """
+        return await self._pool.fetchval("SELECT tammarpg.cancel_event($1,$2,$3)", lane, event_id, group)
 
     async def redrive_event(self, lane: int, group: str, event_id: UUID) -> bool:
         return await self.redrive_events(lane, group, (event_id,)) == 1

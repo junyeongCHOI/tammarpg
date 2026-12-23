@@ -317,7 +317,7 @@ func (q *Queue) CreateSubscription(ctx context.Context, group string, patterns [
 	filters, ack, delay, ceiling := options.policy()
 	var count int
 	err := q.pool.QueryRow(ctx, "SELECT tammarpg.create_subscription($1,$2,$3,$4,$5,$6,$7,$8,$9,make_interval(secs=>$10::integer))",
-		group, patterns, filters, ack, options.MaxRetries, delay, ceiling,
+		group, patterns, filters, ack, options.maxRetries(), delay, ceiling,
 		options.Required, options.Capacity, rateWindow(options.WindowSeconds)).Scan(&count)
 	return count, err
 }

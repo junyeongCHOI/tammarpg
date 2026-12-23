@@ -774,35 +774,12 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION tammarpg.set_group_rate(p_key text,p_capacity bigint,p_window interval DEFAULT interval '1 second')
-RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-    SELECT tammarpg._change_group(p_key,NULL,p_capacity,p_window)
-$$;
-CREATE FUNCTION tammarpg.set_group_state(p_key text,p_state text)
-RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-BEGIN
-    IF p_state IS NULL OR p_state NOT IN ('ACTIVE','PAUSED','DRAINING','STOPPED','CANCELLED') THEN
-        RAISE EXCEPTION 'invalid group state' USING ERRCODE='22023';
-    END IF;
-    PERFORM tammarpg._change_group(p_key,p_state,NULL,NULL);
-END
-$$;
-CREATE FUNCTION tammarpg.pause_group(p_key text) RETURNS void
-LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-    SELECT tammarpg.set_group_state(p_key,'PAUSED')
-$$;
-CREATE FUNCTION tammarpg.resume_group(p_key text) RETURNS void
-LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-    SELECT tammarpg.set_group_state(p_key,'ACTIVE')
-$$;
-
 REVOKE ALL ON TABLE tammarpg.group_info,tammarpg.group_members,tammarpg._group_balances,tammarpg._group_routes FROM PUBLIC;
 REVOKE ALL ON FUNCTION tammarpg._group_admin(),tammarpg._group_lane(),tammarpg._check_group_publish(bigint),
     tammarpg._has_groups(bigint),tammarpg._group_seconds(interval,bigint),tammarpg._settle_groups(bigint[]),
     tammarpg._edit_group(bigint,text,boolean),tammarpg._change_group(text,text,bigint,interval),
     tammarpg.create_group(text,bigint,interval),tammarpg.attach_group(bigint,text),tammarpg.detach_group(bigint,text),
-    tammarpg.set_lane_groups(bigint,text[]),tammarpg.set_group_rate(text,bigint,interval),
-    tammarpg.set_group_state(text,text),tammarpg.pause_group(text),tammarpg.resume_group(text) FROM PUBLIC;
+    tammarpg.set_lane_groups(bigint,text[]) FROM PUBLIC;
 -- Pause timers live here, off the hot quota ledger.
 CREATE TABLE tammarpg.group_timer (
     group_key text COLLATE "C" PRIMARY KEY REFERENCES tammarpg.quota(quota_key) ON DELETE CASCADE,
@@ -941,7 +918,8 @@ CREATE TABLE tammarpg.consumer_group (
     group_name text COLLATE "C" NOT NULL,
     filters text[] COLLATE "C" NOT NULL,
     ack_timeout interval NOT NULL,
-    max_retries integer NOT NULL CHECK (max_retries BETWEEN 0 AND 100),
+    -- 2147483647 is unlimited, so comparing attempts needs no special case.
+    max_retries integer NOT NULL CHECK (max_retries BETWEEN 0 AND 100 OR max_retries=2147483647),
     -- Separate holds behind paused, so resuming one never lifts the other.
     -- Placed in the alignment gap before an interval, they add no row bytes.
     user_paused boolean NOT NULL DEFAULT false,
@@ -1038,62 +1016,6 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION tammarpg._check_consumer(p_name text,p_ack_timeout interval,p_max_retries integer,
-    p_retry_delay interval,p_retry_max interval,p_required boolean) RETURNS void
-LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
-BEGIN
-    IF p_name IS NULL OR octet_length(p_name) NOT BETWEEN 1 AND 128 OR
-       p_name COLLATE "C" ~ '^[[:space:]]|[[:space:]]$|[[:cntrl:]]' OR
-       p_max_retries IS NULL OR p_max_retries NOT BETWEEN 0 AND 100 OR p_required IS NULL OR
-       p_ack_timeout IS NULL OR p_ack_timeout<=interval '0' OR p_ack_timeout>interval '7 days' OR
-       p_retry_delay IS NULL OR p_retry_delay<interval '0' OR
-       p_retry_max IS NULL OR p_retry_max<p_retry_delay OR p_retry_max>interval '7 days' OR
-       EXISTS (SELECT FROM unnest(ARRAY[p_ack_timeout,p_retry_delay,p_retry_max]) v
-          WHERE NOT isfinite(v) OR extract(year FROM v)<>0 OR extract(month FROM v)<>0) THEN
-        RAISE EXCEPTION 'invalid consumer group, timeout or retry policy' USING ERRCODE='22023';
-    END IF;
-END
-$$;
-
-CREATE FUNCTION tammarpg.create_consumer_group(
-    p_lane bigint,p_name text,p_filters text[] DEFAULT ARRAY['*'],
-    p_ack_timeout interval DEFAULT '15 minutes',p_max_retries integer DEFAULT 0,
-    p_retry_delay interval DEFAULT '1 second',p_retry_max interval DEFAULT '5 minutes',
-    p_required boolean DEFAULT false,p_capacity bigint DEFAULT NULL,p_window interval DEFAULT '1 second'
-) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-DECLARE
-    secs integer:=tammarpg._group_seconds(p_window,p_capacity);
-    patterns text[]:=tammarpg._consumer_filters(p_filters);
-    g tammarpg.consumer_group%ROWTYPE;
-    id bigint;
-BEGIN
-    PERFORM tammarpg._check_consumer(p_name,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required);
-    PERFORM FROM tammarpg.lane WHERE lane_id=p_lane FOR UPDATE;
-    IF NOT FOUND THEN RAISE EXCEPTION 'unknown lane' USING ERRCODE='23503'; END IF;
-    SELECT * INTO g FROM tammarpg.consumer_group WHERE lane_id=p_lane AND group_name=p_name;
-    IF FOUND AND g.provisional THEN
-        UPDATE tammarpg.consumer_group SET filters=patterns,ack_timeout=p_ack_timeout,max_retries=p_max_retries,
-            retry_delay=p_retry_delay,retry_max=p_retry_max,required=p_required,capacity=p_capacity,
-            window_seconds=secs,provisional=false,paused=user_paused OR topic_paused
-        WHERE group_id=g.group_id;
-        RETURN g.group_id;
-    ELSIF FOUND THEN
-        IF (g.filters,g.ack_timeout,g.max_retries,g.retry_delay,g.retry_max,g.required,g.capacity,g.window_seconds)
-           IS DISTINCT FROM (patterns,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,p_capacity,secs) THEN
-            RAISE EXCEPTION 'consumer group already has another policy' USING ERRCODE='22023';
-        END IF;
-        RETURN g.group_id;
-    END IF;
-    INSERT INTO tammarpg.consumer_group(group_id,lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
-        retry_max,required,capacity,window_seconds,topic_paused,paused)
-    SELECT tammarpg._group_slot(p_name)|nextval('tammarpg.consumer_group_id'),p_lane,p_name,patterns,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,
-        p_capacity,secs,h,h FROM (SELECT tammarpg._topic_held(p_lane,p_name) AS h) x
-    RETURNING group_id INTO id;
-    INSERT INTO tammarpg.consumer_budget(group_id) VALUES(id);
-    RETURN id;
-END
-$$;
-
 CREATE FUNCTION tammarpg.set_consumer_filters(p_lane bigint,p_name text,p_filters text[])
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
@@ -1142,8 +1064,6 @@ BEGIN
 END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._consumer_filters(text[]),
-    tammarpg._check_consumer(text,interval,integer,interval,interval,boolean),
-    tammarpg.create_consumer_group(bigint,text,text[],interval,integer,interval,interval,boolean,bigint,interval),
     tammarpg.set_consumer_filters(bigint,text,text[]),tammarpg.set_consumer_rate(bigint,text,bigint,interval),
     tammarpg.pause_consumer_group(bigint,text),tammarpg.resume_consumer_group(bigint,text) FROM PUBLIC;
 
@@ -1374,6 +1294,235 @@ END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._item_ticket(text,integer),tammarpg._expand_delivery(bigint,bigint),
     tammarpg._expand_overdue(bigint,integer) FROM PUBLIC;
+-- Workers that sleep until their next scheduled time or a notification instead of polling.
+-- A sleeper adds a row, then looks for work again, also in transactions that may have missed the row.
+-- Whoever brings work forward deletes the row and notifies, so a busy queue sends no notifications.
+-- The sequence holds one bit per hash of a sleeper's name and mode, which spares publishers any query.
+-- The listening session holds an advisory lock on the row's ID while it sleeps; a row without it is stale.
+CREATE UNLOGGED TABLE IF NOT EXISTS tammarpg.event_sleeper (
+    sleeper_id integer NOT NULL,
+    group_name text COLLATE "C" NOT NULL,
+    scheduled boolean NOT NULL,
+    wake_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS event_sleeper_group ON tammarpg.event_sleeper(group_name,scheduled);
+CREATE UNLOGGED SEQUENCE IF NOT EXISTS tammarpg.event_sleepers MINVALUE 0;
+REVOKE ALL ON tammarpg.event_sleeper FROM PUBLIC;
+REVOKE ALL ON SEQUENCE tammarpg.event_sleepers FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION tammarpg._wake_channel(p_name text,p_scheduled boolean) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+RETURN 'tammarpg:'||pg_catalog.hashtextextended(p_name COLLATE "C",p_scheduled::integer);
+
+-- Takes a group ID or _group_slot of its name.
+CREATE OR REPLACE FUNCTION tammarpg._sleep_bit(p_slot bigint,p_scheduled boolean) RETURNS bigint
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+RETURN 1::bigint<<(((p_slot>>44)*2+p_scheduled::integer)%63)::integer;
+-- Whether to call _wake_event. Call it once the deliveries' tables are locked, so that a sleeper which it
+-- misses finds this transaction in check_event_sleep. Inlined, so it has no SET clause.
+CREATE OR REPLACE FUNCTION tammarpg._asleep(p_group bigint,p_scheduled boolean) RETURNS boolean
+LANGUAGE sql VOLATILE
+RETURN pg_catalog.pg_sequence_last_value('tammarpg.event_sleepers'::regclass)&tammarpg._sleep_bit(p_group,p_scheduled)<>0;
+
+-- Wakes the group's workers that would sleep past p_due, and returns p_due. Runs with its caller's settings.
+CREATE OR REPLACE FUNCTION tammarpg._wake_event(p_name text,p_scheduled boolean,p_due timestamptz) RETURNS timestamptz
+LANGUAGE plpgsql AS $$
+DECLARE asleep boolean;
+BEGIN
+    IF NOT EXISTS(SELECT FROM tammarpg.event_sleeper s WHERE s.group_name=p_name AND s.scheduled=p_scheduled
+        AND s.wake_at>p_due) THEN RETURN p_due; END IF;
+    WITH gone AS (
+        DELETE FROM tammarpg.event_sleeper s WHERE s.ctid=ANY(ARRAY(SELECT q.ctid FROM tammarpg.event_sleeper q
+            WHERE q.group_name=p_name AND q.scheduled=p_scheduled AND q.wake_at>p_due FOR UPDATE SKIP LOCKED))
+    ) SELECT bool_or(NOT pg_try_advisory_xact_lock_shared(1634828659,s.sleeper_id)) INTO asleep
+    FROM tammarpg.event_sleeper s WHERE s.group_name=p_name AND s.scheduled=p_scheduled AND s.wake_at>p_due;
+    IF asleep THEN PERFORM pg_notify(tammarpg._wake_channel(p_name,p_scheduled),''); END IF;
+    RETURN p_due;
+END
+$$;
+
+-- Call it after adding or removing sleepers. The lock lasts until COMMIT, so each call sees all earlier ones.
+CREATE OR REPLACE FUNCTION tammarpg._mark_sleepers() RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(1634828657,13);
+    PERFORM setval('tammarpg.event_sleepers',coalesce(bit_or(tammarpg._sleep_bit(tammarpg._group_slot(s.group_name),s.scheduled)),0))
+    FROM (SELECT DISTINCT q.group_name,q.scheduled FROM tammarpg.event_sleeper q) s;
+END
+$$;
+
+-- For policy changes, which can make any group claimable. Call it after the change, not before.
+CREATE OR REPLACE FUNCTION tammarpg._wake_all() RETURNS void
+LANGUAGE sql SET search_path=pg_catalog,pg_temp AS $$
+    SELECT tammarpg._wake_event(s.group_name,s.scheduled,'-infinity')
+    FROM (SELECT DISTINCT q.group_name,q.scheduled FROM tammarpg.event_sleeper q) s
+$$;
+CREATE OR REPLACE FUNCTION tammarpg._wake_changed() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    PERFORM tammarpg._wake_all();
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER wake_sleepers AFTER UPDATE OF paused,capacity,window_seconds ON tammarpg.consumer_group
+FOR EACH STATEMENT EXECUTE FUNCTION tammarpg._wake_changed();
+CREATE OR REPLACE TRIGGER wake_sleepers AFTER UPDATE OF quota_keys ON tammarpg.lane
+FOR EACH STATEMENT EXECUTE FUNCTION tammarpg._wake_changed();
+
+-- Milliseconds until a claim in any of the name's groups has work, or NULL. p_resolve first retries ended leases.
+CREATE OR REPLACE FUNCTION tammarpg._sleep_wait(p_name text,p_scheduled boolean,p_resolve boolean) RETURNS integer
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp
+SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
+DECLARE r record; t timestamptz:=clock_timestamp(); best integer;
+BEGIN
+    -- Group limits only postpone a group's earliest row, so later groups need no exact time.
+    FOR r IN
+        WITH RECURSIVE page(id) AS (
+            SELECT 0::bigint
+            UNION ALL
+            SELECT least(
+                (SELECT b.group_id FROM tammarpg.consumer_pack b WHERE b.state='ready' AND b.scheduled=p_scheduled
+                   AND b.group_id>=active.group_id ORDER BY b.group_id LIMIT 1),
+                (SELECT d.group_id FROM tammarpg.consumer_delivery d WHERE d.state='ready' AND d.scheduled=p_scheduled
+                   AND d.group_id>=active.group_id ORDER BY d.group_id LIMIT 1),
+                (SELECT b.group_id FROM tammarpg.consumer_pack b WHERE b.state='inflight'
+                   AND b.group_id>=active.group_id ORDER BY b.group_id LIMIT 1),
+                (SELECT d.group_id FROM tammarpg.consumer_delivery d WHERE d.state='inflight'
+                   AND d.group_id>=active.group_id ORDER BY d.group_id LIMIT 1))
+            FROM page p CROSS JOIN LATERAL (
+                SELECT g.group_id FROM tammarpg.consumer_group g
+                WHERE g.group_name=p_name AND NOT g.paused AND g.group_id>p.id ORDER BY g.group_id LIMIT 1
+            ) active WHERE p.id IS NOT NULL
+        )
+        SELECT g.group_id,g.lane_id,x.leased,least(x.ready,x.leased) AS due
+        FROM page p CROSS JOIN LATERAL (SELECT * FROM tammarpg.consumer_group q WHERE q.group_id=p.id OFFSET 0) g
+        CROSS JOIN LATERAL (SELECT least(
+            (SELECT d.visible_at FROM tammarpg.consumer_delivery d WHERE d.group_id=p.id AND d.state='ready'
+               AND d.scheduled=p_scheduled ORDER BY d.visible_at LIMIT 1),
+            (SELECT b.visible_at FROM tammarpg.consumer_pack b WHERE b.group_id=p.id AND b.state='ready'
+               AND b.scheduled=p_scheduled ORDER BY b.visible_at LIMIT 1)) AS ready,least(
+            (SELECT d.ack_due_at FROM tammarpg.consumer_delivery d WHERE d.group_id BETWEEN p.id AND p.id
+               AND d.state='inflight' ORDER BY d.group_id,d.ack_due_at LIMIT 1),
+            (SELECT b.ack_due_at FROM tammarpg.consumer_pack b WHERE b.group_id BETWEEN p.id AND p.id
+               AND b.state='inflight' ORDER BY b.group_id,b.ack_due_at LIMIT 1)) AS leased OFFSET 0) x
+        WHERE g.group_name=p_name AND NOT g.paused ORDER BY 4
+    LOOP
+        EXIT WHEN r.due>=t+best*interval '1 millisecond';
+        IF p_resolve AND r.leased<=t THEN PERFORM tammarpg._consumer_timeouts(r.group_id,1000); END IF;
+        best:=least(best,tammarpg._event_wait(r.lane_id,p_name,p_scheduled));
+        EXIT WHEN best=0;
+    END LOOP;
+    RETURN best;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION tammarpg._check_sleep(p_name text,p_scheduled boolean) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    IF p_name IS NULL OR octet_length(p_name) NOT BETWEEN 1 AND 128 OR p_scheduled IS NULL THEN
+        RAISE invalid_parameter_value;
+    END IF;
+    IF current_setting('transaction_isolation')<>'read committed' THEN
+        RAISE EXCEPTION 'sleeping requires READ COMMITTED' USING ERRCODE='0A000';
+    END IF;
+END
+$$;
+
+-- Run these four on one dedicated session, each in its own transaction: listen once, then arm, check until
+-- no holders are left, sleep for the shorter wait_ms (NULL: until notified), and disarm on waking.
+-- Returns the channel, which every worker of this name and mode shares.
+CREATE OR REPLACE FUNCTION tammarpg.listen_events(p_name text,p_scheduled boolean DEFAULT false) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE channel text:=tammarpg._wake_channel(p_name,p_scheduled);
+BEGIN
+    PERFORM tammarpg._check_sleep(p_name,p_scheduled);
+    EXECUTE format('LISTEN %I',channel);
+    RETURN channel;
+END
+$$;
+
+-- With work ready now, returns wait_ms 0 and no sleeper_id.
+CREATE OR REPLACE FUNCTION tammarpg.arm_event_sleep(p_name text,p_scheduled boolean,OUT sleeper_id integer,OUT wait_ms integer)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    PERFORM tammarpg._check_sleep(p_name,p_scheduled);
+    wait_ms:=tammarpg._sleep_wait(p_name,p_scheduled,true);
+    IF wait_ms=0 THEN RETURN; END IF;
+    -- An old snapshot elsewhere keeps vacuum from removing past sleeps. Start over instead of growing.
+    IF pg_relation_size('tammarpg.event_sleeper')>65536 THEN
+        BEGIN
+            LOCK TABLE tammarpg.event_sleeper IN ACCESS EXCLUSIVE MODE NOWAIT;
+            PERFORM tammarpg._wake_all();
+            TRUNCATE tammarpg.event_sleeper;
+        EXCEPTION WHEN lock_not_available THEN NULL;
+        END;
+    END IF;
+    sleeper_id:=(pg_current_xact_id()::text::bigint & 2147483647)::integer;
+    PERFORM pg_advisory_lock(1634828659,sleeper_id);
+    INSERT INTO tammarpg.event_sleeper VALUES(sleeper_id,p_name,p_scheduled,
+        coalesce(clock_timestamp()+wait_ms*interval '1 millisecond','infinity'));
+    PERFORM tammarpg._mark_sleepers();
+END
+$$;
+
+-- holders are the transactions, among p_holders if given, that may bring work without having seen the sleeper.
+CREATE OR REPLACE FUNCTION tammarpg.check_event_sleep(p_name text,p_scheduled boolean,p_holders text[] DEFAULT NULL,
+    OUT holders text[],OUT wait_ms integer)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    PERFORM tammarpg._check_sleep(p_name,p_scheduled);
+    holders:=ARRAY(SELECT DISTINCT l.virtualtransaction FROM pg_locks l
+        WHERE l.locktype='relation' AND l.mode='RowExclusiveLock' AND l.granted
+          AND l.database=(SELECT d.oid FROM pg_database d WHERE d.datname=current_database())
+          AND l.relation=ANY(ARRAY['tammarpg.shared_event','tammarpg.consumer_delivery','tammarpg.consumer_group',
+              'tammarpg.lane','tammarpg.quota']::regclass[]::oid[])
+          AND l.pid IS DISTINCT FROM pg_backend_pid() AND (p_holders IS NULL OR l.virtualtransaction=ANY(p_holders)));
+    -- In a later snapshot than the locks, so whatever they no longer hold is visible.
+    wait_ms:=tammarpg._sleep_wait(p_name,p_scheduled,false);
+END
+$$;
+
+CREATE OR REPLACE FUNCTION tammarpg.disarm_event_sleep(p_name text,p_scheduled boolean,p_sleeper integer) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET enable_seqscan=off AS $$
+BEGIN
+    PERFORM pg_advisory_unlock(1634828659,p_sleeper);
+    DELETE FROM tammarpg.event_sleeper s WHERE s.ctid=ANY(ARRAY(SELECT q.ctid FROM tammarpg.event_sleeper q
+        WHERE q.group_name=p_name AND q.scheduled=p_scheduled AND q.sleeper_id=p_sleeper FOR UPDATE SKIP LOCKED));
+    PERFORM tammarpg._mark_sleepers();
+END
+$$;
+REVOKE ALL ON FUNCTION tammarpg._wake_channel(text,boolean),tammarpg._wake_event(text,boolean,timestamptz),
+    tammarpg._sleep_bit(bigint,boolean),tammarpg._asleep(bigint,boolean),
+    tammarpg._mark_sleepers(),tammarpg._wake_all(),tammarpg._wake_changed(),tammarpg._sleep_wait(text,boolean,boolean),
+    tammarpg._check_sleep(text,boolean),tammarpg.listen_events(text,boolean),
+    tammarpg.arm_event_sleep(text,boolean),tammarpg.check_event_sleep(text,boolean,text[]),
+    tammarpg.disarm_event_sleep(text,boolean,integer) FROM PUBLIC;
+-- Rate and state changes of a shared group. They can end a sleep, so they load after events/idle.sql.
+CREATE OR REPLACE FUNCTION tammarpg.set_group_rate(p_key text,p_capacity bigint,p_window interval DEFAULT interval '1 second')
+RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+    SELECT tammarpg._change_group(p_key,NULL,p_capacity,p_window);
+    SELECT tammarpg._wake_all();
+$$;
+CREATE OR REPLACE FUNCTION tammarpg.set_group_state(p_key text,p_state text)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    IF p_state IS NULL OR p_state NOT IN ('ACTIVE','PAUSED','DRAINING','STOPPED','CANCELLED') THEN
+        RAISE EXCEPTION 'invalid group state' USING ERRCODE='22023';
+    END IF;
+    PERFORM tammarpg._change_group(p_key,p_state,NULL,NULL);
+    PERFORM tammarpg._wake_all();
+END
+$$;
+CREATE OR REPLACE FUNCTION tammarpg.pause_group(p_key text) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+    SELECT tammarpg.set_group_state(p_key,'PAUSED')
+$$;
+CREATE OR REPLACE FUNCTION tammarpg.resume_group(p_key text) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+    SELECT tammarpg.set_group_state(p_key,'ACTIVE')
+$$;
+REVOKE ALL ON FUNCTION tammarpg.set_group_rate(text,bigint,interval),tammarpg.set_group_state(text,text),
+    tammarpg.pause_group(text),tammarpg.resume_group(text) FROM PUBLIC;
 -- Events and their deliveries commit in one READ COMMITTED transaction.
 CREATE OR REPLACE FUNCTION tammarpg._consumer_route_keys(kind text)
 RETURNS text[] LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
@@ -1413,6 +1562,7 @@ DECLARE
     allowed boolean;
     routed bigint;
     named bigint;
+    sleepers bigint;
 BEGIN
     IF p_lane IS NULL OR p_id IS NULL OR p_type IS NULL OR octet_length(p_type)>128
        OR p_type COLLATE "C" !~ '^[a-zA-Z0-9_-]+([.][a-zA-Z0-9_-]+)*$'
@@ -1437,9 +1587,18 @@ BEGIN
         RETURN false;
     END IF;
     IF coalesce(cardinality(p_required),0)=0 THEN
-        INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
-        SELECT p_id,g.group_id,p_at IS NOT NULL,due,expiry
-        FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(p_type));
+        -- See _asleep. Its expression would cost more than this second statement.
+        sleepers:=pg_sequence_last_value('tammarpg.event_sleepers'::regclass);
+        IF sleepers<>0 THEN
+            INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
+            SELECT p_id,g.group_id,p_at IS NOT NULL,CASE WHEN NOT g.paused AND sleepers&tammarpg._sleep_bit(g.group_id,p_at IS NOT NULL)<>0
+                THEN tammarpg._wake_event(g.group_name,p_at IS NOT NULL,due) ELSE due END,expiry
+            FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(p_type));
+        ELSE
+            INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
+            SELECT p_id,g.group_id,p_at IS NOT NULL,due,expiry
+            FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND g.filters&&(SELECT tammarpg._consumer_route_keys(p_type));
+        END IF;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'no subscriber for event type %',p_type USING ERRCODE='22023';
         END IF;
@@ -1447,18 +1606,21 @@ BEGIN
     END IF;
     -- Only names never seen on this lane take the provisioning branch.
     WITH routes AS MATERIALIZED (
-        SELECT g.group_id,g.group_name=ANY(p_required) AS named FROM tammarpg.consumer_group g
+        SELECT g.group_id,g.group_name,g.paused,g.group_name=ANY(p_required) AS named FROM tammarpg.consumer_group g
         WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(p_type))
             OR g.group_name=ANY(p_required))
     ), ins AS (
         INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
-        SELECT p_id,r.group_id,p_at IS NOT NULL,due,expiry FROM routes r
+        SELECT p_id,r.group_id,p_at IS NOT NULL,CASE WHEN NOT r.paused AND tammarpg._asleep(r.group_id,p_at IS NOT NULL)
+            THEN tammarpg._wake_event(r.group_name,p_at IS NOT NULL,due) ELSE due END,expiry FROM routes r
     ) SELECT count(*),count(*) FILTER (WHERE r.named) INTO routed,named FROM routes r;
     -- Provisioning validates the names, including more than 64 that all exist.
     IF named<>cardinality(p_required) OR named>64 THEN
         PERFORM tammarpg._provision_consumers(p_lane,p_required);
         INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
-        SELECT p_id,g.group_id,p_at IS NOT NULL,due,expiry FROM tammarpg.consumer_group g
+        SELECT p_id,g.group_id,p_at IS NOT NULL,CASE WHEN NOT g.paused AND tammarpg._asleep(g.group_id,p_at IS NOT NULL)
+            THEN tammarpg._wake_event(g.group_name,p_at IS NOT NULL,due) ELSE due END,expiry
+        FROM tammarpg.consumer_group g
         WHERE g.lane_id=p_lane AND g.group_name=ANY(p_required)
         ON CONFLICT (event_id,group_id) DO NOTHING;
     END IF;
@@ -1481,9 +1643,11 @@ DECLARE
     fresh uuid[];
     first_at timestamptz:=p_at[array_lower(p_at,1)];
     first_kind text:=p_types[array_lower(p_types,1)];
+    due timestamptz:=coalesce(first_at,created);
     first_id uuid;
     first_body bytea;
     digest bytea;
+    sleepers bigint;
 BEGIN
     IF n=1 THEN
         -- One event needs no array queries. Same checks, routes and errors as below.
@@ -1527,10 +1691,19 @@ BEGIN
             VALUES (first_id,p_lane,first_kind,created,first_at,coalesce(first_at,created)+p_ttl,first_body,digest)
             ON CONFLICT (event_id) DO NOTHING;
         IF FOUND THEN
-            INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
-            SELECT first_id,g.group_id,first_at IS NOT NULL,coalesce(first_at,created),coalesce(first_at,created)+p_ttl
-            FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind))
-                OR g.group_name=ANY(p_required));
+            sleepers:=pg_sequence_last_value('tammarpg.event_sleepers'::regclass);
+            IF sleepers<>0 THEN
+                INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
+                SELECT first_id,g.group_id,first_at IS NOT NULL,CASE WHEN NOT g.paused AND sleepers&tammarpg._sleep_bit(g.group_id,first_at IS NOT NULL)<>0
+                    THEN tammarpg._wake_event(g.group_name,first_at IS NOT NULL,due) ELSE due END,due+p_ttl
+                FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind))
+                    OR g.group_name=ANY(p_required));
+            ELSE
+                INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
+                SELECT first_id,g.group_id,first_at IS NOT NULL,due,due+p_ttl
+                FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind))
+                    OR g.group_name=ANY(p_required));
+            END IF;
             IF NOT FOUND THEN PERFORM tammarpg._raise_unrouted_consumer_batch(); END IF;
             inserted:=1;
         ELSIF EXISTS(SELECT FROM tammarpg.shared_event e WHERE e.event_id=first_id AND e.lane_id=p_lane
@@ -1564,7 +1737,9 @@ BEGIN
             -- Packs become ready a microsecond apart, so claims take them in the published order.
             INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id)
             SELECT p.pack_id,g.group_id,p.items,first_at IS NOT NULL,
-                   coalesce(first_at,created)+p.skipped/64*interval '1 microsecond',coalesce(first_at,created)+p_ttl,p.ids[1]
+                   CASE WHEN NOT g.paused AND tammarpg._asleep(g.group_id,first_at IS NOT NULL)
+                       THEN tammarpg._wake_event(g.group_name,first_at IS NOT NULL,due) ELSE due END
+                       +p.skipped/64*interval '1 microsecond',due+p_ttl,p.ids[1]
             FROM tammarpg.consumer_group g CROSS JOIN parts p
             WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(first_kind))
                 OR g.group_name=ANY(p_required)) ORDER BY p.pack_id RETURNING 1
@@ -1585,11 +1760,14 @@ BEGIN
         ), routed AS (
             INSERT INTO tammarpg.consumer_delivery(event_id,group_id,scheduled,visible_at,expires_at)
             SELECT e.event_id,coalesce(g.group_id,tammarpg._raise_unrouted_consumer_batch()),
-                   e.scheduled_at IS NOT NULL,coalesce(e.scheduled_at,created),e.expires_at
+                   e.scheduled_at IS NOT NULL,CASE WHEN CASE WHEN e.scheduled_at IS NULL THEN g.asleep ELSE g.asleep_late END
+                       THEN tammarpg._wake_event(g.group_name,e.scheduled_at IS NOT NULL,coalesce(e.scheduled_at,created))
+                       ELSE coalesce(e.scheduled_at,created) END,e.expires_at
             FROM ins e JOIN (
-                SELECT t.event_type,g.group_id
+                SELECT t.event_type,g.*
                 FROM types t LEFT JOIN LATERAL (
-                    SELECT c.group_id FROM tammarpg.consumer_group c WHERE c.lane_id=p_lane
+                    SELECT c.group_id,c.group_name,NOT c.paused AND tammarpg._asleep(c.group_id,false) AS asleep,
+                           NOT c.paused AND tammarpg._asleep(c.group_id,true) AS asleep_late FROM tammarpg.consumer_group c WHERE c.lane_id=p_lane
                       AND (c.filters&&t.keys OR c.group_name=ANY(p_required))
                     OFFSET 0
                 ) g ON true
@@ -1743,7 +1921,8 @@ BEGIN
             INSERT INTO tammarpg.shared_pack(pack_id,event_ids,frame_type) VALUES(pack,p_ids,p_type)
         )
         INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id,batchable)
-        SELECT pack,g.group_id,n,p_at IS NOT NULL,due,expiry,
+        SELECT pack,g.group_id,n,p_at IS NOT NULL,CASE WHEN NOT g.paused AND tammarpg._asleep(g.group_id,p_at IS NOT NULL)
+            THEN tammarpg._wake_event(g.group_name,p_at IS NOT NULL,due) ELSE due END,expiry,
                (SELECT id FROM unnest(p_ids) id ORDER BY id LIMIT 1),
                n=64 AND substr(p_frame,11,4)<=int4send(1048576)
         FROM tammarpg.consumer_group g WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(p_type))
@@ -1763,7 +1942,8 @@ BEGIN
             SELECT packs[i],p_ids[lo:hi],p_type FROM boundaries
         )
         INSERT INTO tammarpg.consumer_pack(pack_id,group_id,item_count,scheduled,visible_at,expires_at,min_event_id,batchable)
-        SELECT packs[b.i],g.group_id,b.hi-b.lo+1,p_at IS NOT NULL,due,expiry,b.first_id,b.batchable
+        SELECT packs[b.i],g.group_id,b.hi-b.lo+1,p_at IS NOT NULL,CASE WHEN NOT g.paused AND tammarpg._asleep(g.group_id,p_at IS NOT NULL)
+            THEN tammarpg._wake_event(g.group_name,p_at IS NOT NULL,due) ELSE due END,expiry,b.first_id,b.batchable
         FROM tammarpg.consumer_group g CROSS JOIN boundaries b
         WHERE g.lane_id=p_lane AND (g.filters&&(SELECT tammarpg._consumer_route_keys(p_type))
             OR g.group_name=ANY(p_required));
@@ -2532,9 +2712,12 @@ BEGIN
     UPDATE tammarpg.consumer_delivery d SET
         state=CASE WHEN r.attempt<=g.max_retries AND (r.expires_at IS NULL OR r.due<r.expires_at)
             THEN 'ready' ELSE 'dead' END,
-        reason=p_error,failed_at=r.t,visible_at=r.due,ack_due_at=NULL,receipt=NULL
+        attempt=least(r.attempt,2147483646),reason=p_error,failed_at=r.t,visible_at=r.due,ack_due_at=NULL,receipt=NULL
     FROM decisions r WHERE d.ctid=r.pos;
     GET DIAGNOSTICS n=ROW_COUNT;
+    -- A retry can come before the lease deadline that a sleeper waits for.
+    IF tammarpg._asleep(g.group_id,false) THEN PERFORM tammarpg._wake_event(p_name,false,clock_timestamp()+g.retry_delay); END IF;
+    IF tammarpg._asleep(g.group_id,true) THEN PERFORM tammarpg._wake_event(p_name,true,clock_timestamp()+g.retry_delay); END IF;
     RETURN n;
 END
 $$;
@@ -2562,7 +2745,7 @@ BEGIN
     UPDATE tammarpg.consumer_delivery d SET
         state=CASE WHEN r.attempt<=r.max_retries AND (r.expires_at IS NULL OR
              greatest(t,r.next_try)<r.expires_at) THEN 'ready' ELSE 'dead' END,
-        visible_at=r.next_try,reason='ack_timeout',failed_at=r.ack_due_at,ack_due_at=NULL,receipt=NULL
+        attempt=least(r.attempt,2147483646),visible_at=r.next_try,reason='ack_timeout',failed_at=r.ack_due_at,ack_due_at=NULL,receipt=NULL
     FROM decisions r WHERE d.ctid=r.pos;
     GET DIAGNOSTICS n=ROW_COUNT;
     RETURN n;
@@ -2678,6 +2861,9 @@ BEGIN
         OR (r.state='inflight' AND r.ack_due_at<=r.t AND (r.attempt>g.max_retries OR
           r.expires_at<=greatest(r.t,r.ack_due_at+tammarpg._consumer_retry(g.retry_delay,g.retry_max,r.attempt)))));
     GET DIAGNOSTICS n=ROW_COUNT;
+    IF p_replay THEN
+        PERFORM tammarpg._wake_event(p_name,m.late,clock_timestamp()) FROM (VALUES (false),(true)) m(late);
+    END IF;
     RETURN n;
 END
 $$;
@@ -2690,7 +2876,58 @@ RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp
     SELECT tammarpg._resolve_delivery(p_lane,p_name,p_ids,false)
 $$;
 
-REVOKE ALL ON FUNCTION tammarpg._consumer_retry(interval,interval,integer),tammarpg._consumer_timeouts(bigint,integer),
+-- Cancels one event that waits for an attempt, in one group or, with p_name NULL, in every group that still
+-- waits for it. 'processing' (a worker holds it) and 'not_waiting' change nothing. The ID stays a duplicate.
+CREATE OR REPLACE FUNCTION tammarpg.cancel_event(p_lane bigint,p_id uuid,p_name text DEFAULT NULL) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET TimeZone='UTC'
+SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
+DECLARE t timestamptz; pack bigint; busy boolean; singles bigint[]; packed bigint[];
+BEGIN
+    IF p_lane IS NULL OR p_id IS NULL THEN RAISE invalid_parameter_value; END IF;
+    IF p_name IS NOT NULL AND NOT EXISTS(SELECT FROM tammarpg.consumer_group g
+        WHERE g.lane_id=p_lane AND g.group_name=p_name) THEN
+        RAISE EXCEPTION 'unknown consumer group' USING ERRCODE='22023';
+    END IF;
+    FOR i IN 1..20 LOOP
+        SELECT e.pack_id INTO pack FROM tammarpg.shared_event e
+        WHERE e.event_id=p_id AND e.lane_id=p_lane AND e.closed_at IS NULL;
+        IF NOT FOUND THEN RETURN 'not_waiting'; END IF;
+        t:=clock_timestamp();
+        SELECT bool_or(d.ack_due_at>t),array_agg(d.group_id) FILTER (WHERE d.waits AND NOT d.packed),
+               array_agg(d.group_id) FILTER (WHERE d.waits AND d.packed) INTO busy,singles,packed
+        FROM (
+            SELECT r.*,(r.expires_at IS NULL OR r.expires_at>greatest(t,r.ack_due_at+
+                       tammarpg._consumer_retry(g.retry_delay,g.retry_max,r.attempt)))
+                   AND (r.state='ready' OR (r.ack_due_at<=t AND r.attempt<=g.max_retries)) AS waits
+            FROM (
+                SELECT q.group_id,q.state,q.ack_due_at,q.expires_at,q.attempt,false AS packed
+                FROM tammarpg.consumer_delivery q WHERE q.event_id=p_id AND q.state IN ('ready','inflight')
+                UNION ALL SELECT q.group_id,q.state,q.ack_due_at,q.expires_at,1,true
+                FROM tammarpg.consumer_pack q WHERE q.pack_id=pack AND q.state IN ('ready','inflight')
+            ) r JOIN tammarpg.consumer_group g ON g.group_id=r.group_id WHERE p_name IS NULL OR g.group_name=p_name
+        ) d;
+        IF busy THEN RETURN 'processing'; END IF;
+        IF singles IS NULL AND packed IS NULL THEN RETURN 'not_waiting'; END IF;
+        BEGIN
+            -- A row that is locked or gone is being claimed right now. Undo the other locks and look again.
+            IF (SELECT count(*) FROM (SELECT FROM tammarpg.consumer_delivery d WHERE d.event_id=p_id AND d.group_id=ANY(singles)
+                    AND (d.state='ready' OR d.ack_due_at<=t) FOR UPDATE SKIP LOCKED) s)<>coalesce(cardinality(singles),0)
+               OR (SELECT count(*) FROM (SELECT FROM tammarpg.consumer_pack c WHERE c.pack_id=pack AND c.group_id=ANY(packed)
+                    AND (c.state='ready' OR c.ack_due_at<=t) FOR UPDATE SKIP LOCKED) s)<>coalesce(cardinality(packed),0) THEN
+                RAISE lock_not_available;
+            END IF;
+            PERFORM tammarpg._expand_delivery(g,pack) FROM unnest(packed) g;
+            UPDATE tammarpg.consumer_delivery d SET state='discarded',receipt=NULL,ack_due_at=NULL
+            WHERE d.event_id=p_id AND d.group_id=ANY(singles||packed);
+            RETURN 'cancelled';
+        EXCEPTION WHEN lock_not_available THEN PERFORM pg_sleep(0.005);
+        END;
+    END LOOP;
+    RETURN 'processing';
+END
+$$;
+
+REVOKE ALL ON FUNCTION tammarpg.cancel_event(bigint,uuid,text),tammarpg._consumer_retry(interval,interval,integer),tammarpg._consumer_timeouts(bigint,integer),
     tammarpg.fail_events(bigint,text,uuid[],text),tammarpg.consumer_dead_letters(bigint,text,integer),
     tammarpg._resolve_delivery(bigint,text,uuid[],boolean),tammarpg.redrive_events(bigint,text,uuid[]),
     tammarpg.discard_events(bigint,text,uuid[]) FROM PUBLIC;
@@ -3430,9 +3667,85 @@ BEGIN
 END
 $$;
 
+-- Existing consumer groups stay. drop_consumer_group removes them per lane.
+CREATE FUNCTION tammarpg.drop_subscription(p_name text) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(1634828657,11);
+    DELETE FROM tammarpg.subscription WHERE group_name=p_name;
+    RETURN FOUND;
+END
+$$;
+
+REVOKE ALL ON FUNCTION tammarpg._topic_path(text,boolean),tammarpg._topic_key(text),tammarpg._topic_tree(text),
+    tammarpg._regex_prefix(text),
+    tammarpg._topic_pattern(text),tammarpg.ensure_topic(text),tammarpg.topic_lanes(text,text,integer),
+    tammarpg._topic_attach(text,bigint[],boolean),
+    tammarpg.set_topic_limit(text,bigint,interval,integer),tammarpg.clear_topic_limit(text),
+    tammarpg.pause_topic(text,text),tammarpg.resume_topic(text,text),
+    tammarpg.set_topic_weight(text,integer),tammarpg.set_lane_weight(bigint,integer),
+    tammarpg.drop_subscription(text) FROM PUBLIC;
+-- Delivery policies. A NULL p_max_retries retries without limit.
+CREATE OR REPLACE FUNCTION tammarpg._check_consumer(p_name text,p_ack_timeout interval,p_max_retries integer,
+    p_retry_delay interval,p_retry_max interval,p_required boolean) RETURNS void
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    IF p_name IS NULL OR octet_length(p_name) NOT BETWEEN 1 AND 128 OR
+       p_name COLLATE "C" ~ '^[[:space:]]|[[:space:]]$|[[:cntrl:]]' OR
+       p_max_retries NOT BETWEEN 0 AND 100 OR p_required IS NULL OR
+       p_ack_timeout IS NULL OR p_ack_timeout<=interval '0' OR p_ack_timeout>interval '7 days' OR
+       p_retry_delay IS NULL OR p_retry_delay<interval '0' OR
+       p_retry_max IS NULL OR p_retry_max<p_retry_delay OR p_retry_max>interval '7 days' OR
+       EXISTS (SELECT FROM unnest(ARRAY[p_ack_timeout,p_retry_delay,p_retry_max]) v
+          WHERE NOT isfinite(v) OR extract(year FROM v)<>0 OR extract(month FROM v)<>0) THEN
+        RAISE EXCEPTION 'invalid consumer group, timeout or retry policy' USING ERRCODE='22023';
+    END IF;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION tammarpg.create_consumer_group(
+    p_lane bigint,p_name text,p_filters text[] DEFAULT ARRAY['*'],
+    p_ack_timeout interval DEFAULT '15 minutes',p_max_retries integer DEFAULT 0,
+    p_retry_delay interval DEFAULT '1 second',p_retry_max interval DEFAULT '5 minutes',
+    p_required boolean DEFAULT false,p_capacity bigint DEFAULT NULL,p_window interval DEFAULT '1 second'
+) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE
+    secs integer:=tammarpg._group_seconds(p_window,p_capacity);
+    patterns text[]:=tammarpg._consumer_filters(p_filters);
+    g tammarpg.consumer_group%ROWTYPE;
+    id bigint;
+BEGIN
+    PERFORM tammarpg._check_consumer(p_name,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required);
+    p_max_retries:=coalesce(p_max_retries,2147483647);
+    PERFORM FROM tammarpg.lane WHERE lane_id=p_lane FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'unknown lane' USING ERRCODE='23503'; END IF;
+    SELECT * INTO g FROM tammarpg.consumer_group WHERE lane_id=p_lane AND group_name=p_name;
+    IF FOUND AND g.provisional THEN
+        UPDATE tammarpg.consumer_group SET filters=patterns,ack_timeout=p_ack_timeout,max_retries=p_max_retries,
+            retry_delay=p_retry_delay,retry_max=p_retry_max,required=p_required,capacity=p_capacity,
+            window_seconds=secs,provisional=false,paused=user_paused OR topic_paused
+        WHERE group_id=g.group_id;
+        RETURN g.group_id;
+    ELSIF FOUND THEN
+        IF (g.filters,g.ack_timeout,g.max_retries,g.retry_delay,g.retry_max,g.required,g.capacity,g.window_seconds)
+           IS DISTINCT FROM (patterns,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,p_capacity,secs) THEN
+            RAISE EXCEPTION 'consumer group already has another policy' USING ERRCODE='22023';
+        END IF;
+        RETURN g.group_id;
+    END IF;
+    INSERT INTO tammarpg.consumer_group(group_id,lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
+        retry_max,required,capacity,window_seconds,topic_paused,paused)
+    SELECT tammarpg._group_slot(p_name)|nextval('tammarpg.consumer_group_id'),p_lane,p_name,patterns,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,
+        p_capacity,secs,h,h FROM (SELECT tammarpg._topic_held(p_lane,p_name) AS h) x
+    RETURNING group_id INTO id;
+    INSERT INTO tammarpg.consumer_budget(group_id) VALUES(id);
+    RETURN id;
+END
+$$;
+
 -- One consumer name and policy on every topic its patterns match, now or later.
 -- Idempotent; returns the number of topics newly subscribed.
-CREATE FUNCTION tammarpg.create_subscription(p_name text,p_patterns text[],p_filters text[] DEFAULT ARRAY['*'],
+CREATE OR REPLACE FUNCTION tammarpg.create_subscription(p_name text,p_patterns text[],p_filters text[] DEFAULT ARRAY['*'],
     p_ack_timeout interval DEFAULT '15 minutes',p_max_retries integer DEFAULT 0,
     p_retry_delay interval DEFAULT '1 second',p_retry_max interval DEFAULT '5 minutes',
     p_required boolean DEFAULT false,p_capacity bigint DEFAULT NULL,p_window interval DEFAULT '1 second')
@@ -3448,6 +3761,7 @@ DECLARE
     m integer;
 BEGIN
     PERFORM tammarpg._check_consumer(p_name,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required);
+    p_max_retries:=coalesce(p_max_retries,2147483647);
     IF p_patterns IS NULL OR array_ndims(p_patterns)<>1 OR cardinality(p_patterns) NOT BETWEEN 1 AND 64 THEN
         RAISE EXCEPTION 'expected 1..64 topic patterns' USING ERRCODE='22023';
     END IF;
@@ -3504,25 +3818,9 @@ BEGIN
 END
 $$;
 
--- Existing consumer groups stay. drop_consumer_group removes them per lane.
-CREATE FUNCTION tammarpg.drop_subscription(p_name text) RETURNS boolean
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-BEGIN
-    PERFORM pg_advisory_xact_lock(1634828657,11);
-    DELETE FROM tammarpg.subscription WHERE group_name=p_name;
-    RETURN FOUND;
-END
-$$;
-
-REVOKE ALL ON FUNCTION tammarpg._topic_path(text,boolean),tammarpg._topic_key(text),tammarpg._topic_tree(text),
-    tammarpg._regex_prefix(text),
-    tammarpg._topic_pattern(text),tammarpg.ensure_topic(text),tammarpg.topic_lanes(text,text,integer),
-    tammarpg._topic_attach(text,bigint[],boolean),
-    tammarpg.set_topic_limit(text,bigint,interval,integer),tammarpg.clear_topic_limit(text),
-    tammarpg.pause_topic(text,text),tammarpg.resume_topic(text,text),
-    tammarpg.set_topic_weight(text,integer),tammarpg.set_lane_weight(bigint,integer),
-    tammarpg.create_subscription(text,text[],text[],interval,integer,interval,interval,boolean,bigint,interval),
-    tammarpg.drop_subscription(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION tammarpg._check_consumer(text,interval,integer,interval,interval,boolean),
+    tammarpg.create_consumer_group(bigint,text,text[],interval,integer,interval,interval,boolean,bigint,interval),
+    tammarpg.create_subscription(text,text[],text[],interval,integer,interval,interval,boolean,bigint,interval) FROM PUBLIC;
 -- Only a trusted maintenance client can decode Zstandard. Keep the original
 -- offsets and commit a replacement only if the same members are still live.
 CREATE FUNCTION tammarpg.maintain_event_frames(p_limit integer)
@@ -3695,7 +3993,7 @@ BEGIN
     EXECUTE format('GRANT EXECUTE ON FUNCTION tammarpg.create_consumer_group,tammarpg.publish_encoded_events,
         tammarpg.consume_events_wire,tammarpg.next_events,tammarpg.event_wait_ms,tammarpg.ack_events,
         tammarpg.fail_events,tammarpg.consumer_dead_letters_wire,tammarpg.redrive_events,
-        tammarpg.discard_events,tammarpg.maintain_events TO %s',p_role);
+        tammarpg.discard_events,tammarpg.cancel_event,tammarpg.maintain_events TO %s',p_role);
 END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._event_wait(bigint,text,boolean),tammarpg.event_wait_ms(bigint,text,boolean),

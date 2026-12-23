@@ -11,7 +11,8 @@ CREATE TABLE tammarpg.consumer_group (
     group_name text COLLATE "C" NOT NULL,
     filters text[] COLLATE "C" NOT NULL,
     ack_timeout interval NOT NULL,
-    max_retries integer NOT NULL CHECK (max_retries BETWEEN 0 AND 100),
+    -- 2147483647 is unlimited, so comparing attempts needs no special case.
+    max_retries integer NOT NULL CHECK (max_retries BETWEEN 0 AND 100 OR max_retries=2147483647),
     -- Separate holds behind paused, so resuming one never lifts the other.
     -- Placed in the alignment gap before an interval, they add no row bytes.
     user_paused boolean NOT NULL DEFAULT false,
@@ -108,62 +109,6 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION tammarpg._check_consumer(p_name text,p_ack_timeout interval,p_max_retries integer,
-    p_retry_delay interval,p_retry_max interval,p_required boolean) RETURNS void
-LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
-BEGIN
-    IF p_name IS NULL OR octet_length(p_name) NOT BETWEEN 1 AND 128 OR
-       p_name COLLATE "C" ~ '^[[:space:]]|[[:space:]]$|[[:cntrl:]]' OR
-       p_max_retries IS NULL OR p_max_retries NOT BETWEEN 0 AND 100 OR p_required IS NULL OR
-       p_ack_timeout IS NULL OR p_ack_timeout<=interval '0' OR p_ack_timeout>interval '7 days' OR
-       p_retry_delay IS NULL OR p_retry_delay<interval '0' OR
-       p_retry_max IS NULL OR p_retry_max<p_retry_delay OR p_retry_max>interval '7 days' OR
-       EXISTS (SELECT FROM unnest(ARRAY[p_ack_timeout,p_retry_delay,p_retry_max]) v
-          WHERE NOT isfinite(v) OR extract(year FROM v)<>0 OR extract(month FROM v)<>0) THEN
-        RAISE EXCEPTION 'invalid consumer group, timeout or retry policy' USING ERRCODE='22023';
-    END IF;
-END
-$$;
-
-CREATE FUNCTION tammarpg.create_consumer_group(
-    p_lane bigint,p_name text,p_filters text[] DEFAULT ARRAY['*'],
-    p_ack_timeout interval DEFAULT '15 minutes',p_max_retries integer DEFAULT 0,
-    p_retry_delay interval DEFAULT '1 second',p_retry_max interval DEFAULT '5 minutes',
-    p_required boolean DEFAULT false,p_capacity bigint DEFAULT NULL,p_window interval DEFAULT '1 second'
-) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-DECLARE
-    secs integer:=tammarpg._group_seconds(p_window,p_capacity);
-    patterns text[]:=tammarpg._consumer_filters(p_filters);
-    g tammarpg.consumer_group%ROWTYPE;
-    id bigint;
-BEGIN
-    PERFORM tammarpg._check_consumer(p_name,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required);
-    PERFORM FROM tammarpg.lane WHERE lane_id=p_lane FOR UPDATE;
-    IF NOT FOUND THEN RAISE EXCEPTION 'unknown lane' USING ERRCODE='23503'; END IF;
-    SELECT * INTO g FROM tammarpg.consumer_group WHERE lane_id=p_lane AND group_name=p_name;
-    IF FOUND AND g.provisional THEN
-        UPDATE tammarpg.consumer_group SET filters=patterns,ack_timeout=p_ack_timeout,max_retries=p_max_retries,
-            retry_delay=p_retry_delay,retry_max=p_retry_max,required=p_required,capacity=p_capacity,
-            window_seconds=secs,provisional=false,paused=user_paused OR topic_paused
-        WHERE group_id=g.group_id;
-        RETURN g.group_id;
-    ELSIF FOUND THEN
-        IF (g.filters,g.ack_timeout,g.max_retries,g.retry_delay,g.retry_max,g.required,g.capacity,g.window_seconds)
-           IS DISTINCT FROM (patterns,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,p_capacity,secs) THEN
-            RAISE EXCEPTION 'consumer group already has another policy' USING ERRCODE='22023';
-        END IF;
-        RETURN g.group_id;
-    END IF;
-    INSERT INTO tammarpg.consumer_group(group_id,lane_id,group_name,filters,ack_timeout,max_retries,retry_delay,
-        retry_max,required,capacity,window_seconds,topic_paused,paused)
-    SELECT tammarpg._group_slot(p_name)|nextval('tammarpg.consumer_group_id'),p_lane,p_name,patterns,p_ack_timeout,p_max_retries,p_retry_delay,p_retry_max,p_required,
-        p_capacity,secs,h,h FROM (SELECT tammarpg._topic_held(p_lane,p_name) AS h) x
-    RETURNING group_id INTO id;
-    INSERT INTO tammarpg.consumer_budget(group_id) VALUES(id);
-    RETURN id;
-END
-$$;
-
 CREATE FUNCTION tammarpg.set_consumer_filters(p_lane bigint,p_name text,p_filters text[])
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
@@ -212,8 +157,6 @@ BEGIN
 END
 $$;
 REVOKE ALL ON FUNCTION tammarpg._consumer_filters(text[]),
-    tammarpg._check_consumer(text,interval,integer,interval,interval,boolean),
-    tammarpg.create_consumer_group(bigint,text,text[],interval,integer,interval,interval,boolean,bigint,interval),
     tammarpg.set_consumer_filters(bigint,text,text[]),tammarpg.set_consumer_rate(bigint,text,bigint,interval),
     tammarpg.pause_consumer_group(bigint,text),tammarpg.resume_consumer_group(bigint,text) FROM PUBLIC;
 

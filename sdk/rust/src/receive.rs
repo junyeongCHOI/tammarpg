@@ -5,6 +5,15 @@ use tokio_postgres::Row;
 use crate::wire::{Decoder, FRAME_COUNT, ticket};
 use crate::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelResult {
+    Cancelled,
+    /// A worker holds the event, so nothing changed.
+    Processing,
+    /// Finished, expired, a dead letter or unknown.
+    NotWaiting,
+}
+
 impl Queue {
     pub async fn consume_event(
         &self,
@@ -187,6 +196,32 @@ impl Queue {
                 })
             })
             .collect()
+    }
+
+    /// Cancels an event that waits for its first attempt, its scheduled time or a retry: in one group
+    /// or, without a group, in every group that still waits for it. If a worker holds it in any of
+    /// them, nothing changes. The ID stays published.
+    pub async fn cancel_event(
+        &self,
+        lane: LaneId,
+        group: Option<&str>,
+        id: Uuid,
+    ) -> Result<CancelResult> {
+        if let Some(group) = group {
+            check_name(group, 128)?;
+        }
+        let result: String = self
+            .scalar(
+                "SELECT tammarpg.cancel_event($1,$2,$3)",
+                &[&lane, &id, &group],
+            )
+            .await?;
+        match result.as_str() {
+            "cancelled" => Ok(CancelResult::Cancelled),
+            "processing" => Ok(CancelResult::Processing),
+            "not_waiting" => Ok(CancelResult::NotWaiting),
+            _ => Err(Error::Wire("unknown cancel result")),
+        }
     }
 
     pub async fn redrive_event(&self, lane: LaneId, group: &str, id: Uuid) -> Result<bool> {

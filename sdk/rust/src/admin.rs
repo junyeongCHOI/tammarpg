@@ -5,12 +5,22 @@ use crate::*;
 pub struct ConsumerGroupOptions<'a> {
     pub filters: &'a [&'a str],
     pub ack_timeout: Duration,
+    /// 0 to 100, or `UNLIMITED_RETRIES`.
     pub max_retries: i32,
     pub retry_delay: Duration,
     pub retry_max: Duration,
     pub required: bool,
     pub capacity: Option<i64>,
     pub window_seconds: i32,
+}
+
+/// Retries an event until it succeeds, expires or is cancelled.
+pub const UNLIMITED_RETRIES: i32 = -1;
+
+impl ConsumerGroupOptions<'_> {
+    pub(crate) fn max_retries(&self) -> Option<i32> {
+        (self.max_retries != UNLIMITED_RETRIES).then_some(self.max_retries)
+    }
 }
 
 impl Default for ConsumerGroupOptions<'_> {
@@ -77,7 +87,7 @@ impl Queue {
                 &group,
                 &options.filters,
                 &ack,
-                &options.max_retries,
+                &options.max_retries(),
                 &retry,
                 &retry_max,
                 &options.required,

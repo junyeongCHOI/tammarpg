@@ -403,6 +403,39 @@ func (q *Queue) DiscardEvents(ctx context.Context, lane int64, group string, ids
 	return q.count(ctx, "SELECT tammarpg.discard_events($1,$2,$3)", lane, group, ids)
 }
 
+// CancelResult says what CancelEvent did.
+type CancelResult string
+
+const (
+	Cancelled CancelResult = "cancelled"
+	// Processing means that a worker holds the event, so nothing changed.
+	Processing CancelResult = "processing"
+	// NotWaiting means finished, expired, a dead letter or unknown.
+	NotWaiting CancelResult = "not_waiting"
+)
+
+// CancelEvent cancels an event that waits for its first attempt, its scheduled
+// time or a retry: in one group or, with an empty group, in every group that
+// still waits for it. If a worker holds it in any of them, nothing changes. The
+// ID stays published.
+func (q *Queue) CancelEvent(ctx context.Context, lane int64, group string, id UUID) (CancelResult, error) {
+	var name *string
+	if group != "" {
+		if err := checkConsumerName(group); err != nil {
+			return "", err
+		}
+		name = &group
+	}
+	var result *string
+	if err := q.pool.QueryRow(ctx, "SELECT tammarpg.cancel_event($1,$2,$3)", lane, id, name).Scan(&result); err != nil {
+		return "", err
+	}
+	if result == nil {
+		return "", errors.New("missing cancel result")
+	}
+	return CancelResult(*result), nil
+}
+
 func settlementError(action string, got, want int, err error) error {
 	if err != nil {
 		return err

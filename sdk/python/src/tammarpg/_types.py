@@ -83,6 +83,7 @@ EventHandler = Callable[[DeliveredEvent], Awaitable[None] | None]
 WorkerHandler = Callable[[DeliveredEvent, int], Awaitable[None] | None]
 
 GroupState = Literal["ACTIVE", "PAUSED", "DRAINING", "STOPPED", "CANCELLED"]
+CancelResult = Literal["cancelled", "processing", "not_waiting"]
 LanePhase = Literal["ACTIVE", "HIBERNATING", "HIBERNATED", "RESUMING"]
 
 

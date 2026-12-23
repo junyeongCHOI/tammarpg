@@ -2,14 +2,14 @@ import { hashInto } from '#sha256';
 import { uuidParam } from './arrays.js';
 import { PayloadCodec } from './codec.js';
 import { consumerArgs, consumerName, deadLetter, deliveredEvent, eventLimit, eventType, eventUuids, failureReason,
-  requiredConsumers, type ConsumeEventOptions, type ConsumerGroupOptions, type DeadLetter, type DeadLetterRow,
+  requiredConsumers, type CancelResult, type ConsumeEventOptions, type ConsumerGroupOptions, type DeadLetter, type DeadLetterRow,
   type DeliveredEvent, type DeliveryRow, type EventToPublish } from './events.js';
 import { EventFrames } from './frames.js';
 import { laneParam, type LaneId } from './lane.js';
 import { ttl } from './queue-params.js';
 
 export { uuidv7 } from './ids.js';
-export type { ConsumeEventOptions, ConsumerGroupOptions, DeadLetter, DeliveredEvent, EventToPublish } from './events.js';
+export type { CancelResult, ConsumeEventOptions, ConsumerGroupOptions, DeadLetter, DeliveredEvent, EventToPublish } from './events.js';
 export type { LaneId } from './lane.js';
 
 export interface NextEventsOptions {
@@ -192,6 +192,16 @@ export class EventQueue {
 
   async discardEvents(lane: LaneId, group: string, eventIds: readonly string[]): Promise<number> {
     return this.resolve('discard_events', lane, group, eventIds);
+  }
+
+  /**
+   * Cancels an event that waits for its first attempt, its scheduled time or a retry: in one group, or without
+   * `group` in every group that still waits for it. Nothing changes while a worker holds it in any of them
+   * ('processing'), or once it is finished, expired or a dead letter ('not_waiting'). Its ID stays published.
+   */
+  async cancelEvent(lane: LaneId, eventId: string, group?: string): Promise<CancelResult> {
+    return this.scalar('SELECT tammarpg.cancel_event($1::bigint,$2::uuid,$3::text)',
+      [laneParam(lane), uuidParam(eventId), group === undefined ? null : consumerName(group)]);
   }
 
   /**

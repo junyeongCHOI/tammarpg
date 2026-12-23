@@ -32,9 +32,12 @@ BEGIN
     UPDATE tammarpg.consumer_delivery d SET
         state=CASE WHEN r.attempt<=g.max_retries AND (r.expires_at IS NULL OR r.due<r.expires_at)
             THEN 'ready' ELSE 'dead' END,
-        reason=p_error,failed_at=r.t,visible_at=r.due,ack_due_at=NULL,receipt=NULL
+        attempt=least(r.attempt,2147483646),reason=p_error,failed_at=r.t,visible_at=r.due,ack_due_at=NULL,receipt=NULL
     FROM decisions r WHERE d.ctid=r.pos;
     GET DIAGNOSTICS n=ROW_COUNT;
+    -- A retry can come before the lease deadline that a sleeper waits for.
+    IF tammarpg._asleep(g.group_id,false) THEN PERFORM tammarpg._wake_event(p_name,false,clock_timestamp()+g.retry_delay); END IF;
+    IF tammarpg._asleep(g.group_id,true) THEN PERFORM tammarpg._wake_event(p_name,true,clock_timestamp()+g.retry_delay); END IF;
     RETURN n;
 END
 $$;
@@ -62,7 +65,7 @@ BEGIN
     UPDATE tammarpg.consumer_delivery d SET
         state=CASE WHEN r.attempt<=r.max_retries AND (r.expires_at IS NULL OR
              greatest(t,r.next_try)<r.expires_at) THEN 'ready' ELSE 'dead' END,
-        visible_at=r.next_try,reason='ack_timeout',failed_at=r.ack_due_at,ack_due_at=NULL,receipt=NULL
+        attempt=least(r.attempt,2147483646),visible_at=r.next_try,reason='ack_timeout',failed_at=r.ack_due_at,ack_due_at=NULL,receipt=NULL
     FROM decisions r WHERE d.ctid=r.pos;
     GET DIAGNOSTICS n=ROW_COUNT;
     RETURN n;
@@ -178,6 +181,9 @@ BEGIN
         OR (r.state='inflight' AND r.ack_due_at<=r.t AND (r.attempt>g.max_retries OR
           r.expires_at<=greatest(r.t,r.ack_due_at+tammarpg._consumer_retry(g.retry_delay,g.retry_max,r.attempt)))));
     GET DIAGNOSTICS n=ROW_COUNT;
+    IF p_replay THEN
+        PERFORM tammarpg._wake_event(p_name,m.late,clock_timestamp()) FROM (VALUES (false),(true)) m(late);
+    END IF;
     RETURN n;
 END
 $$;
@@ -190,7 +196,58 @@ RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp
     SELECT tammarpg._resolve_delivery(p_lane,p_name,p_ids,false)
 $$;
 
-REVOKE ALL ON FUNCTION tammarpg._consumer_retry(interval,interval,integer),tammarpg._consumer_timeouts(bigint,integer),
+-- Cancels one event that waits for an attempt, in one group or, with p_name NULL, in every group that still
+-- waits for it. 'processing' (a worker holds it) and 'not_waiting' change nothing. The ID stays a duplicate.
+CREATE OR REPLACE FUNCTION tammarpg.cancel_event(p_lane bigint,p_id uuid,p_name text DEFAULT NULL) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET TimeZone='UTC'
+SET plan_cache_mode=force_generic_plan SET enable_seqscan=off AS $$
+DECLARE t timestamptz; pack bigint; busy boolean; singles bigint[]; packed bigint[];
+BEGIN
+    IF p_lane IS NULL OR p_id IS NULL THEN RAISE invalid_parameter_value; END IF;
+    IF p_name IS NOT NULL AND NOT EXISTS(SELECT FROM tammarpg.consumer_group g
+        WHERE g.lane_id=p_lane AND g.group_name=p_name) THEN
+        RAISE EXCEPTION 'unknown consumer group' USING ERRCODE='22023';
+    END IF;
+    FOR i IN 1..20 LOOP
+        SELECT e.pack_id INTO pack FROM tammarpg.shared_event e
+        WHERE e.event_id=p_id AND e.lane_id=p_lane AND e.closed_at IS NULL;
+        IF NOT FOUND THEN RETURN 'not_waiting'; END IF;
+        t:=clock_timestamp();
+        SELECT bool_or(d.ack_due_at>t),array_agg(d.group_id) FILTER (WHERE d.waits AND NOT d.packed),
+               array_agg(d.group_id) FILTER (WHERE d.waits AND d.packed) INTO busy,singles,packed
+        FROM (
+            SELECT r.*,(r.expires_at IS NULL OR r.expires_at>greatest(t,r.ack_due_at+
+                       tammarpg._consumer_retry(g.retry_delay,g.retry_max,r.attempt)))
+                   AND (r.state='ready' OR (r.ack_due_at<=t AND r.attempt<=g.max_retries)) AS waits
+            FROM (
+                SELECT q.group_id,q.state,q.ack_due_at,q.expires_at,q.attempt,false AS packed
+                FROM tammarpg.consumer_delivery q WHERE q.event_id=p_id AND q.state IN ('ready','inflight')
+                UNION ALL SELECT q.group_id,q.state,q.ack_due_at,q.expires_at,1,true
+                FROM tammarpg.consumer_pack q WHERE q.pack_id=pack AND q.state IN ('ready','inflight')
+            ) r JOIN tammarpg.consumer_group g ON g.group_id=r.group_id WHERE p_name IS NULL OR g.group_name=p_name
+        ) d;
+        IF busy THEN RETURN 'processing'; END IF;
+        IF singles IS NULL AND packed IS NULL THEN RETURN 'not_waiting'; END IF;
+        BEGIN
+            -- A row that is locked or gone is being claimed right now. Undo the other locks and look again.
+            IF (SELECT count(*) FROM (SELECT FROM tammarpg.consumer_delivery d WHERE d.event_id=p_id AND d.group_id=ANY(singles)
+                    AND (d.state='ready' OR d.ack_due_at<=t) FOR UPDATE SKIP LOCKED) s)<>coalesce(cardinality(singles),0)
+               OR (SELECT count(*) FROM (SELECT FROM tammarpg.consumer_pack c WHERE c.pack_id=pack AND c.group_id=ANY(packed)
+                    AND (c.state='ready' OR c.ack_due_at<=t) FOR UPDATE SKIP LOCKED) s)<>coalesce(cardinality(packed),0) THEN
+                RAISE lock_not_available;
+            END IF;
+            PERFORM tammarpg._expand_delivery(g,pack) FROM unnest(packed) g;
+            UPDATE tammarpg.consumer_delivery d SET state='discarded',receipt=NULL,ack_due_at=NULL
+            WHERE d.event_id=p_id AND d.group_id=ANY(singles||packed);
+            RETURN 'cancelled';
+        EXCEPTION WHEN lock_not_available THEN PERFORM pg_sleep(0.005);
+        END;
+    END LOOP;
+    RETURN 'processing';
+END
+$$;
+
+REVOKE ALL ON FUNCTION tammarpg.cancel_event(bigint,uuid,text),tammarpg._consumer_retry(interval,interval,integer),tammarpg._consumer_timeouts(bigint,integer),
     tammarpg.fail_events(bigint,text,uuid[],text),tammarpg.consumer_dead_letters(bigint,text,integer),
     tammarpg._resolve_delivery(bigint,text,uuid[],boolean),tammarpg.redrive_events(bigint,text,uuid[]),
     tammarpg.discard_events(bigint,text,uuid[]) FROM PUBLIC;

@@ -5,7 +5,7 @@ as Node.js. Bun uses its built-in SHA-256 implementation. Use a Bun release with
 in `node:zlib`. Tested on Bun 1.4.5.
 
 ```sh
-bun add git+https://github.com/junyeongCHOI/tammarpg.git#v1.6.1
+bun add git+https://github.com/junyeongCHOI/tammarpg.git#v1.7.0
 ```
 
 The SDK runs directly from source. If your project enables

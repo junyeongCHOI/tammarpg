@@ -7,7 +7,7 @@ with `psql -X -v ON_ERROR_STOP=1 -f sql/install.sql`.
 
 ```toml
 [dependencies]
-tammarpg = { git = "https://github.com/junyeongCHOI/tammarpg.git", tag = "v1.6.1" }
+tammarpg = { git = "https://github.com/junyeongCHOI/tammarpg.git", tag = "v1.7.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -57,7 +57,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   ..Default::default() }`. A time to live starts at the scheduled time.
 - `run_event_workers` polls ready lanes. Pass a `CancellationToken` to stop
   polling and settle active batches. Use `dead_letters`, `redrive_events` and
-  `discard_events` for recovery.
+  `discard_events` for recovery. `max_retries: UNLIMITED_RETRIES` never gives up.
+- `cancel_event(lane, group, id)` withdraws a waiting event, from every group with
+  `None`. While a worker holds it, nothing changes and the result is
+  `CancelResult::Processing`.
+- `Queue::with_sleep(config, tls)` lets both event worker loops stop all queries
+  after 250 ms without events, until the next due time or a notification. Each run
+  then holds one more connection, which must support `LISTEN`.
 - Use `create_group` and `attach_group` to share a rate limit across lanes. Run
   the [maintenance jobs](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md#operations)
   for timeouts and cleanup.

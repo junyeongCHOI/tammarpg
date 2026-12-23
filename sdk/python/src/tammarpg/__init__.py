@@ -18,6 +18,7 @@ from ._single import Ticket as Ticket
 from ._single import shard_for as shard_for
 from ._text import Message as Message
 from ._text import Turn as Turn
+from ._types import CancelResult as CancelResult
 from ._types import DeadLetter as DeadLetter
 from ._types import DeliveredEvent as DeliveredEvent
 from ._types import Event as Event

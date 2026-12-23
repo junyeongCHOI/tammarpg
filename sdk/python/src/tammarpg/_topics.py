@@ -84,7 +84,7 @@ class TopicQueue(QueueBase):
 
     async def create_subscription(
         self, group: str, patterns: Sequence[str], *, filters: Sequence[str] = ("*",),
-        ack_timeout: timedelta = timedelta(minutes=15), max_retries: int = 0,
+        ack_timeout: timedelta = timedelta(minutes=15), max_retries: int | None = 0,
         retry_delay: timedelta = _ONE_SECOND, retry_max: timedelta = timedelta(minutes=5),
         required: bool = False, capacity: int | None = None, window: timedelta = _ONE_SECOND,
     ) -> int:

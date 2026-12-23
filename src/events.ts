@@ -10,8 +10,8 @@ export interface ConsumerGroupOptions {
   readonly filters?: readonly string[];
   /** 1..604800000 milliseconds from claim. Defaults to 15 minutes. */
   readonly ackTimeoutMs?: number;
-  /** Automatic retries after the initial delivery, 0..100. Defaults to zero. */
-  readonly maxRetries?: number;
+  /** Automatic retries after the initial delivery, 0..100, or null for no limit. Defaults to zero. */
+  readonly maxRetries?: number | null;
   /** Initial interval after a failure or timeout. Defaults to one second. */
   readonly retryDelayMs?: number;
   /** Ceiling for exponential retry intervals. Defaults to five minutes. */
@@ -36,6 +36,9 @@ export interface EventToPublish {
    */
   readonly required?: readonly string[];
 }
+
+/** What cancelEvent did: nothing unless 'cancelled'. 'processing' means that a worker holds the event. */
+export type CancelResult = 'cancelled' | 'processing' | 'not_waiting';
 
 export interface ConsumeEventOptions {
   /** False reads immediate events, true reads due scheduled events. */
@@ -146,8 +149,8 @@ export function consumerArgs(lane: LaneId, group: string, options: ConsumerGroup
   if (!Number.isInteger(ackTimeoutMs) || ackTimeoutMs < 1 || ackTimeoutMs > week) {
     throw new RangeError('Expected ackTimeoutMs of 1..604800000');
   }
-  if (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 100) {
-    throw new RangeError('Expected maxRetries of 0..100');
+  if (maxRetries !== null && (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 100)) {
+    throw new RangeError('Expected maxRetries of 0..100 or null');
   }
   if (!Number.isInteger(retryDelayMs) || !Number.isInteger(retryMaxMs) ||
       retryDelayMs < 0 || retryMaxMs < retryDelayMs || retryMaxMs > week) {

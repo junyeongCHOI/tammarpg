@@ -144,6 +144,11 @@ type WorkerOptions struct {
 	// MaxIdleWait lets consecutive empty scans double IdleWait up to this.
 	// Defaults to IdleWait, a fixed delay.
 	MaxIdleWait time.Duration
+	// Sleep stops all queries after a quarter second without events, until the
+	// next scheduled time or a notification from PostgreSQL. It holds one
+	// connection outside the pool, which must be able to LISTEN, so not one
+	// behind a transaction-mode pooler.
+	Sleep bool
 }
 
 type LaneHandler func(context.Context, int64, DeliveredEvent) error
@@ -180,6 +185,7 @@ type laneScan struct {
 	scanned, idleUntil time.Time
 	idle               time.Duration
 	loads              map[int64]*laneLoad
+	dozer              *dozer // nil unless workers may sleep
 }
 
 // take returns a lane with a claim already begun on it, or a nil load.
@@ -245,6 +251,7 @@ func (s *laneScan) fruitless(now time.Time) bool {
 func (s *laneScan) pause() {
 	s.idleUntil = s.scanned.Add(s.idle)
 	s.idle = min(s.options.MaxIdleWait, 2*s.idle)
+	s.tire()
 }
 
 // free returns how many more claims each lane can take. It runs before the query
@@ -252,6 +259,7 @@ func (s *laneScan) pause() {
 func (s *laneScan) free(first bool) map[int64]int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.stir()
 	s.progress = s.progress && !first
 	free, now := make(map[int64]int, len(s.loads)), time.Now()
 	for lane, load := range s.loads {
@@ -339,6 +347,9 @@ func (s *laneScan) settle(lane int64, load *laneLoad, count int, more bool) {
 		s.turns = s.turns[:min(len(s.turns), s.open)]
 	} else {
 		s.progress, s.idle = true, s.options.IdleWait
+		if s.dozer != nil {
+			s.dozer.quiet, s.dozer.retry = time.Time{}, 0
+		}
 		if s.single && load.width < s.options.MaxWorkers {
 			load.width++
 		}
@@ -436,6 +447,16 @@ func (q *Queue) RunEventWorkers(ctx context.Context, group string, handle LaneHa
 	}
 	slots := make([]slot, options.MaxWorkers)
 	wake := &poolWake{signal: make(chan struct{}, 1), idleWait: scan.idleWait}
+	if options.Sleep {
+		scan.dozer = &dozer{ctx: control, requests: make(chan context.Context, 1)}
+		var dozing sync.WaitGroup
+		dozing.Go(func() {
+			if err := scan.runDozer(wake); err != nil {
+				cancel(err)
+			}
+		})
+		defer func() { cancel(nil); dozing.Wait() }()
+	}
 	return runPool(control, options.MaxWorkers, func(claim context.Context, id int) (int, error) {
 		state, more := &slots[id], false
 		var load *laneLoad

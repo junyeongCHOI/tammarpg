@@ -4,7 +4,7 @@ Run background jobs with `asyncio` and `asyncpg` on Python 3.11+ and PostgreSQL 
 The Python client shares consumer groups with the [other tammarpg SDKs](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md).
 
 ```sh
-python -m pip install "git+https://github.com/junyeongCHOI/tammarpg.git@v1.6.1#subdirectory=sdk/python"
+python -m pip install "git+https://github.com/junyeongCHOI/tammarpg.git@v1.7.0#subdirectory=sdk/python"
 ```
 
 From a local checkout, install the client and initialize a fresh database as its owner.
@@ -58,13 +58,20 @@ guide](https://github.com/junyeongCHOI/tammarpg/blob/main/README.md#operations) 
   handler or settlement failures. Make handler side effects idempotent using the
   event UUID so retries can safely repeat the work.
 - Inspect, redrive, or discard failed events with `dead_letters`, `redrive_events`,
-  and `discard_events`. Apply a rate limit to a subscription with
+  and `discard_events`. `max_retries=None` never gives up.
+- `cancel_event(lane, event_id, group=None)` withdraws a waiting event and returns
+  `"cancelled"`. While a worker holds it, nothing changes and the result is
+  `"processing"`. `"not_waiting"` covers finished and unknown events.
+- Apply a rate limit to a subscription with
   `set_consumer_rate`, or share one across lanes with `create_group` and
   `attach_group`. Both kinds of groups support pause and resume.
 - `await run_event_workers(queue, "workers", handler, workers=8, stop=stop)` polls
   ready lanes with bounded concurrency. Its handler takes `(event, lane)`.
   Set the `asyncio.Event` named `stop` to finish in-flight batches and exit. Run a
-  separate worker pool for scheduled events.
+  separate worker pool for scheduled events. With `sleep=True`, workers stop all
+  queries after 250 ms without events, until the next due time or a notification.
+  They borrow one pool connection while asleep, so the pool needs at least two, and
+  it must support `LISTEN`.
 - Inspect shared rate limits with `group_info`, `lane_groups`, and `group_lanes`.
   Configure lane hibernation with `set_group_hibernation` and inspect its progress
   with `group_hibernation`. Maintenance can run from the database scheduler or

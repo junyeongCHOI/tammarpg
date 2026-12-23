@@ -6,6 +6,7 @@ import type { LaneId, LanePage } from './lane.js';
 import { turnTypes } from './s1-types.js';
 import { Pipeline, SingleQueries } from './pipeline.js';
 import type { EventLanePage } from './event-workers.js';
+import { EventListener, type EventSleeper } from './event-sleep.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import pg from 'pg';
 import { byteaArray, checkIndex, decodeBlock, decodeScheduledBlock, decodeSolo, eventTimestamps, textArray, timestamp, timestampArray, uuidArray, uuidParam } from './arrays.js';
@@ -16,7 +17,7 @@ import type { GroupHibernation, GroupInfo, GroupKey, GroupMaintenance, GroupStat
 
 import { consumerName, deadLetter, deliveredEvent, eventLimit, eventType, requiredConsumers,
   eventUuids, failureReason, eventBatch, frameReceiptStarts, expandFrameReceiptStarts } from './events.js';
-import type { ConsumeEventOptions, ConsumerGroupOptions, DeadLetter, DeadLetterRow, DeliveredEvent,
+import type { CancelResult, ConsumeEventOptions, ConsumerGroupOptions, DeadLetter, DeadLetterRow, DeliveredEvent,
   DeliveryRow, EventToPublish } from './events.js';
 
 import { GroupAdmin } from './group-admin.js';
@@ -60,6 +61,7 @@ export class Queue {
   readonly #pack: boolean;
   readonly #decoder?: PayloadCodec;
   readonly #pool: pg.Pool;
+  readonly #listener: EventListener;
   readonly #pipeline?: Pipeline;
   readonly #singles?: SingleQueries;
   readonly #hints = new WeakMap<Ticket, string>();
@@ -117,6 +119,7 @@ export class Queue {
     this.#fastSingle = fastSingle;
     if (!Number.isSafeInteger(singleConcurrency) || singleConcurrency < 1) throw new RangeError('Expected positive singleConcurrency');
     this.#pool = new pg.Pool({ keepAlive: true, ...options, client_encoding: 'UTF8' });
+    this.#listener = new EventListener(this.#pool.options);
     if (singleConcurrency < this.#pool.options.max) {
       this.#singles = new SingleQueries(singleConcurrency, options.connectionTimeoutMillis);
     }
@@ -126,6 +129,7 @@ export class Queue {
 
   close(): Promise<void> {
     this.#closing ??= this.drain();
+    this.#listener.close();
     return this.#closing;
   }
 
@@ -516,6 +520,11 @@ export class Queue {
     return {lanes: ids.map(readLane), next: next === null ? null : BigInt(next)};
   }
 
+  /** For runEventWorkers with `sleep`. All sleepers of a queue share one connection outside its pool. */
+  eventSleeper(group: string, scheduled: boolean, wake: () => void): EventSleeper {
+    return this.#listener.sleeper(consumerName(group), scheduled, wake);
+  }
+
   /** Milliseconds until a claim of this mode can return an event, or null; see EventQueue.eventWaitMs. */
   async eventWaitMs(lane: LaneId, group: string, scheduled = false): Promise<number | null> {
     const [[ms]] = await this.rows<[number | null]>('tammarpg_event_wait_ms',
@@ -710,6 +719,16 @@ export class Queue {
   async discardEvents(lane: LaneId, group: string, eventIds: readonly string[]): Promise<number> {
     return this.scalar('tammarpg_discard_events', 'SELECT tammarpg.discard_events($1,$2,$3::uuid[])',
       [laneParam(lane), consumerName(group), eventUuids(eventIds)]);
+  }
+
+  /**
+   * Cancels an event that waits for its first attempt, its scheduled time or a retry: in one group, or without
+   * `group` in every group that still waits for it. Nothing changes while a worker holds it in any of them
+   * ('processing'), or once it is finished, expired or a dead letter ('not_waiting'). Its ID stays published.
+   */
+  async cancelEvent(lane: LaneId, eventId: string, group?: string): Promise<CancelResult> {
+    return this.scalar('tammarpg_cancel_event', 'SELECT tammarpg.cancel_event($1,$2,$3)',
+      [laneParam(lane), uuidParam(eventId), group === undefined ? null : consumerName(group)]);
   }
 
   /**

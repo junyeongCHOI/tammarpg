@@ -312,32 +312,9 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION tammarpg.set_group_rate(p_key text,p_capacity bigint,p_window interval DEFAULT interval '1 second')
-RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-    SELECT tammarpg._change_group(p_key,NULL,p_capacity,p_window)
-$$;
-CREATE FUNCTION tammarpg.set_group_state(p_key text,p_state text)
-RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-BEGIN
-    IF p_state IS NULL OR p_state NOT IN ('ACTIVE','PAUSED','DRAINING','STOPPED','CANCELLED') THEN
-        RAISE EXCEPTION 'invalid group state' USING ERRCODE='22023';
-    END IF;
-    PERFORM tammarpg._change_group(p_key,p_state,NULL,NULL);
-END
-$$;
-CREATE FUNCTION tammarpg.pause_group(p_key text) RETURNS void
-LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-    SELECT tammarpg.set_group_state(p_key,'PAUSED')
-$$;
-CREATE FUNCTION tammarpg.resume_group(p_key text) RETURNS void
-LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-    SELECT tammarpg.set_group_state(p_key,'ACTIVE')
-$$;
-
 REVOKE ALL ON TABLE tammarpg.group_info,tammarpg.group_members,tammarpg._group_balances,tammarpg._group_routes FROM PUBLIC;
 REVOKE ALL ON FUNCTION tammarpg._group_admin(),tammarpg._group_lane(),tammarpg._check_group_publish(bigint),
     tammarpg._has_groups(bigint),tammarpg._group_seconds(interval,bigint),tammarpg._settle_groups(bigint[]),
     tammarpg._edit_group(bigint,text,boolean),tammarpg._change_group(text,text,bigint,interval),
     tammarpg.create_group(text,bigint,interval),tammarpg.attach_group(bigint,text),tammarpg.detach_group(bigint,text),
-    tammarpg.set_lane_groups(bigint,text[]),tammarpg.set_group_rate(text,bigint,interval),
-    tammarpg.set_group_state(text,text),tammarpg.pause_group(text),tammarpg.resume_group(text) FROM PUBLIC;
+    tammarpg.set_lane_groups(bigint,text[]) FROM PUBLIC;

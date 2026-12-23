@@ -347,7 +347,7 @@ impl Queue {
                 &patterns,
                 &options.filters,
                 &ack,
-                &options.max_retries,
+                &options.max_retries(),
                 &retry,
                 &retry_max,
                 &options.required,

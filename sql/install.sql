@@ -39,11 +39,14 @@ REVOKE ALL ON SCHEMA tammarpg FROM PUBLIC;
   \ir messages/hibernation.sql
 \endif
 \ir events/schema.sql
+\ir events/idle.sql
+\ir core/group_state.sql
 \ir events/publish.sql
 \ir events/consume.sql
 \ir events/recovery.sql
 \ir events/drop.sql
 \ir events/topics.sql
+\ir events/policy.sql
 \ir events/compaction.sql
 \ir events/caller.sql
 \if :events

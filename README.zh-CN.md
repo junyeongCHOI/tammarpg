@@ -21,7 +21,7 @@ tammarpg 是适用于 Node.js、Bun、Go、Python 和 Rust 的 PostgreSQL 任务
 需要 PostgreSQL 15 或更高版本。Node.js 22.x 需使用 22.15 以上版本，其他版本需为 23.8 或更高。设置 `PGHOST`、`PGPORT` 和 `PGUSER`，确保连接到可写实例。在 Node.js 项目中以数据库所有者身份执行以下命令一次。通道（lane）是用编号区分的队列。以下命令会创建编号为 42 的队列。
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.6.1
+npm install git+https://github.com/junyeongCHOI/tammarpg.git#v1.7.0
 export PGDATABASE=tammar_demo
 createdb "$PGDATABASE"
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/install.sql
@@ -78,7 +78,8 @@ try {
 ```
 
 - **定时与过期** — 将 `scheduledAt` 设为指定时间的 `Date` 对象，并用 `scheduled: true` 单独启动定时任务的工作进程。`publishEvent` 的最后一个参数是有效时长，单位为毫秒。定时事件从预定时间开始计时。
-- **重试** — 处理函数执行成功后，工作进程会确认完成。如果处理失败或 15 分钟内没有收到确认，队列会按消费组的设置重试。默认不重试。可用 `deadLetters` 查看达到重试上限后仍然失败的事件。如果处理函数抛出异常，工作进程会在完成手头的任务后停止，并将错误返回给调用方。
+- **重试** — 处理函数执行成功后，工作进程会确认完成。如果处理失败或 15 分钟内没有收到确认，队列会按消费组的设置重试。默认不重试。`maxRetries` 可设为 0 至 100，设为 `null` 则一直重试，直到成功或事件的有效期结束。可用 `deadLetters` 查看达到重试上限后仍然失败的事件。如果处理函数抛出异常，工作进程会在完成手头的任务后停止，并将错误返回给调用方。
+- **取消单个事件** — `cancelEvent(lane, eventId)` 取消正在等待首次处理、预约时间或重试的事件，并返回 `'cancelled'`。只要有一个消费组的工作进程正在处理它，就不做任何改动，返回 `'processing'`。`'not_waiting'` 表示事件已完成、已过期、已成为失败事件或不存在。第三个参数传入消费组名称时，只在该消费组中取消。取消后的 ID 仍视为已使用，用同一 ID 再次发布不会生效。
 - **限速与暂停** — 组名无需前缀，区分大小写，按 UTF-8 编码占 1 至 256 字节。组名不能包含控制字符，首尾不能有空白字符。调用 `createGroup('shared', 500)` 创建组，再用 `attachGroup(42, 'shared')` 关联队列。组内所有队列合计每秒最多领取 500 条任务。`pauseGroup` 暂停领取新任务，期间仍可发布事件。`resumeGroup` 恢复领取。
 
 ## 主题与必需消费者
@@ -106,6 +107,7 @@ await queue.publishEvent(lane, {
 - **暂停、恢复与删除** — `pauseTopic(prefix, group?)` 暂停一个或全部消费者的领取，期间仍可发布。`pauseTopic`、`pauseConsumerGroup` 和等待注册造成的暂停分别记录，恢复其中一个不会解除其他暂停。`dropEvents(lane, { group, types })` 和 `dropTopicEvents(prefix, ...)` 丢弃排队中的事件和失败事件，但不会动工作进程正在处理的事件。`dropConsumerGroup(lane, group)` 删除消费组及其剩余事件。请先从 `required` 中去掉该消费组名称，否则下一次发布会再次预留这个名称。
 - **公平轮转** — `runEventWorkers` 轮流处理有待处理事件的通道，每个通道每轮处理 `burst` 乘以权重的批数。`setTopicWeight(prefix, null)` 删除权重，编号创建的通道用 `setLaneWeight` 设置权重。相互独立的事件流请发布到不同主题，这样一个主题的突发流量不会拖慢其他主题。
 - **空闲的工作进程** — 没有事件可处理时，工作进程池每 25 毫秒查找一次，每分钟约 2,200 次查询。设置 `maxIdleMs: 1000` 后，每次没有找到就把间隔加倍，最长 1 秒，查询降到每分钟约 60 次。代价是空闲一段时间后的第一个事件最多可能晚这么久才开始处理。Go 中为 `MaxIdleWait`，Python 中为 `max_idle_delay`，Rust 中为 `Queue::with_max_idle`。
+- **无查询等待** — 设置 `sleep: true` 后，如果 250 毫秒内没有事件可处理，工作进程池就停止发送查询。到了下一个预约时间、重试时间或确认期限，或者 PostgreSQL 通知有发布、重新投递、恢复或限速变更时，它会恢复工作。每个队列会在连接池之外打开一个连接来接收通知。`LISTEN` 在事务模式的连接池代理中不起作用，因此该连接必须直连 PostgreSQL，或经由会话模式的代理。Go 中为 `WorkerOptions.Sleep`，Python 中为 `sleep=True`，Rust 中为 `Queue::with_sleep`。
 
 ## 使用应用自己的数据库连接
 
@@ -152,7 +154,7 @@ async function run() {   // 发布提交后也要调用
 - **无需轮询** — `eventWaitMs` 返回距离可以取到事件的毫秒数，已计入预约、重试、确认超时和限速。第三个参数不为 `true` 时只针对即时事件，因此预约事件要单独读取，也要单独查询等待时间。`null` 表示没有会自行到期的事件。重试次数已用完的事件即使确认超时也不计入，请用 `deadLetters` 查看。发布、重新投递（`redriveEvents`）、注册必需消费组、恢复或提高限速之后，请唤醒休眠的工作进程。`failEvent` 会提前重试时间，因此调用它的工作进程需要重新设置定时器。被其他未结束事务锁定的事件也算作可读取，因此读取为空后请至少等待 100 毫秒，持续为空时逐次延长间隔。
 - **每步一条语句** — `nextEvents(lane, group, limit, { receipts })` 先确认 `receipts`，再读取即时事件和预约事件，到期早的一类优先；没有可读取的事件时返回 `waitMs`。如果设有限速，读取会留到下一次调用，确认不会因限速而等待。在事务中传入 `receipts` 时，下一批事件的确认时限也随这次提交开始。如果事务回滚，请丢弃它返回的事件，不要处理。
 - **事务中止** — 如果通道上没有消费组接收该事件类型，或同一 ID 已用于其他内容，发布会抛出异常并中止事务。`dropConsumerGroup` 可能与先确认再发布的事务发生死锁，请先停止该组的工作进程再调用。
-- **通过迁移安装** — `sql/install-events.sql` 只包含事件所需的表和函数，不依赖 psql。请由所有者在一个事务中执行，创建通道和消费组后，用 `SELECT tammarpg.grant_events('app_role')` 授权。该角色可以在所有通道上发布、消费、创建消费组、重新投递和丢弃事件。如果已安装 1.5.1 或更高版本，请改为[升级](#从-151-或更高版本升级)，然后以同样方式授权。
+- **通过迁移安装** — `sql/install-events.sql` 只包含事件所需的表和函数，不依赖 psql。请由所有者在一个事务中执行，创建通道和消费组后，用 `SELECT tammarpg.grant_events('app_role')` 授权。该角色可以在所有通道上发布、消费、创建消费组、重新投递、丢弃和取消事件。如果已安装 1.5.1 或更高版本，请改为[升级](#从-151-或更高版本升级)，然后以同样方式授权。
 - **维护** — 确认超时的事件会在没有待处理事件的读取或 `maintain()` 中回收，因此仅含事件的安装不需要 pg_cron，也不需要每秒任务。定期（例如每天一次）调用 `maintain()`，即可删除已完成的事件以及完成超过 24 小时的 ID。失败事件不会被删除。
 
 ## 运维
@@ -174,7 +176,7 @@ psql -X -f node_modules/tammarpg/sql/cron/register.sql
 psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/upgrade.sql
 ```
 
-整个过程在一个事务中完成，排队中的任务和权限保持不变，期间客户端可以继续发布和消费。
+整个过程在一个事务中完成，排队中的任务和权限保持不变，期间客户端可以继续发布和消费。如需让现有角色使用 `cancelEvent`、`sleep` 等新增功能，请重新执行授权。
 
 ### WAL 与存储空间
 
@@ -194,7 +196,7 @@ psql -X -v ON_ERROR_STOP=1 -f node_modules/tammarpg/sql/upgrade.sql
 
 ### 降低成本
 
-最小容量为 0 ACU 的 Aurora 等无服务器数据库，只有在没有打开的连接时才会暂停。请用 [`eventWaitMs`](#使用应用自己的数据库连接) 决定唤醒工作进程的时间，不要使用 `runEventWorkers` 或 pg_cron，并确认驱动会关闭空闲连接。
+最小容量为 0 ACU 的 Aurora 等无服务器数据库，只有在没有打开的连接时才会暂停。即使设置 `sleep: true`，`runEventWorkers` 也会保持一个连接。请用 [`eventWaitMs`](#使用应用自己的数据库连接) 决定唤醒工作进程的时间，不要使用 `runEventWorkers` 或 pg_cron，并确认驱动会关闭空闲连接。
 
 | 驱动 | 关闭空闲连接的时机 |
 | --- | --- |
